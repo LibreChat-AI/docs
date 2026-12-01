@@ -8,7 +8,10 @@ This page covers the admin side of [Event Subscriptions](/docs/features/event_su
 
 - a **GitHub App** installed on an account or organization, for pull request events;
 - a **Linear OAuth app** installed on a workspace, for issue and comment events;
-- **webhook sources**, each with its own address and secret, for any service that signs its webhooks the [Standard Webhooks](https://www.standardwebhooks.com/) way.
+- **webhook sources**, each with its own address and secret, for any service that signs its webhooks the [Standard Webhooks](https://www.standardwebhooks.com/) way;
+- **GitHub token connections**, off by default, where a user's own token lets LibreChat create the repository or organization webhooks itself, with no app.
+
+Users set up and watch their subscriptions, beside their schedules, on the **Automations** page (`/automations`); see [Event Subscriptions](/docs/features/event_subscriptions#automations).
 
 Every key lives under `endpoints.agents.events` in `librechat.yaml`; the [`events` reference](/docs/configuration/librechat_yaml/object_structure/agents#events) lists each one with its range and default.
 
@@ -21,7 +24,7 @@ Every key lives under `endpoints.agents.events` in `librechat.yaml`; the [`event
 ## Requirements
 
 - **Every replica on a version that knows event subscriptions**, before `enabled` is set. An older replica would run a subscription's delivery without its tool access.
-- **A public HTTPS address the sender can reach** for `<DOMAIN_SERVER>/api/agents/events/in/github`, `/in/linear`, and `/in/webhook/<source>`.
+- **A public HTTPS address the sender can reach** for `<DOMAIN_SERVER>/api/agents/events/in/github`, `/in/github/<connection>` (token connections), `/in/linear`, and `/in/webhook/<source>`.
 - **A database user that may drop indexes.** The first event subscription run drops two indexes from earlier releases; see [Upgrading from v0.8.9](#upgrading-from-v089).
 - **Redis streams, or a single process.** Set `USE_REDIS_STREAMS=true`, or `SCHEDULES_SINGLE_PROCESS=true` when the deployment truly runs one LibreChat process. Without either, the two background jobs (ending stale runs, and asking GitHub to redeliver failed deliveries) do not start. Deliveries are still received.
 - **A durable checkpointer for agents that can pause.** A run that needs a tool approval can only wait for it with Redis streams and a shared [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer), as with [Scheduled Chats](/docs/configuration/scheduled_chats#deployment-requirements). Elsewhere the run starts without the approval wiring and the call that needs approval is refused.
@@ -62,7 +65,7 @@ Make the app **public** ("Any account" under **Where can this GitHub App be inst
 | **Webhook secret** | A long random value. LibreChat reads it through `webhookSecret` |
 | **Callback URL** | `<LibreChat address>/events/connect/github`, the page in LibreChat that finishes a connection. The **Connections** dialog shows the exact value for your deployment, base path included |
 | **Request user authorization (OAuth) during installation** | On. It is what makes GitHub return a `code` after an install |
-| **Repository permissions** | Read-only **Metadata** (always granted), **Pull requests**, **Checks** and **Issues** |
+| **Repository permissions** | Read-only **Metadata** (always granted), **Pull requests**, **Checks** and **Issues**. **Issues** and **Pull requests** need read and write if subscriptions should [reply](#replies) on GitHub |
 | **Organization permissions** | Read-only **Members**, needed to confirm that the person connecting an organization's installation administers that organization |
 | **Subscribe to events** | Pull request, Pull request review, Pull request review comment, Issue comment, Check suite |
 
@@ -106,7 +109,7 @@ read -rs CODE   # paste the code
 ( umask 077; gh api -X POST "/app-manifests/$CODE/conversions" > app.json ); unset CODE
 ```
 
-`app.json` holds `id`, `pem`, `webhook_secret`, `client_id` and `client_secret`, the five values [Enable](#enable) asks for. Treat the `code` and the file as secrets, and delete the file once the values are in your environment.
+For [replies](#replies) on GitHub, set `"issues": "write"` and `"pull_requests": "write"` instead. `app.json` holds `id`, `pem`, `webhook_secret`, `client_id` and `client_secret`, the five values [Enable](#enable) asks for. Treat the `code` and the file as secrets, and delete the file once the values are in your environment.
 
 What each permission is for:
 
@@ -115,7 +118,7 @@ What each permission is for:
 - **Metadata** covers the questions LibreChat asks GitHub about a repository: which installation holds it, when an agent watches a pull request (a repository the connection's installation does not hold is refused, even a public one it could read), and whether the account that caused an event may write to it.
 - **Members** (organization) is asked once per connection, to confirm the person connecting an organization's installation is one of its administrators.
 
-The app needs no write permission. LibreChat never writes to GitHub through it; whatever an agent does to a repository it does with its own tools. GitHub also sends every app the `installation` event without a subscription, and LibreChat uses it to follow an installation being suspended, resumed or removed.
+Without the optional write access, LibreChat never writes to GitHub through the app; whatever an agent does to a repository it does with its own tools. With it, the app only posts a subscription's [replies](#replies). GitHub also sends every app the `installation` event without a subscription, and LibreChat uses it to follow an installation being suspended, resumed or removed.
 
 These are the events LibreChat reads. Every other event or action is answered `202` and ignored.
 
@@ -142,7 +145,7 @@ Create an OAuth application in a Linear workspace you administer, under **Settin
 | **Data change events** | **Issues** and **Comments** |
 | **App events** | **Agent session events** and **Permission changes** |
 
-Turning on agent session events makes Linear show the app's agent UI in every workspace it is installed in. LibreChat accepts those deliveries but does not start runs from them yet, so try it in a test workspace first.
+Turning on agent session events makes Linear show the app in its mention and delegate menus, with an agent session for each conversation with it, in every workspace it is installed in. A subscription that listens for session events answers each session; one that does not leaves it unanswered, so try it in a test workspace first.
 
 Scopes are not set on the application. The install link asks for `read`, `write`, `app:assignable` and `app:mentionable`. After creating it, copy the **Client ID**, the **Client secret** and the **Webhook signing secret**.
 
@@ -153,6 +156,8 @@ LibreChat reads these Linear events:
 | `Issue` | `create` | An issue is created |
 | `Issue` | `update` | An issue is updated |
 | `Comment` | `create` | A comment is posted on an issue |
+| `AgentSessionEvent` | `created` | Someone mentions the agent or delegates an issue to it |
+| `AgentSessionEvent` | `prompted` | Someone writes to the agent in its session. A request to stop starts no run and ends the session's running turn |
 
 A Linear delivery is answered `200`. Its signature and its signed time are checked: a delivery more than `linear.toleranceSeconds` (60) away from the server's clock is refused.
 
@@ -220,7 +225,7 @@ Connecting proves four things: the link was started by this person in this tenan
 <Steps>
 <Step>
 
-Open **Event connections** from the account menu, or the Agent Builder's **Events** section and **Manage connections**. With nothing connected it is a button in the empty state; otherwise it is the plug button beside **Add event subscription**. The same list is also at `<LibreChat address>/events/connect`, which needs no agent and no `AGENT_EVENTS` permission.
+Open **Automations** from the account menu and its **Connections** tab, or the Agent Builder's **Events** section and **Manage connections**. The same list is also at `<LibreChat address>/events/connect`, which needs no agent and no `AGENT_EVENTS` permission.
 
 </Step>
 <Step>
@@ -270,6 +275,28 @@ Any service that signs its webhooks the [Standard Webhooks](https://www.standard
 
 The routes behind the list are `GET /api/agents/events/setup/sources`, `POST /api/agents/events/setup/sources`, `POST /api/agents/events/setup/sources/:id/rotate`, `POST /api/agents/events/setup/sources/:id/retire` and `DELETE /api/agents/events/setup/sources/:id`; writes need `manage:events`.
 
+### GitHub token connections
+
+A token connection connects GitHub without an app. Someone adds a token of their own GitHub account, each of their subscriptions on it names its repositories, and LibreChat creates and keeps the webhooks itself. They are off until `connections.kinds` lists `github_token`:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    events:
+      enabled: true
+      connections:
+        kinds: [github_app, linear_app, webhook, github_token]
+```
+
+With the kind listed and no `github` block, GitHub runs on token connections alone. Taking `github_token` off the list stops new token connections only; existing ones keep delivering and keep their webhooks in line.
+
+- **Adding one.** Any user with the agent events permission adds one from **Connect GitHub with a token** in **Connections**. The token is checked against GitHub, stored encrypted and never shown again. It has to be allowed to manage webhooks: a fine-grained token with **Webhooks** (read and write) on those repositories, or a classic token with `admin:repo_hook`, and `admin:org_hook` for an organization. A token connection is owned by whoever added it and shared with nobody else until its owner shares it.
+- **Repositories.** A subscription on a token connection has to name its repositories, as `owner/name`, or `owner/*` for an account's or organization's every repository. Saving is refused with `400 subscription_repositories` when it names none, `403 subscription_hooks` when the token cannot manage a webhook there (no admin on the repository, or the organization's hooks cannot be listed), and `503 connection_unavailable` when GitHub cannot be reached.
+- **Webhooks.** There is one webhook per repository or organization the subscriptions name. It delivers the events those subscriptions listen for (every event, when one of them watches), posts to the connection's own address `<DOMAIN_SERVER>/api/agents/events/in/github/<connection>`, and is signed with a secret of the connection's own. Filters, conditions, fields, grouping, the rule on who can start a run and `watch` work as with an app; write access and watches are asked with the token.
+- **Upkeep.** Requests never call GitHub to reconcile. One replica, the same leader that runs redelivery and token renewal, brings each token connection's webhooks in line with its subscriptions every `connections.reconcileSeconds` (60), or at once when a subscription changes. A pass takes at most `connections.reconcileBatch` (50) connections. One whose webhooks are in line is checked against GitHub again after `connections.refreshMinutes` (360), which repairs a webhook deleted or disabled there. When looking for its own webhooks, a pass reads at most `connections.hookPages` (10) pages of 100 per repository or organization.
+- **Removal.** Removing a token connection suspends it at once, and its address refuses deliveries. The job deletes its webhooks, then keeps the record for a short grace period and sweeps every repository and organization it ever used once more before removing it, so a webhook created late is still found and deleted.
+- **What it does not do.** A token connection never [replies](#replies): a comment made with the token would read as that person's own and wake their own subscriptions. GitHub redelivery is for the app only.
+
 ### Ownership and sharing
 
 A connection (a GitHub installation, a Linear workspace or a webhook source) is a shared credential, the way a workflow tool treats one: it has an owner and is shared through the same permission system as agents and prompts.
@@ -281,6 +308,8 @@ A connection (a GitHub installation, a Linear workspace or a webhook source) is 
 - A connection that is not shared with someone reads to them as missing, so its existence is not given away.
 
 Nothing changed on upgrade. At startup every existing connection was given an owner, the user who connected it, and shared with its whole tenant. A newly connected install or added webhook source is adopted the same way, so a connection works for everyone until its owner narrows the share. A connection an older replica binds during a rolling upgrade is adopted the first time it is refused.
+
+A connection's usage counts (how many subscriptions and watches stop if it is removed) are shown only to someone it is shared with or who holds `manage:events`; anyone else gets the same `404 CONNECTION_NOT_FOUND` as for a connection that does not exist.
 
 Deleting a user removes that user's shares, but keeps connections other people use; one left without an owner stays usable through its remaining shares and manageable by `manage:events` holders.
 
@@ -363,6 +392,26 @@ Both paths answer a refusal with the same codes:
 | `503 CONNECTION_GITHUB_UNAVAILABLE` | GitHub could not be reached or is limiting requests; `Retry-After` is set when GitHub named a wait |
 
 Every write, from either path, is recorded in the audit log as `event_connection.bound`, `.suspended`, `.resumed` or `.removed`.
+
+## Replies
+
+A subscription whose owner ticks **Reply where the event came from** (`after: [{ kind: 'reply' }]` in the API) posts the run's answer back once the run ends: a comment on the GitHub pull request, a reply in a review comment's thread, or a comment on the Linear issue. Linear agent sessions are always answered in the session, whatever the option. Within seconds of a session event, LibreChat shows it a passing "Working on it" thought, as Linear expects; the run's answer then completes the session, and a run that did not finish answers with an error. When a person stops the agent in Linear, the session's running turn is ended and its queued deliveries are withdrawn.
+
+- **Permissions.** GitHub replies need the app's **Issues** and **Pull requests** permissions with write access. Linear replies use the install's `write` scope, which the install already asks for.
+- **Once.** The post is claimed on the run's record after the run ends, so a replay, a resume or another replica posts nothing a second time.
+- **No loop.** The deployment's own app's comments never wake an agent, even for a subscription that lets bots in.
+- **Never a run failure.** A post that fails is recorded on the run by code and shown on the subscription's card in words: `reply_forbidden` (the app lacks write access), `reply_missing`, `reply_limited`, `reply_unavailable`, `reply_empty`, `run_failed` and `reply_unconfigured`.
+- **Not everywhere.** Webhook sources have nowhere to reply, and GitHub token connections never reply; the option is shown disabled with the reason.
+
+## Activity and the event log
+
+Every event a subscription hears of is recorded once per subscription: queued to start a chat or to continue one, already handled, skipped with the rule's code, or not queued. The owner reads it as the subscription's **Activity**, joined with the run each queued event started and its chat, and as the **Activity** tab of Automations across all their subscriptions and schedules. Someone holding `manage:events` also has **All activity**, every owner's events in the tenant.
+
+Entries hold codes, ids, the item's label and link, and who acted: never an event's text or an upstream error. They expire after `log.retentionDays` (30), and one read returns `log.pageSize` (20) entries. The log also stops a redelivered event from running twice for the same subscription under another route.
+
+**Test with a sample event** runs a sample of one of the subscription's event types through the same filters, conditions, field filling and grouping a real event gets, and returns what it would do without starting anything.
+
+The routes are `GET /api/agents/events/activity` (the caller's own, across subscriptions), `GET /api/agents/events/subscriptions/:id/activity`, `POST /api/agents/events/subscriptions/:id/test`, and `GET /api/agents/events/setup/activity` for `manage:events`. A schedule's run history comes from `GET /api/schedules/runs`, sized by [`interface.schedules.history`](/docs/configuration/librechat_yaml/object_structure/interface#schedules).
 
 ## Limits
 
@@ -494,6 +543,8 @@ Other things you or your users may see:
 | Log: `… delivery refused (provider_missing)` | The connection was suspended or removed |
 | Log: `… delivery refused (rbac_denied)` | The owner lost access to the agent or the `AGENT_EVENTS` permission, or the subscription's connection is no longer shared with them |
 | Subscription dialog or API: `404 connection_not_found` for a connection that exists | It is not shared with that user. Share it with them, or with everyone in the tenant |
+| Saving on a token connection: `subscription_repositories`, `subscription_hooks` or `connection_unavailable` | No repository named, the token cannot manage a webhook there, or GitHub could not be reached. See [GitHub token connections](#github-token-connections) |
+| Card: "The answer was not posted back: the app may not write there…" | `reply_forbidden`: give the GitHub App read and write access to **Issues** and **Pull requests** |
 | Card: "Skipped: hourly run limit reached" | `runs.perHour`, the owner's own cap, or `runs.maxPerHour` |
 | Card: "Runs without tools" or "Changed: allow tools again" | No tool access is recorded, or it ended with an edit |
 | Log: `[events] a delivery arrived but the GitHub App settings do not resolve` | The `503` `unconfigured` case above |
