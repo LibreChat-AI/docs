@@ -1,0 +1,346 @@
+---
+title: 部署 Gateway
+description: 前提条件、Docker Compose 与源码部署设置，以及渠道网关在组织工作区或手动连接模式下的验证。
+icon: Server
+---
+
+渠道网关是一个独立服务,用于将 LibreChat 连接到 Slack。本指南面向运行 LibreChat 的运维人员。网关就绪后,管理员和智能体所有者可继续参阅 [Slack 指南](/docs/features/agent_channels/slack)。
+
+<Callout type="warning" title="Beta 及可选启用功能">
+Agent Channels 随 LibreChat **v0.8.9** 及更高版本提供。LibreChat 与网关请使用相同的版本。不使用 Channels 的部署无需进行以下任何配置。
+</Callout>
+
+## 选择模式 [#choose-a-mode]
+
+| | 组织工作区 | 手动连接 |
+| --- | --- | --- |
+| 网关进程 | 所有已注册 Slack 应用共用一个网关 | 每个连接一个网关 |
+| Slack 传输方式 | Webhook,因此网关需要一个公共 HTTPS 地址 | Socket Mode(无入站流量)或 Webhook |
+| Slack 凭据 | 由管理员在 LibreChat 中输入 | 由智能体所有者在 Agent Builder 中输入,另外在网关中为 Socket Mode 提供应用级令牌 |
+| 启用方式 | `SLACK_WORKSPACES_ENABLED=true` | `librechat.yaml` 中的 `endpoints.agents.channels` |
+
+**Socket Mode**(套接字模式)表示网关会主动向 Slack 建立出站连接,因此无需从互联网访问网关。**Webhook**(Webhook 模式)表示 Slack 会向网关发送 HTTPS 请求,这要求网关具有公网地址。
+
+选择**组织工作区**,除非您无法公开 HTTPS 端点。这种方式无需为每个连接进行部署工作,管理员可以直接通过界面管理所有内容。使用 Kubernetes?请先阅读本页了解前置条件,然后按照 [Kubernetes 与 Helm](/docs/features/agent_channels/deployment/kubernetes) 的说明操作。
+
+## 先决条件 [#prerequisites]
+
+<Callout type="info" title="检查清单">
+- 支持事务的 **MongoDB** 部署,例如副本集。请参阅[数据库要求](#database-requirement)。
+- **Remote Agents** 使用的权限需要授予将使用该机器人的每个角色，可在[管理面板](/docs/features/admin_panel)中设置，或通过[`interface.remoteAgents`](/docs/configuration/librechat_yaml/object_structure/interface#remoteagents)进行配置。默认的 `USER` 角色不具备此权限。
+- Agents API 密钥认证保持启用(默认设置),因为网关会使用短期绑定的密钥来执行每个请求。
+- 一个至少 32 个字符的私有 **`CHANNEL_SERVICE_TOKEN`**,需要在 LibreChat 和网关中保持一致。可使用 `openssl rand -hex 32` 生成。
+- **`DOMAIN_CLIENT`** 设置为 LibreChat 的公共访问地址,以确保账户关联链接和审核链接指向正确的站点。
+- 为组织工作区准备：LibreChat 的公网 **HTTPS** 地址，以及网关 Slack 回调所使用的公网 **HTTPS** 地址。
+</Callout>
+
+服务令牌只允许网关调用 LibreChat 的私有通道 API。它不能被用作浏览器会话，也不能作为通用的 Agents API 密钥使用，并且绝不应出现在客户端代码、Slack 消息或日志中。
+
+### 数据库要求 [#database-requirement]
+
+由于渠道会同时写入连接、运行和投递回执,数据库必须支持**事务**和**部分索引**。已存储的[后台 Responses](/docs/features/background_responses) 同样有此要求。
+
+| 数据库 | 能否运行 Agent Channels? |
+| --- | --- |
+| MongoDB 副本集,包括单成员本地副本集 | 是 |
+| MongoDB Atlas | 是 |
+| 独立 MongoDB | 否。LibreChat 可正常运行,但 channels 和已存储的后台 Responses 不可用。 |
+| FerretDB 2.7 | 否 |
+| Amazon DocumentDB 4.0 | 否。[不支持部分索引](https://docs.aws.amazon.com/documentdb/latest/devguide/indexes-single-field.html)。 |
+
+其他兼容 MongoDB 的引擎需要先经过验证。当事务不可用时,渠道请求会以 `transactions_unavailable` 失败,Agent Builder 会说明该要求。即使您的连接优先使用从节点,事务性读取始终会发送到主节点。
+
+对于 Docker Compose,`docker-compose.mongo-replica.yml` 覆盖文件会将内置的 MongoDB 转换为单成员副本集。在将其应用于已包含数据的数据库之前,请先阅读 [Existing local data](#existing-local-data)。
+
+## 组织工作区 [#organization-workspaces]
+
+一个共享网关可为管理员注册的每个 Slack 应用提供服务。完成一次性设置后，无需为每个工作区单独配置进程、令牌或部署更改。
+
+<FlowDiagram summary="为组织工作区配置路由:Slack 回调通过你的 HTTPS 代理转发至网关,而应用和 OAuth 回调则转发至 LibreChat" direction="both">
+  <FlowNode icon="Slack" title="Slack" label="通过 HTTPS 发送事件和按钮点击" />
+  <FlowNode icon="Shield" title="HTTPS 代理" label="将路由 /slack/events/ 和 /slack/interactions/ 转发至网关" />
+  <FlowNode icon="Network" title="渠道网关" label="容器中的端口 8080,主机上的 127.0.0.1:3081" />
+  <FlowNode icon="Server" title="LibreChat API" label="为应用及 Slack OAuth 回调提供服务" />
+</FlowDiagram>
+
+<Steps>
+<Step>
+
+**设置环境。** 将以下值添加到 LibreChat 的 `.env` 中,替换 localhost 默认值。请勿将该文件纳入版本控制。
+
+```dotenv filename=".env"
+DOMAIN_SERVER=https://chat.example.com
+DOMAIN_CLIENT=https://chat.example.com
+CHANNEL_SERVICE_TOKEN=<output of openssl rand -hex 32>
+LIBRECHAT_IMAGE_TAG=v0.8.9
+# Optional: a separate public origin for Slack callbacks
+# SLACK_GATEWAY_URL=https://slack.example.com
+```
+
+`DOMAIN_SERVER`、`DOMAIN_CLIENT` 和 `SLACK_GATEWAY_URL` 必须是公共 HTTPS 地址,且不能包含首尾空白字符,并需包含所有基础路径。在此模式下,LibreChat 会拒绝使用 localhost 或私有地址启动。若未设置 `SLACK_GATEWAY_URL`,Slack 回调将使用 `DOMAIN_SERVER`。
+
+</Step>
+<Step>
+
+**启动 LibreChat 和网关。** 在 LibreChat 目录中,按照常规方式准备好 `librechat.yaml` 后:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels up -d api meilisearch channel-gateway
+```
+
+如果您使用外部支持事务的数据库,请省略 `docker-compose.mongo-replica.yml`,并通过您常用的 Compose 覆盖文件提供其连接信息。之后的所有命令都请使用相同的文件和项目名称。
+
+</Step>
+<Step>
+
+**配置 Slack 回调路由。** 将你的 HTTPS 代理配置为把 `/slack/events/` 和 `/slack/interactions/` 转发到网关，并保留完整路径。其他所有请求（包括位于 `/api/channels/workspaces/oauth/callback` 的 OAuth 回调）均转发到 LibreChat。
+
+<Tabs items={['Caddy', 'nginx']}>
+<Tabs.Tab>
+
+```text filename="Caddyfile"
+chat.example.com {
+  handle /slack/events/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle /slack/interactions/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle {
+    reverse_proxy 127.0.0.1:3080
+  }
+}
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```nginx filename="nginx.conf"
+location /slack/events/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location /slack/interactions/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location / {
+  proxy_pass http://127.0.0.1:3080;
+}
+```
+
+</Tabs.Tab>
+</Tabs>
+
+共享覆盖层在 `127.0.0.1:3081` 上发布网关;如需更改,请设置 `CHANNEL_GATEWAY_PORT`。同一 Compose 网络中的代理可以改用 `http://channel-gateway:8080`。如果您取消注释 `SLACK_GATEWAY_URL` 以使用单独的主机名(例如 `https://slack.example.com`),请将该主机名上的 `/slack/events/` 和 `/slack/interactions/` 转发到网关,同时将 `/api/channels/workspaces/oauth/callback` 及应用流量保留在 `DOMAIN_SERVER` 上。请将网关的健康检查和指标路径保持私有。
+
+</Step>
+<Step>
+
+**检查就绪状态**,具体操作见[验证网关](#verify-the-gateway)。然后交由管理员[连接 Slack 工作区](/docs/features/agent_channels/slack/organization_setup)。
+
+</Step>
+</Steps>
+
+<Accordions type="single" collapsible>
+<Accordion title="SLACK_WORKSPACES_ENABLED 开启的功能">
+
+共享覆盖层会在 API 上设置 `SLACK_WORKSPACES_ENABLED=true`。它会强制应用这些设置,同时保留 `librechat.yaml` 中的其余内容:
+
+- `endpoints.agents.channels.enabled: true`
+- `endpoints.agents.channels.transport: webhook`
+- `endpoints.agents.channels.slackApp.enabled: true`
+- `endpoints.agents.remoteApi.background.enabled: true`
+
+在没有该变量的情况下,仅由 YAML 控制这些设置。由于传输方式变为 webhook,同一部署上任何已存在的手动连接都必须同样使用 webhook。
+
+在共享模式下,网关不需要 `CHANNEL_ID`、`CHANNEL_TENANT_ID` 或 `SLACK_APP_TOKEN`;覆盖配置会将它们清空。Slack 应用凭据由管理员录入,并以加密形式存储在数据库中。
+
+</Accordion>
+<Accordion title="从未发布的代码检出版本进行构建">
+
+在**每一条** Compose 命令中,将 `-f docker-compose.channels-build.yml` 紧跟在 `-f docker-compose.channels.yml` 之后添加,并使用 `up -d --build` 代替拉取镜像。这样会从您的代码检出目录构建 LibreChat 和 gateway。
+
+</Accordion>
+</Accordions>
+
+## 手动连接 [#manual-connection]
+
+每个手动连接都会拥有各自的网关进程,并绑定到该连接的 ID。连接需要先由 agent 所有者创建,因此设置过程需要你与他们之间来回沟通一次。
+
+<Steps>
+<Step>
+
+**在 `librechat.yaml` 中启用频道。** 这两个设置的默认值均为 `false`:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+    channels:
+      enabled: true
+      transport: socket_mode # or webhook
+      # Required for webhook: the gateway's public HTTPS origin
+      # gatewayUrl: https://gateway.example.com
+```
+
+使用 `socket_mode` 时,网关会主动向 Slack 建立出站连接,无需公开 URL。使用 `webhook` 时,请将 `gatewayUrl` 设置为 HTTPS 源地址,且不得包含凭据、查询参数或片段;生成的 Slack 清单会指向该地址。
+
+</Step>
+<Step>
+
+**启动 LibreChat。** 在 `.env` 中设置 `CHANNEL_SERVICE_TOKEN` 和 `LIBRECHAT_IMAGE_TAG`,然后启动应用程序:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml up -d --pull always api meilisearch
+```
+
+</Step>
+<Step>
+
+**让智能体所有者创建连接。** 他们按照 [手动连接](/docs/features/agent_channels/slack/manual_setup) 的步骤操作,并将 **连接 ID** 发送给你。若使用 Socket Mode,他们还需提供 Slack 应用级令牌(`xapp-`,需具备 `connections:write` 权限)。
+
+</Step>
+<Step>
+
+**配置并启动网关。** 将连接信息添加到 `.env`:
+
+```dotenv filename=".env"
+CHANNEL_ID=<connection ID from the Agent Builder>
+CHANNEL_TENANT_ID=_
+# Socket Mode only
+SLACK_APP_TOKEN=xapp-...
+```
+
+保持 `CHANNEL_TENANT_ID` 为 `_`,除非你以多租户模式运行 LibreChat,在这种情况下请使用该连接的确切租户 ID。然后启动网关:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml --profile channels up -d --pull always channel-gateway
+```
+
+</Step>
+<Step>
+
+**对于 webhook 传输方式**,请通过你的 HTTPS 代理将这些路径路由到网关。在此模式下,覆盖配置不会发布主机端口,因此请在同一 Compose 网络上运行代理,并转发到 `http://channel-gateway:8080`,或在你的 Compose 覆盖文件中为 `channel-gateway` 添加 `ports` 条目。ID 已进行 URL 编码:
+
+```text
+https://gateway.example.com/slack/events/<tenantId>/<connectionId>
+https://gateway.example.com/slack/interactions/<tenantId>/<connectionId>
+```
+
+</Step>
+<Step>
+
+**检查就绪状态**,具体步骤见[验证网关](#verify-the-gateway)。
+
+</Step>
+</Steps>
+
+网关会从 LibreChat 获取机器人令牌和签名密钥,因此这些信息永远不会写入其环境变量中。随附的 `channel-gateway` 服务仅支持一个手动连接。每个额外的连接都需要其自己的网关进程,并配置自己的 `CHANNEL_ID`(若使用 Socket Mode,还需配置 `SLACK_APP_TOKEN`)。例如,可以[从源码运行](#run-from-source),或者在您自己的 Compose 覆盖文件中定义为服务。如果您预计需要多个机器人,可以使用组织工作区,由同一个网关为所有机器人提供服务。
+
+### 从源代码运行 [#run-from-source]
+
+该网关也可以作为普通的 Node.js 24 进程运行。它通过 HTTP 与 LibreChat 通信,从不连接 MongoDB。
+
+```sh
+npm ci
+npm run build:packages
+npm run build --workspace @librechat/channel-gateway
+node --env-file=/secure/channel-gateway.env packages/channel-gateway/dist/main.cjs
+```
+
+```dotenv filename="channel-gateway.env"
+LIBRECHAT_INTERNAL_URL=http://127.0.0.1:3080
+CHANNEL_SERVICE_TOKEN=<same value as LibreChat>
+CHANNEL_TENANT_ID=_
+CHANNEL_ID=<connection ID>
+SLACK_TRANSPORT=socket_mode
+SLACK_APP_TOKEN=xapp-...
+```
+
+对于组织工作区,请省略 `CHANNEL_ID`、`SLACK_APP_TOKEN` 和 `SLACK_TRANSPORT`(或设置 `SLACK_TRANSPORT=webhook`);`CHANNEL_ID` 为空时将选择共享模式,该模式要求使用 webhook 传输方式,如果设置了 `SLACK_TRANSPORT=socket_mode`,启动将失败。`npm run backend:dev` 仅启动 LibreChat,不会启动网关。如果你复用 LibreChat 的 `.env`,请显式设置 `PORT=8080`,以免网关尝试占用 LibreChat 的端口。
+
+## 现有本地数据 [#existing-local-data]
+
+副本覆盖层可以就地转换内置的 MongoDB,但请像对待任何数据库迁移一样对待它:
+
+1. 备份数据库。
+2. 停止 LibreChat、所有网关，然后停止 MongoDB。
+3. 保留现有的 `data-node` 目录及其卷,请勿删除。
+4. 使用相同的数据目录和副本覆盖层重新启动。
+5. 在启用网关之前，请先确认现有用户和对话数据完好无损，并在今后每次重启时都保留该覆盖层（overlay）配置。
+
+初始化仅会配置位于 `mongodb:27017` 且未配置的本地 `rs0` 成员,保留现有文档,并拒绝更改不同的副本集配置。单成员副本集可启用事务,但不提供高可用性。对于生产环境,请遵循 MongoDB 的[从独立实例转换为副本集](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/)指南,并采用您通常使用的安全和备份措施。切勿对外部数据库运行本地初始化程序。
+
+## 网关设置 [#gateway-settings]
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `CHANNEL_SERVICE_TOKEN` | 必填 | 私有渠道 API 的共享密钥。至少 32 个字符,且需与 LibreChat 中的值相同。 |
+| `LIBRECHAT_INTERNAL_URL` | `http://localhost:3080` | 网关访问 LibreChat 的地址。在容器内,`localhost` 指向容器自身;Compose 覆盖文件使用 `http://api:3080`。 |
+| `CHANNEL_ID` | 空(共享模式) | 手动模式:Agent Builder 中的连接 ID。不是 Slack 频道 ID 或智能体 ID。 |
+| `CHANNEL_TENANT_ID` | Compose 覆盖文件中为 `_` | 手动模式:连接所属的确切租户。单租户部署请使用 `_`。 |
+| `SLACK_TRANSPORT` | 从 LibreChat 获取 | 可选检查项:`webhook` 或 `socket_mode`。如果与 `librechat.yaml` 中的设置不一致,启动将失败。 |
+| `SLACK_APP_TOKEN` | 无 | 仅用于手动 Socket Mode:同一 Slack 应用的应用级令牌。 |
+| `PORT` | `8080` | HTTP 端口。 |
+| `LISTEN_HOST` | `0.0.0.0` | 监听地址。仅主机内运行的进程请使用 `127.0.0.1`。 |
+| `APP_TITLE` | `LibreChat` | **Open in LibreChat** 等按钮中显示的名称。1-40 个字符,且不得包含 `<`、`>` 或 `\|`。 |
+| `API_CALL_TIMEOUT_MS` | `10000` | 每次调用 LibreChat 或 Slack 的超时时间。 |
+| `AGENT_INVOKE_TIMEOUT_MS` | `120000` | 启动后台 Response 的超时时间。智能体运行本身可能耗时更长。 |
+
+行为设置(例如原生代理会话、生命周期反应以及签名窗口)位于 `librechat.yaml` 中的 `endpoints.agents.channels` 下;网关在启动时从 LibreChat 加载这些设置。旧的 `SLACK_NATIVE_SESSIONS`、`SLACK_LIFECYCLE_REACTIONS` 和 `SLACK_SIGNATURE_TOLERANCE_SECS` 变量会导致网关启动报错并停止运行。完整的 [`channels` 配置参考](/docs/configuration/librechat_yaml/object_structure/agents#channels)请参阅此处。
+
+## 验证网关 [#verify-the-gateway]
+
+网关在其端口上暴露以下端点:
+
+| 端点 | 是否公开? | 用途 |
+| --- | --- | --- |
+| `/slack/events/...` | 是,用于 webhook 传输 | Slack 事件回调 |
+| `/slack/interactions/...` | 是,用于 webhook 传输 | Slack 按钮和表单回调 |
+| `/livez` | 否 | 进程处于存活状态。 |
+| `/readyz`, `/healthz` | 否 | 启动完成且 Slack 传输已就绪。在此之前返回 `503`。 |
+| `/metrics` | 否 | Prometheus 指标。 |
+
+使用启动容器时相同的 Compose 文件来检查容器及其日志:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels ps -a
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels logs --tail=100 api mongodb-init channel-gateway
+```
+
+对于手动连接,请省略 `docker-compose.slack-workspaces.yml`。`mongodb-init` 以状态 `0` 退出是正常的。API 和网关应处于运行状态且运行正常。
+
+| 问题 | 可能原因 |
+| --- | --- |
+| 网关调用 LibreChat 返回 `401` | 两端的 `CHANNEL_SERVICE_TOKEN` 不一致，或 `LIBRECHAT_INTERNAL_URL` 指向了另一个实例。 |
+| 网关一直处于未就绪状态 | 传输方式与 `librechat.yaml` 不匹配、手动连接未激活，或 Socket Mode 令牌属于另一个应用。更改传输方式或 Slack 应用后，请重启网关。 |
+| LibreChat 报错 "Invalid shared Slack setup" | 域名或网关 URL 不是公网 HTTPS。 |
+
+最后的检查是端到端的:在 Slack 中关联账户,然后向机器人发送一个新请求。参见 [在 Slack 中使用智能体](/docs/features/agent_channels/slack/using_slack)。
+
+## 停止或移除网关 [#stop-or-remove-the-gateway]
+
+用相同的 Compose 文件和 `stop channel-gateway` 将其停止。若要完全关闭频道功能,请先清除 API 生效的 `SLACK_WORKSPACES_ENABLED` 覆盖项(使用共享的 Compose 覆盖文件时,去掉 `-f docker-compose.slack-workspaces.yml`;如果在 `.env` 或进程环境中设置了 `SLACK_WORKSPACES_ENABLED=true`,则将其移除),如果你是手动启用的,还需在 `librechat.yaml` 中设置 `endpoints.agents.channels.enabled: false`,然后重新创建或重启 `api` 服务。保留副本集:停止网关不需要转换或删除任何数据。
+
+## 后续步骤 [#next-steps]
+
+<Cards num={3}>
+  <Card title="Kubernetes 与 Helm" href="/docs/features/agent_channels/deployment/kubernetes" arrow>
+    使用 LibreChat Helm Chart 部署网关。
+  </Card>
+  <Card title="连接 Slack 工作区" href="/docs/features/agent_channels/slack/organization_setup" arrow>
+    交给管理员注册该应用。
+  </Card>
+  <Card title="网关参考" href="/docs/features/agent_channels/deployment/reference" arrow>
+    私有 API 与交付恢复。
+  </Card>
+</Cards>

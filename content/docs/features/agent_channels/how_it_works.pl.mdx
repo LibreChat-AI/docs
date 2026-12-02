@@ -1,0 +1,145 @@
+---
+title: Jak to działa
+description: >-
+  Architektura stojąca za Agent Channels, od przychodzącej wiadomości po
+  dostarczoną odpowiedź, oraz sposób, w jaki rozmowy, tożsamości i wdrożenia ze
+  sobą współdziałają.
+icon: Workflow
+---
+
+Kanały Agentów dodają do LibreChat trzy elementy: **bramę** (gateway), która komunikuje się z aplikacją do przesyłania wiadomości, **powiązania kont**, które łączą każdego zewnętrznego użytkownika z kontem LibreChat, oraz **trwałe uruchomienia** (durable runs), które zapewniają, że każde żądanie zostanie wykonane i otrzyma odpowiedź dokładnie raz. Ta strona wyjaśnia każdy z nich na przykładzie Slacka, obecnie obsługiwanej platformy.
+
+## Podstawowe elementy składowe [#the-building-blocks]
+
+<FlowDiagram summary="Komponenty kanałów agentów, od aplikacji do obsługi wiadomości po bazę danych" direction="both">
+  <FlowNode icon="Slack" title="Aplikacja Slack" label="Dostarcza tożsamość bota i wysyła zdarzenia" />
+  <FlowNode icon="Network" title="Brama kanałów" label="Oddzielna usługa; weryfikuje żądania, formatuje i publikuje odpowiedzi" />
+  <FlowNode icon="Server" title="API LibreChat" label="Prywatne kanały routingu oraz działające w tle Responses API" />
+  <FlowNode icon="Database" title="MongoDB" label="Połączenia, linki, uruchomienia i rekordy dostarczenia; wymaga transakcji" />
+</FlowDiagram>
+
+| Komponent | Rola |
+| --- | --- |
+| Aplikacja Slack | Bot, z którym rozmawiają użytkownicy. Jej dane uwierzytelniające i uprawnienia określają, co bot może widzieć i publikować. |
+| Channel gateway | Samodzielna usługa Node.js (`packages/channel-gateway` w kodzie źródłowym LibreChat). Odbiera zdarzenia Slack, sprawdza ich podpisy, prosi LibreChat o zatwierdzenie i uruchomienie każdego żądania, a wynik dostarcza z powrotem do Slack. Nigdy nie odczytuje bezpośrednio bazy danych. |
+| LibreChat API | Podejmuje wszystkie decyzje: kto jest powiązany, kto może korzystać z którego agenta i co agent odpowiedział. Gateway łączy się z nim przez prywatne, chronione tokenem API. |
+| Background Responses | Każde żądanie jest uruchamiane jako zapisana, asynchroniczna [background Response](/docs/features/background_responses), dzięki czemu długie działania, zatwierdzenia i Stop działają tak samo jak w Agents API. |
+| Baza danych | Przechowuje połączenia, przypisania, powiązania kont, uruchomienia i potwierdzenia dostarczenia. Aktualizacje obejmują kilka dokumentów, dlatego baza danych musi obsługiwać transakcje. |
+
+## Dwa sposoby wdrożenia [#two-ways-to-deploy]
+
+Slack można połączyć na dwa sposoby. Oba korzystają z tego samego kodu bramy i tego samego zachowania środowiska uruchomieniowego, gdy tylko nadejdzie żądanie.
+
+| | Przestrzenie robocze organizacji | Ręczne połączenie |
+| --- | --- | --- |
+| Najlepsze dla | Organizacje, które chcą jednego bota Slack dla wielu agentów, zarządzanego z poziomu LibreChat | Pojedynczy agent lub wdrożenie, które nie może udostępnić publicznego punktu końcowego HTTPS |
+| Aplikacja Slack | Rejestrowana jednorazowo przez administratora w **Ustawienia → Konto → Slack** | Tworzona na podstawie manifestu, który LibreChat generuje dla agenta |
+| Brama | Jedna wspólna brama dla wszystkich zarejestrowanych aplikacji | Jeden proces bramy na każde połączenie |
+| Transport | Webhook (publiczny HTTPS) | Socket Mode (domyślnie, bez ruchu przychodzącego) lub webhook |
+| Kto może korzystać | Każdy połączony członek, każdy z własnym kontem | Każdy połączony członek lub tylko właściciel połączenia |
+| Agenci | Przypisz domyślnego agenta i agentów dla poszczególnych kanałów do tego samego bota | Jeden agent na jedną aplikację Slack |
+
+Zobacz [przegląd Slacka](/docs/features/agent_channels/slack), aby dokonać wyboru.
+
+## Cykl życia żądania [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**Slack wysyła zdarzenie.** Ktoś wspomina bota na kanale lub wysyła mu wiadomość bezpośrednią. Slack dostarcza zdarzenie przez HTTPS (webhook) lub połączenie Socket Mode.
+
+</Step>
+<Step>
+
+**Brama weryfikuje zdarzenie.** W trybie webhook sprawdza podpis żądania Slack oraz sygnaturę czasową. Potwierdza, że zdarzenie należy do zainstalowanego obszaru roboczego i aplikacji, ignoruje wiadomości od botów oraz edycje, usuwa wzmiankę o bocie z treści oraz potwierdza odbiór zdarzenia wobec Slack w ciągu dwóch sekund.
+
+</Step>
+<Step>
+
+**Brama znajduje agenta.** W przypadku przestrzeni roboczych organizacji przypisanie dla konkretnego kanału ma pierwszeństwo przed domyślnym przypisaniem bota. Wiadomości prywatne korzystają z ustawienia domyślnego. Jeśli nie ma żadnego przypisania, osoba otrzymuje prywatne powiadomienie zamiast odpowiedzi.
+
+</Step>
+<Step>
+
+**LibreChat sprawdza osobę.** Jeśli nadawca nie ma aktywnego powiązania konta, otrzymuje prywatny komunikat **Link account** i żądanie zostaje tutaj zatrzymane. W przeciwnym razie LibreChat sprawdza w tym momencie, czy jego konto jest aktywne, czy jego rola nadal zezwala na żądanie oraz czy ma dostęp Remote Access do agenta.
+
+</Step>
+<Step>
+
+**LibreChat zapisuje przebieg.** Żądanie jest zapisywane raz, z kluczem opartym na własnym identyfikatorze zdarzenia Slacka, dzięki czemu ponowna dostawa tego samego zdarzenia ze Slacka nigdy nie uruchamia agenta dwukrotnie.
+
+</Step>
+<Step>
+
+**Agent działa w tle.** Brama uruchamia w tle odpowiedź (Response) przy użyciu krótkotrwałego poświadczenia powiązanego z daną osobą i danym agentem. Podczas działania Slack wyświetla komunikat o pracy z przyciskiem **Stop** oraz przyciskiem **Review request**, gdy agent potrzebuje odpowiedzi lub zatwierdzenia.
+
+</Step>
+<Step>
+
+**Odpowiedź zostaje dostarczona.** Ostateczna odpowiedź jest konwertowana do formatowania Slack, pliki są przesyłane, a krótka stopka pokazuje koszt i czas. Każde wysłanie jest zapisywane z potwierdzeniem, dzięki czemu awaria sieci nigdy nie spowoduje zduplikowania odpowiedzi.
+
+</Step>
+</Steps>
+
+## Rozmowy i wątki [#conversations-and-threads]
+
+Wątek w Slacku odpowiada rozmowie w LibreChat, ale każda osoba w nim ma własną.
+
+- **Nowa wzmianka rozpoczyna nową rozmowę.** Wzmianka na najwyższym poziomie w kanale lub nowa wiadomość prywatna na najwyższym poziomie rozpoczyna świeżą rozmowę z agentem.
+- **Wspomnij o bocie ponownie, aby kontynuować rozmowę w wątku kanału.** Bot otrzymuje wiadomości z kanału tylko wtedy, gdy zawierają wzmiankę o nim, więc odpowiedź w wątku bez `@bot` nie zostanie przekazana do agenta. Odpowiedź zawierająca wzmiankę o bocie kontynuuje rozmowę.
+- **Każda osoba ma własny pas ruchu**, czyli prywatny ciąg zapytań i odpowiedzi w obrębie wątku. Gdy dwie osoby wspominają bota w tym samym wątku, każda z nich kontynuuje własną rozmowę, z własnymi plikami, zatwierdzeniami i historią. Nikt nie może kontynuować, zatrzymać ani zatwierdzić żądania innej osoby.
+- **Agent widzi wyłącznie wiadomość wywołującą.** Nie odczytuje wcześniejszych wiadomości z wątku w Slacku. Kontekst pochodzi z poprzednich próśb i odpowiedzi tej osoby w wątku.
+- **Żądania są wykonywane w kolejności.** Drugie żądanie osoby w tym samym wątku rozpoczyna się dopiero po zakończeniu pierwszego. Żądania od różnych osób lub z różnych wątków są wykonywane równolegle.
+
+Rozmowa również rozpoczyna się od nowa, gdy użytkownik ponownie połączy swoje konto lub gdy połączenie zostanie ponownie skonfigurowane.
+
+## Tożsamości i powiązania kont [#identities-and-account-links]
+
+Aplikacje do przesyłania wiadomości rozpoznają osoby po ich identyfikatorze użytkownika na danej platformie, a nie po koncie LibreChat. Powiązanie konta łączy oba te identyfikatory, i bez niego nic nie działa.
+
+Łączenie wymaga dwóch potwierdzeń, po jednym z każdej strony, dzięki czemu ani wyciekły link, ani sfałszowana wiadomość nie mogą podpiąć niewłaściwego konta.
+
+1. W Slacku bot wysyła prywatny przycisk **Link account**. Po jego kliknięciu otwiera się LibreChat, gdzie użytkownik się loguje i akceptuje powiązanie.
+2. Z powrotem w Slacku osoba wybiera **Potwierdź konto** z tego samego konta Slack.
+
+| Ustawienie | Domyślnie | Konfigurowane przez |
+| --- | --- | --- |
+| Czas ważności monitu o połączenie | 10 minut | `ticketLifetimeMs` |
+| Czas ważności połączenia konta | 30 dni | `linkLifetimeMs` |
+
+Linki są osobiste. Wygasają, gdy upłynie ich termin ważności, gdy dana osoba rozłączy je w **Ustawienia → Konto**, albo gdy połączenie zostanie wyłączone lub ponownie skonfigurowane. Wszystkie sytuacje unieważniające link znajdziesz w sekcji [Bezpieczeństwo i uprawnienia](/docs/features/agent_channels/security#account-links).
+
+### Tryby tożsamości [#identity-modes]
+
+Organizacyjne przestrzenie robocze zawsze korzystają z **kont indywidualnych dla każdego użytkownika**. Połączenia ręczne mogą wybrać:
+
+| Tryb | Kto może korzystać z bota | Czyje konto uruchamia agenta |
+| --- | --- | --- |
+| Konta indywidualne dla użytkowników | Każdy, kto powiąże swoje konto LibreChat | Osoba, która wysłała wiadomość |
+| Tylko właściciel kanału | Tylko osoba, która utworzyła połączenie | Właściciel połączenia, wyłącznie dla jego własnych wiadomości |
+
+Właściciel kanału tylko nie udostępnia swojego konta nikomu innemu. Inne osoby po prostu nie mogą korzystać z tego bota.
+
+## Niezawodność [#reliability]
+
+Platformy do obsługi wiadomości ponawiają zdarzenia, sieci gubią odpowiedzi, a serwery się restartują. Kanały agentów (Agent Channels) są zbudowane tak, aby przez cały ten proces zachować jedną zasadę: każde przyjęte żądanie jest wykonywane jednokrotnie i jest na nie odpowiadane jednokrotnie.
+
+- **Dzierżawy.** Pracownik bramy (gateway worker) przejmuje uruchomienie na ograniczony czas (`leaseMs`, domyślnie 60 sekund) i odnawia dzierżawę podczas pracy. Jeśli pracownik przestanie działać, uruchomienie przejmuje inny pracownik po wygaśnięciu dzierżawy.
+- **Potwierdzenia dostarczenia.** Każdy wpis w Slacku jest rejestrowany przed i po próbie jego wysłania. Jeśli wynik jest nieznany, brama sprawdza stan, zamiast wysyłać wiadomość ponownie, i wstrzymuje kolejkę tej osoby do czasu poznania wyniku.
+- **Stop to prośba.** **Stop** prosi LibreChat o anulowanie działania. Praca wykonana już przez narzędzie nie zostanie cofnięta, a wątek pokaże końcowy status po zakończeniu anulowania.
+
+Operatorzy mogą znaleźć procedurę odzyskiwania w [dokumentacji bramy](/docs/features/agent_channels/deployment/reference#delivery-recovery).
+
+## Powiązane strony [#related-pages]
+
+<Cards num={3}>
+  <Card title="Bezpieczeństwo i uprawnienia" href="/docs/features/agent_channels/security" arrow>
+    Role, uprawnienia i to, co każda osoba może, a czego nie może zrobić.
+  </Card>
+  <Card title="Odpowiedzi w tle" href="/docs/features/background_responses" arrow>
+    Model wykonania, na którym opierają się uruchomienia kanału.
+  </Card>
+  <Card title="Dokumentacja bramy" href="/docs/features/agent_channels/deployment/reference" arrow>
+    Prywatne API, odzyskiwanie dostarczania i limity operacyjne.
+  </Card>
+</Cards>

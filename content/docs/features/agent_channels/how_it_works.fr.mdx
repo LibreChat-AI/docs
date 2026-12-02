@@ -1,0 +1,145 @@
+---
+title: Comment ça fonctionne
+description: >-
+  L'architecture des Agent Channels, depuis un message entrant jusqu'à la
+  réponse livrée, ainsi que la manière dont les conversations, les identités et
+  les déploiements s'articulent entre eux.
+icon: Workflow
+---
+
+Les Canaux d'Agent ajoutent trois éléments à LibreChat : une **passerelle** qui communique avec l'application de messagerie, des **liens de compte** qui associent chaque utilisateur externe à un compte LibreChat, et des **exécutions durables** qui garantissent que chaque requête est exécutée et reçoit une réponse exactement une fois. Cette page explique chacun de ces éléments à l'aide de Slack, la plateforme actuellement prise en charge.
+
+## Les éléments de base [#the-building-blocks]
+
+<FlowDiagram summary="Composants des canaux d'agent, de l'application de messagerie à la base de données" direction="both">
+  <FlowNode icon="Slack" title="Application Slack" label="Fournit l'identité du bot et envoie des événements" />
+  <FlowNode icon="Network" title="Passerelle de canal" label="Service distinct ; vérifie les requêtes, formate et publie les réponses" />
+  <FlowNode icon="Server" title="API LibreChat" label="Routes de canal privé et API Responses en arrière-plan" />
+  <FlowNode icon="Database" title="MongoDB" label="Connexions, liens, exécutions et enregistrements de livraison ; nécessite des transactions" />
+</FlowDiagram>
+
+| Composant | Rôle |
+| --- | --- |
+| Application Slack | Le bot avec lequel les utilisateurs échangent. Ses identifiants et ses autorisations déterminent ce que le bot peut voir et publier. |
+| Passerelle de canal | Un service Node.js autonome (`packages/channel-gateway` dans le code source de LibreChat). Il reçoit les événements Slack, vérifie leurs signatures, demande à LibreChat d'admettre et d'exécuter chaque requête, puis renvoie le résultat à Slack. Elle ne lit jamais directement la base de données. |
+| API LibreChat | Prend toutes les décisions : qui est lié, qui peut utiliser quel agent, et ce que l'agent a répondu. La passerelle y accède via une API privée protégée par jeton. |
+| Réponses en arrière-plan | Chaque requête s'exécute sous forme de [Réponse en arrière-plan](/docs/features/background_responses) stockée et asynchrone, afin que les exécutions longues, les approbations et l'arrêt fonctionnent de la même manière que dans l'API Agents. |
+| Base de données | Stocke les connexions, les affectations, les liens de comptes, les exécutions et les accusés de réception de livraison. Les mises à jour portent sur plusieurs documents ; la base de données doit donc prendre en charge les transactions. |
+
+## Deux façons de déployer [#two-ways-to-deploy]
+
+Slack peut être connecté de deux manières. Les deux utilisent le même code de passerelle et le même comportement d'exécution une fois qu'une requête est reçue.
+
+| | Espaces de travail de l'organisation | Connexion manuelle |
+| --- | --- | --- |
+| Idéal pour | Les organisations qui souhaitent un seul bot Slack pour plusieurs agents, géré depuis LibreChat | Un agent unique, ou un déploiement qui ne peut pas exposer un point de terminaison HTTPS public |
+| Application Slack | Enregistrée une seule fois par un administrateur dans **Paramètres → Compte → Slack** | Créée à partir d'un manifeste que LibreChat génère pour l'agent |
+| Passerelle | Une passerelle partagée pour toutes les applications enregistrées | Un processus de passerelle par connexion |
+| Transport | Webhook (HTTPS public) | Socket Mode (par défaut, aucun trafic entrant) ou webhook |
+| Utilisateurs autorisés | Tous les membres liés, chacun avec son propre compte | Tous les membres liés, ou uniquement le propriétaire de la connexion |
+| Agents | Attribuer un agent par défaut et des agents par canal au même bot | Un agent par application Slack |
+
+Le [Aperçu de Slack](/docs/features/agent_channels/slack) vous aide à faire votre choix.
+
+## Le cheminement d'une requête [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**Slack envoie un événement.** Quelqu'un mentionne le bot dans un canal ou lui envoie un message direct. Slack transmet l'événement via HTTPS (webhook) ou une connexion Socket Mode.
+
+</Step>
+<Step>
+
+**La passerelle le vérifie.** En mode webhook, elle contrôle la signature de la requête de Slack ainsi que l'horodatage. Elle confirme que l'événement appartient à l'espace de travail et à l'application installés, ignore les messages provenant de bots et les modifications, supprime la mention du bot dans le texte, et accuse réception de l'événement auprès de Slack dans un délai de deux secondes.
+
+</Step>
+<Step>
+
+**La passerelle trouve l'agent.** Pour les espaces de travail de l'organisation, une affectation propre au canal prévaut sur l'affectation par défaut du bot. Les messages privés utilisent l'affectation par défaut. Si aucun agent n'est affecté, la personne reçoit un avis privé au lieu d'une réponse.
+
+</Step>
+<Step>
+
+**LibreChat vérifie la personne.** Si l'expéditeur n'a pas de liaison de compte active, il reçoit une invitation privée **Lier le compte** et la demande s'arrête ici. Sinon, LibreChat vérifie à ce moment-là que son compte est actif, que son rôle autorise toujours la demande et qu'il dispose de l'accès à distance (Remote Access) à l'agent.
+
+</Step>
+<Step>
+
+**LibreChat enregistre l'exécution.** La requête est stockée une seule fois, indexée par l'identifiant d'événement propre à Slack, de sorte qu'une livraison réessayée par Slack n'exécute jamais l'agent deux fois.
+
+</Step>
+<Step>
+
+**L'agent s'exécute en arrière-plan.** La passerelle démarre une réponse en arrière-plan à l'aide d'un identifiant éphémère lié à cette personne et à cet agent. Pendant son exécution, Slack affiche un message de travail avec **Arrêter**, ainsi que **Examiner la demande** lorsque l'agent a besoin d'une réponse ou d'une approbation.
+
+</Step>
+<Step>
+
+**La réponse est livrée.** La réponse finale est convertie au format Slack, les fichiers sont téléversés, et un court pied de page affiche le coût et la durée. Chaque message publié est consigné avec un reçu, de sorte qu'une panne réseau ne produit jamais de réponse en double.
+
+</Step>
+</Steps>
+
+## Conversations et fils de discussion [#conversations-and-threads]
+
+Un fil Slack correspond à une conversation LibreChat, mais chaque personne qui y participe en possède sa propre.
+
+- **Une nouvelle mention démarre une nouvelle conversation.** Une mention de premier niveau dans un canal, ou un nouveau message privé de premier niveau, lance une conversation inédite avec l'agent.
+- **Mentionnez à nouveau le bot pour poursuivre la conversation dans un fil de discussion de canal.** Le bot ne reçoit que les messages de canal qui le mentionnent. Une réponse dans le fil sans `@bot` n'est donc pas envoyée à l'agent. Une réponse qui mentionne le bot poursuit la conversation.
+- **Chaque personne a sa propre voie**, une séquence privée de requêtes et de réponses au sein du fil. Lorsque deux personnes mentionnent le bot dans le même fil, chacune poursuit sa propre conversation, avec ses propres fichiers, approbations et historique. Personne ne peut poursuivre, arrêter ou approuver la requête d'une autre personne.
+- **L'agent ne voit que le message déclencheur.** Il ne lit pas les messages précédents du fil Slack. Le contexte provient des requêtes et réponses précédentes de cette personne dans le fil.
+- **Les requêtes s'exécutent dans l'ordre.** La deuxième requête d'une personne dans le même fil démarre une fois la première terminée. Les requêtes provenant de personnes ou de fils différents s'exécutent en parallèle.
+
+Une conversation redémarre aussi à zéro lorsque la personne relie à nouveau son compte, ou lorsque la connexion est reconfigurée.
+
+## Identités et liens de compte [#identities-and-account-links]
+
+Les applications de messagerie identifient les utilisateurs par leur identifiant de plateforme, et non par leur compte LibreChat. Un lien de compte relie les deux, et rien ne fonctionne sans lui.
+
+Le couplage nécessite deux confirmations, une de chaque côté, afin qu'un lien divulgué ou un message usurpé ne puisse pas rattacher le mauvais compte.
+
+1. Dans Slack, le bot envoie un bouton privé **Link account**. Il ouvre LibreChat, où la personne se connecte et accepte le lien.
+2. De retour dans Slack, la personne sélectionne **Confirm account** depuis le même compte Slack.
+
+| Paramètre | Valeur par défaut | Configuré par |
+| --- | --- | --- |
+| Durée de vie de l'invite de liaison | 10 minutes | `ticketLifetimeMs` |
+| Durée de vie de la liaison de compte | 30 jours | `linkLifetimeMs` |
+
+Les liens sont personnels. Ils prennent fin lorsqu'ils expirent, lorsque la personne les déconnecte dans **Paramètres → Compte**, ou lorsque la connexion est désactivée ou reconfigurée. Consultez [Sécurité et autorisations](/docs/features/agent_channels/security#account-links) pour connaître tout ce qui invalide un lien.
+
+### Modes d'identité [#identity-modes]
+
+Les espaces de travail de l'organisation utilisent toujours des **comptes individuels par utilisateur**. Les connexions manuelles peuvent choisir :
+
+| Mode | Qui peut utiliser le bot | Dont le compte exécute l'agent |
+| --- | --- | --- |
+| Comptes utilisateur individuels | Toute personne qui lie son compte LibreChat | La personne qui a envoyé le message |
+| Propriétaire du canal uniquement | Seule la personne qui a créé la connexion | Le propriétaire de la connexion, et uniquement pour ses propres messages |
+
+Le propriétaire du canal ne prête pas son compte à qui que ce soit d'autre. Les autres personnes ne peuvent tout simplement pas utiliser ce bot.
+
+## Fiabilité [#reliability]
+
+Les plateformes de messagerie réessaient les événements, les réseaux perdent des réponses et les serveurs redémarrent. Les Agent Channels sont conçus pour respecter une seule règle quoi qu'il arrive : chaque requête acceptée est exécutée une seule fois et reçoit une seule réponse.
+
+- **Baux.** Un worker de la passerelle réserve une exécution pour une durée limitée (`leaseMs`, 60 secondes par défaut) et la renouvelle pendant son traitement. Si le worker disparaît, un autre worker reprend l'exécution une fois le bail expiré.
+- **Accusés de réception.** Chaque message Slack est enregistré avant et après son envoi. Si le résultat est inconnu, la passerelle vérifie au lieu de publier à nouveau, et maintient la file de cette personne jusqu'à ce que le résultat soit connu.
+- **Stop est une demande.** **Stop** demande à LibreChat d'annuler l'exécution. Le travail d'un outil déjà terminé n'est pas annulé, et le fil affiche le statut final une fois l'annulation effectuée.
+
+Les opérateurs peuvent trouver la procédure de récupération dans la [référence de la passerelle](/docs/features/agent_channels/deployment/reference#delivery-recovery).
+
+## Pages connexes [#related-pages]
+
+<Cards num={3}>
+  <Card title="Sécurité et permissions" href="/docs/features/agent_channels/security" arrow>
+    Rôles, permissions et ce que chaque personne peut et ne peut pas faire.
+  </Card>
+  <Card title="Réponses en arrière-plan" href="/docs/features/background_responses" arrow>
+    Le modèle d'exécution sur lequel reposent les exécutions de canal.
+  </Card>
+  <Card title="Référence de la passerelle" href="/docs/features/agent_channels/deployment/reference" arrow>
+    L'API privée, la récupération de livraison et les limites opérationnelles.
+  </Card>
+</Cards>

@@ -1,0 +1,92 @@
+---
+title: Kubernetes e Helm
+description: >-
+  Implante o gateway de canal com o Helm chart do LibreChat, para workspaces
+  compartilhados da organização ou uma conexão manual.
+icon: Ship
+---
+
+O chart Helm do LibreChat pode implantar o gateway de canais junto com o LibreChat, no modo compartilhado para espaços de trabalho da organização ou no modo único para uma conexão manual. Leia primeiro os [pré-requisitos](/docs/features/agent_channels/deployment#prerequisites): ambos os modos exigem um banco de dados com suporte a transações, e o MongoDB standalone padrão do chart não pode executar canais. Consulte [Configuração do Helm](/docs/local/helm_chart) para o ambiente, as credenciais e a configuração do banco de dados da própria aplicação.
+
+Habilitar o gateway exige um `image.tag` explícito que selecione uma versão publicada do LibreChat contendo Channels (v0.8.9 ou posterior); o chart se recusa a usar silenciosamente o padrão de versão da aplicação, mais antigo. A tag da imagem do gateway assume por padrão essa mesma versão selecionada. Versões anteriores não possuem imagem de gateway. Uma `channelGateway.image.tag` personalizada está disponível para substituições deliberadas da imagem.
+
+## Implantação de workspace compartilhado [#shared-workspace-deployment]
+
+Selecione uma versão que contenha workspaces de organização e forneça um Secret existente com `CHANNEL_SERVICE_TOKEN`. O service token é compartilhado com o LibreChat. Nenhuma credencial de app do Slack deve estar nesse Secret: os administradores da organização registram seus apps na interface após a implantação. As entradas explícitas de ambiente da API existentes têm precedência sobre a referência de service token gerada.
+
+O exemplo abaixo seleciona um replica set para um **MongoDB incluído** recém-instalado. Para um banco de dados standalone existente, planeje e conclua a migração de dados antes de alterar a topologia; um valor do Helm não migra dados existentes. Para um banco de dados externo com suporte a transações, forneça sua conexão pela configuração normal da aplicação e desabilite o banco de dados incluído não utilizado com `mongodb.enabled: false`. O modo compartilhado se recusa a renderizar quando o LibreChat usaria um MongoDB standalone incluído; as substituições de conexão externa existentes continuam sendo suportadas.
+
+```yaml filename="shared-workspace-values.yaml"
+image:
+  tag: v0.8.9
+mongodb:
+  architecture: replicaset
+channelGateway:
+  enabled: true
+  mode: shared
+  replicaCount: 2
+  existingSecretName: gateway-service-credentials
+  ingress:
+    enabled: true
+    host: slack.example.com
+    tls:
+      - hosts: [slack.example.com]
+        secretName: slack-gateway-tls
+```
+
+Defina `DOMAIN_SERVER` e `DOMAIN_CLIENT` como HTTPS público por meio das configurações normais de ambiente da aplicação. O modo compartilhado habilita o sinalizador de ativação do aplicativo e deriva `SLACK_GATEWAY_URL` do host de entrada (ingress), a menos que seja configurado explicitamente em `librechat.configEnv`. Ele omite IDs de conexão, IDs de tenant e o token do Socket Mode. As réplicas compartilhadas usam atualizações contínuas (rolling updates) e as reivindicações duráveis (durable claims) existentes; `mode: single` exige uma única réplica e usa atualizações por substituição. Após a implantação, os administradores da organização registram seus aplicativos e configuram as URLs do Slack exibidas por meio das configurações da Conta, e então usam o Agent Builder; não são necessários valores Helm nem pods por workspace.
+
+## Implantação de conexão manual [#manual-connection-deployment]
+
+Primeiro, atualize a aplicação para uma versão publicada que contenha Channels com o gateway desabilitado. Configure a [política de canal manual](/docs/features/agent_channels/deployment#manual-connection) no `librechat.yaml` que você fornece ao chart (`librechat.configYamlContent` ou `librechat.existingConfigYaml`) e, em seguida, crie e ative a conexão no Agent builder. Habilite o gateway somente após obter o ID de sua conexão:
+
+```yaml filename="channel-values.yaml"
+image:
+  tag: v0.8.9
+channelGateway:
+  enabled: true
+  channelId: <connection-ID-from-Agent-builder>
+  tenantId: "_"
+  # Defaults to global.librechat.existingSecretName.
+  existingSecretName: librechat-credentials-env
+```
+
+Para definir o nome usado nas mensagens do gateway, configure `channelGateway.appTitle`. O valor padrão é `librechat.configEnv.APP_TITLE` e, se ele não existir, `LibreChat`. Defina-o explicitamente se a API obtiver `APP_TITLE` por meio de um Secret ou de `global.librechat.env`.
+
+O título do gateway deve:
+
+- Deve ser não vazio após o corte dos espaços em branco.
+- Deve ter no máximo 40 caracteres UTF-16.
+- Contain no `<`, `>`, `|` or control characters.
+
+Se o nome da aplicação não couber, escolha um título de gateway mais curto. O Helm rejeita títulos herdados incompatíveis antes da implantação; a aplicação pode manter o nome original, mais longo.
+
+Para o Socket Mode manual, o Secret existente deve conter `CHANNEL_SERVICE_TOKEN`, correspondente à configuração do servidor do LibreChat, e `SLACK_APP_TOKEN` para o app correspondente. Por padrão, o Secret existente da aplicação fornece o mesmo token de serviço ao LibreChat. O gateway referencia apenas essas chaves individuais, e não todas as credenciais de provedores e de banco de dados. Se você optar por um Secret separado para o gateway, mantenha o token de serviço dele idêntico ao da API. Faça a rotação pelo seu processo habitual de gerenciamento de secrets e reinicie a API e o gateway após a rotação, pois alterar um Secret existente não reinicia os pods automaticamente.
+
+O gateway deriva a URL da API a partir do Service interno e da porta do chart. Sobrescreva `channelGateway.internalUrl` para uma fronteira de serviço deliberadamente diferente. Configure recursos e anotações do gateway por meio de `channelGateway`. A identidade do pod, `enableServiceLinks`, DNS, host aliases, image pull secrets, node selectors, tolerations e affinity seguem as configurações compartilhadas de plataforma do chart. A ServiceAccount configurada é reutilizada, enquanto o gateway mantém desabilitado o automount do token da API do Kubernetes. O modo de instalação única manual implanta um gateway com atualizações por substituição, de modo que uma atualização pode interromper brevemente a conectividade com o Slack; ela não cria outro canal nem outro app do Slack.
+
+Para o transporte por webhook, defina a política do servidor como `webhook`, configure a URL pública do gateway HTTPS e limpe `channelGateway.slackAppTokenKey`. Habilite o Ingress dedicado do gateway usando o controlador de ingress instalado e um certificado TLS confiável:
+
+```yaml filename="channel-values.yaml"
+channelGateway:
+  slackAppTokenKey: ""
+  ingress:
+    enabled: true
+    host: gateway.example.com
+    # Empty inherits ingress.className; set this for a different controller.
+    className: nginx
+    annotations: {}
+    tls:
+      - hosts: [gateway.example.com]
+        secretName: gateway-tls
+```
+
+Combine estas configurações com o gateway habilitado e a versão explícita da aplicação acima. Defina o `gatewayUrl` do servidor como `https://gateway.example.com`, sem prefixo de caminho. O novo Ingress roteia apenas `/slack/events` e `/slack/interactions` para o Service do gateway na porta 8080; suas rotas de health e de métricas permanecem privadas. Ele pode compartilhar o hostname da aplicação: os caminhos mais específicos do Slack são roteados para o gateway, enquanto o Ingress existente da aplicação mantém seu próprio backend. As anotações do Ingress do gateway são separadas, para que as regras de rewrite da aplicação não alterem silenciosamente os caminhos de callback. O Ingress do gateway requer Kubernetes 1.19+.
+
+O gráfico não instala um controlador de ingress nem emite um certificado TLS. Configure o TLS por meio do Secret de exemplo, das anotações/controlador de certificados habituais ou de uma camada de terminação HTTPS já existente. O Slack exige um endpoint HTTPS publicamente confiável. Se você gerenciar um Ingress externo separado ou precisar de uma reescrita personalizada de base-path, mantenha `channelGateway.ingress.enabled: false` e direcione os caminhos de callback para o Service do gateway renderizado por você mesmo; não os adicione como caminhos no Ingress principal da aplicação, cujo backend é o LibreChat. O Socket Mode não precisa de ingress público.
+
+Por padrão, o gateway é executado sem um token de API do Kubernetes montado automaticamente, como um usuário não root, com um sistema de arquivos somente leitura e com as capabilities removidas. Os contextos de segurança globais de pod/contêiner do chart são respeitados para substituições específicas de plataforma. Os rótulos de versão do gateway seguem a tag de imagem selecionada. `/livez` controla a liveness e `/readyz` controla a readiness. A inicialização antes de a API ou o canal estarem disponíveis falha de forma segura (fail closed); o Kubernetes reinicia o processo, e ele fica pronto após validar a política compartilhada do app ou sua conexão ativa vinculada e o transporte.
+
+Após o upgrade do Helm, verifique o Deployment do gateway, os eventos do pod, os logs e a readiness. Chaves ausentes em Secret impedem a inicialização do pod; credenciais incorretas ou vínculos de canal incorretos impedem a readiness.
+
+Quando estiver pronto, [conecte o workspace do Slack](/docs/features/agent_channels/slack/organization_setup) (modo compartilhado), [atribua um agente](/docs/features/agent_channels/slack/assign_agents) e [vincule sua conta](/docs/features/agent_channels/slack/using_slack#link-your-account). Envie ao bot uma nova solicitação para testar a configuração completa.

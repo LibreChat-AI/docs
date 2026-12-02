@@ -1,0 +1,144 @@
+---
+title: Como Funciona
+description: >-
+  A arquitetura por trás dos Agent Channels, desde uma mensagem recebida até a
+  resposta entregue, e como conversas, identidades e implantações se conectam.
+icon: Workflow
+---
+
+Agent Channels adicionam três recursos ao LibreChat: um **gateway** que se comunica com o aplicativo de mensagens, **vínculos de conta** que associam cada usuário externo a uma conta do LibreChat e **execuções duráveis** que garantem que cada requisição seja executada e respondida exatamente uma vez. Esta página explica cada um deles usando o Slack, a plataforma atualmente suportada.
+
+## Os blocos de construção [#the-building-blocks]
+
+<FlowDiagram summary="Componentes dos Agent Channels, do aplicativo de mensagens ao banco de dados" direction="both">
+  <FlowNode icon="Slack" title="Aplicativo do Slack" label="Fornece a identidade do bot e envia eventos" />
+  <FlowNode icon="Network" title="Gateway de canal" label="Serviço separado; verifica as requisições, formata e publica as respostas" />
+  <FlowNode icon="Server" title="API do LibreChat" label="Rotas de canal privado mais a API Responses em segundo plano" />
+  <FlowNode icon="Database" title="MongoDB" label="Conexões, links, execuções e registros de entrega; requer transações" />
+</FlowDiagram>
+
+| Componente | Função |
+| --- | --- |
+| Aplicativo do Slack | O bot com o qual as pessoas conversam. Suas credenciais e permissões definem o que o bot pode ver e publicar. |
+| Gateway de canais | Um serviço Node.js independente (`packages/channel-gateway` no código-fonte do LibreChat). Ele recebe os eventos do Slack, verifica suas assinaturas, solicita ao LibreChat que admita e execute cada requisição e entrega o resultado de volta ao Slack. Ele nunca lê o banco de dados diretamente. |
+| API do LibreChat | É responsável por todas as decisões: quem está vinculado, quem pode usar qual agente e o que o agente respondeu. O gateway acessa a API por meio de um canal privado protegido por token. |
+| Respostas em segundo plano | Cada requisição é executada como uma [Response em segundo plano](/docs/features/background_responses) armazenada e assíncrona, para que execuções longas, aprovações e a ação de parar funcionem da mesma forma que na API de Agentes. |
+| Banco de dados | Armazena conexões, atribuições, vínculos de contas, execuções e comprovantes de entrega. As atualizações abrangem vários documentos, por isso o banco de dados deve oferecer suporte a transações. |
+
+## Duas formas de implantar [#two-ways-to-deploy]
+
+Slack pode ser conectado de duas formas. Ambas usam o mesmo código de gateway e o mesmo comportamento de execução assim que uma requisição chega.
+
+| | Workspaces da organização | Conexão manual |
+| --- | --- | --- |
+| Melhor para | Organizações que querem um único bot do Slack para muitos agentes, gerenciado pelo LibreChat | Um único agente, ou uma implantação que não pode expor um endpoint HTTPS público |
+| App do Slack | Registrado uma vez por um administrador em **Configurações → Conta → Slack** | Criado a partir de um manifesto que o LibreChat gera para o agente |
+| Gateway | Um gateway compartilhado para todos os apps registrados | Um processo de gateway por conexão |
+| Transporte | Webhook (HTTPS público) | Socket Mode (padrão, sem tráfego de entrada) ou webhook |
+| Quem pode usar | Todos os membros vinculados, cada um com sua própria conta | Todos os membros vinculados, ou apenas o proprietário da conexão |
+| Agentes | Atribuir um agente padrão e agentes por canal ao mesmo bot | Um agente por app do Slack |
+
+A [visão geral do Slack](/docs/features/agent_channels/slack) ajuda você a escolher.
+
+## A vida de uma requisição [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**O Slack envia um evento.** Alguém menciona o bot em um canal ou envia a ele uma mensagem direta. O Slack entrega o evento por HTTPS (webhook) ou por uma conexão Socket Mode.
+
+</Step>
+<Step>
+
+**O gateway a verifica.** No modo webhook, ele verifica a assinatura da requisição e o timestamp enviados pelo Slack. Confirma que o evento pertence ao workspace e ao app instalados, ignora mensagens de bots e edições, remove a menção ao bot do texto e confirma o recebimento do evento ao Slack em até dois segundos.
+
+</Step>
+<Step>
+
+**O gateway encontra o agente.** Para espaços de trabalho da organização, uma atribuição específica do canal tem prioridade sobre a atribuição padrão do bot. Mensagens diretas usam a padrão. Se nada estiver atribuído, a pessoa recebe um aviso privado em vez de uma resposta.
+
+</Step>
+<Step>
+
+**LibreChat verifica a pessoa.** Se o remetente não tiver um vínculo de conta ativo, ele recebe uma mensagem privada de **Vincular conta** e a solicitação para por aqui. Caso contrário, o LibreChat verifica, naquele momento, que a conta está ativa, que a função dele ainda permite a solicitação e que ele tem acesso remoto ao agente.
+
+</Step>
+<Step>
+
+**LibreChat registra a execução.** A requisição é armazenada uma única vez, identificada pela própria identidade do evento do Slack, de modo que uma entrega reenviada pelo Slack nunca executa o agente duas vezes.
+
+</Step>
+<Step>
+
+**O agente roda em segundo plano.** O gateway inicia uma Response em segundo plano usando uma credencial de curta duração vinculada a essa pessoa e a esse agente. Enquanto ele roda, o Slack mostra uma mensagem de trabalho em andamento com **Stop**, além de **Review request** quando o agente precisa de uma resposta ou de uma aprovação.
+
+</Step>
+<Step>
+
+**A resposta é entregue.** A resposta final é convertida para a formatação do Slack, os arquivos são enviados e um breve rodapé mostra o custo e o tempo. Cada publicação é registrada com um recibo, de modo que uma falha de rede nunca produz uma resposta duplicada.
+
+</Step>
+</Steps>
+
+## Conversas e tópicos [#conversations-and-threads]
+
+Uma thread do Slack corresponde a uma conversa do LibreChat, mas cada pessoa nela tem a sua própria.
+
+- **Uma nova menção inicia uma nova conversa.** Uma menção de nível superior em um canal, ou uma nova mensagem direta de nível superior, inicia uma conversa nova com o agente.
+- **Mencione o bot novamente para continuar a conversa em uma thread do canal.** O bot só recebe mensagens do canal que o mencionam, portanto uma resposta na thread sem `@bot` não é enviada ao agente. Uma resposta que menciona o bot continua a conversa.
+- **Cada pessoa tem sua própria faixa**, uma sequência privada de pedidos e respostas dentro da thread. Quando duas pessoas mencionam o bot na mesma thread, cada uma continua sua própria conversa, com seus próprios arquivos, aprovações e histórico. Ninguém pode continuar, interromper ou aprovar o pedido de outra pessoa.
+- **O agente vê apenas a mensagem que o acionou.** Ele não lê mensagens anteriores da thread no Slack. O contexto vem das solicitações e respostas anteriores dessa pessoa na thread.
+- **As requisições são executadas em ordem.** A segunda requisição de uma pessoa na mesma thread só começa depois que a primeira terminar. Requisições de pessoas ou threads diferentes são executadas em paralelo.
+
+Uma conversa também começa do zero quando a pessoa vincula a conta novamente ou quando a conexão é reconfigurada.
+
+## Identidades e vínculos de conta [#identities-and-account-links]
+
+Aplicativos de mensagens identificam as pessoas pelo ID de usuário da plataforma, não pela sua conta do LibreChat. Um vínculo de conta conecta os dois, e nada funciona sem ele.
+
+A vinculação exige duas confirmações, uma de cada lado, para que nem um link vazado nem uma mensagem falsificada possam associar a conta errada:
+
+1. No Slack, o bot envia um botão privado **Link account**. Ele abre o LibreChat, onde a pessoa faz login e aceita a vinculação.
+2. De volta ao Slack, a pessoa seleciona **Confirm account** na mesma conta do Slack.
+
+| Configuração | Padrão | Configurado por |
+| --- | --- | --- |
+| Duração do prompt de vinculação | 10 minutos | `ticketLifetimeMs` |
+| Duração da vinculação da conta | 30 dias | `linkLifetimeMs` |
+
+Os vínculos são pessoais. Eles terminam quando expiram, quando a pessoa os desconecta em **Settings → Account** (Configurações → Conta), ou quando a conexão é desativada ou reconfigurada. Consulte [Security and permissions](/docs/features/agent_channels/security#account-links) para ver tudo o que invalida um vínculo.
+
+### Modos de identidade [#identity-modes]
+
+Os workspaces da organização sempre usam **contas por usuário**. As conexões manuais podem escolher:
+
+| Modo | Quem pode usar o bot | De qual conta o agente é executado |
+| --- | --- | --- |
+| Contas por usuário | Qualquer pessoa que vincular sua conta do LibreChat | A pessoa que enviou a mensagem |
+| Somente o dono do canal | Somente a pessoa que criou a conexão | O dono da conexão, e somente para as mensagens dele |
+
+Channel owner only não empresta a conta do proprietário para ninguém. Outras pessoas simplesmente não podem usar esse bot.
+
+## Confiabilidade [#reliability]
+
+As plataformas de mensagens reenviam eventos, as redes perdem respostas e os servidores são reiniciados. Os Canais de Agente são projetados para manter uma regra em todos esses cenários: cada requisição aceita é executada uma única vez e recebe uma única resposta.
+
+- **Concessões (leases).** Um worker do gateway reivindica uma execução por um tempo limitado (`leaseMs`, 60 segundos por padrão) e a renova enquanto trabalha. Se o worker desaparecer, outro assume a execução após a expiração da concessão.
+- **Recibos de entrega.** Cada publicação no Slack é registrada antes e depois de ser tentada. Se o resultado for desconhecido, o gateway verifica em vez de publicar novamente, e mantém a fila dessa pessoa bloqueada até que o resultado seja conhecido.
+- **Parar é um pedido.** **Parar** solicita ao LibreChat que cancele a execução. O trabalho que uma ferramenta já concluiu não é desfeito, e a conversa mostra o status final assim que o cancelamento for concluído.
+
+Operadores podem encontrar o procedimento de recuperação na [referência do gateway](/docs/features/agent_channels/deployment/reference#delivery-recovery).
+
+## Páginas relacionadas [#related-pages]
+
+<Cards num={3}>
+  <Card title="Segurança e permissões" href="/docs/features/agent_channels/security" arrow>
+    Papéis, permissões e o que cada pessoa pode e não pode fazer.
+  </Card>
+  <Card title="Respostas em Segundo Plano" href="/docs/features/background_responses" arrow>
+    O modelo de execução sobre o qual as execuções de canal são construídas.
+  </Card>
+  <Card title="Referência do Gateway" href="/docs/features/agent_channels/deployment/reference" arrow>
+    A API privada, a recuperação de entregas e os limites operacionais.
+  </Card>
+</Cards>

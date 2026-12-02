@@ -1,0 +1,144 @@
+---
+title: Cách hoạt động
+description: >-
+  Kiến trúc đằng sau Agent Channels, từ tin nhắn đến khi phản hồi được gửi đi,
+  và cách các cuộc hội thoại, danh tính và triển khai kết nối với nhau.
+icon: Workflow
+---
+
+Agent Channels bổ sung ba thành phần cho LibreChat: một **gateway** kết nối với ứng dụng nhắn tin, **liên kết tài khoản** (account links) gắn mỗi người dùng bên ngoài với một tài khoản LibreChat, và **durable runs** (các lần chạy bền vững) đảm bảo mỗi yêu cầu được thực thi và trả lời đúng một lần. Trang này giải thích từng thành phần đó bằng cách sử dụng Slack, nền tảng hiện đang được hỗ trợ.
+
+## Các thành phần cơ bản [#the-building-blocks]
+
+<FlowDiagram summary="Các thành phần của Kênh Agent, từ ứng dụng nhắn tin đến cơ sở dữ liệu" direction="both">
+  <FlowNode icon="Slack" title="Ứng dụng Slack" label="Cung cấp danh tính bot và gửi các sự kiện" />
+  <FlowNode icon="Network" title="Cổng kênh" label="Dịch vụ riêng biệt; xác minh các yêu cầu, định dạng và gửi phản hồi" />
+  <FlowNode icon="Server" title="API LibreChat" label="Các tuyến kênh riêng tư cùng với Responses API chạy nền" />
+  <FlowNode icon="Database" title="MongoDB" label="Kết nối, liên kết, lần chạy và bản ghi phân phối; cần giao dịch" />
+</FlowDiagram>
+
+| Thành phần | Vai trò |
+| --- | --- |
+| Slack app | Bot mà người dùng trò chuyện. Thông tin xác thực và quyền hạn của ứng dụng quyết định bot có thể xem và đăng nội dung gì. |
+| Channel gateway | Dịch vụ Node.js độc lập (`packages/channel-gateway` trong mã nguồn LibreChat). Dịch vụ này nhận sự kiện từ Slack, kiểm tra chữ ký của chúng, yêu cầu LibreChat chấp nhận và chạy từng yêu cầu, rồi gửi kết quả trở lại Slack. Nó không bao giờ đọc trực tiếp cơ sở dữ liệu. |
+| LibreChat API | Quản lý mọi quyết định: ai đã được liên kết, ai được phép sử dụng agent nào, và agent đã trả lời gì. Gateway truy cập API này qua một API riêng tư, được bảo vệ bằng token. |
+| Background Responses | Mỗi yêu cầu chạy dưới dạng một [background Response](/docs/features/background_responses) được lưu trữ và xử lý bất đồng bộ, nên các tác vụ chạy dài, phê duyệt và thao tác Stop hoạt động giống như trong Agents API. |
+| Database | Lưu trữ các kết nối, phân công, liên kết tài khoản, lượt chạy và biên nhận gửi tin. Các cập nhật trải dài trên nhiều document, do đó cơ sở dữ liệu phải hỗ trợ transaction. |
+
+## Hai cách triển khai [#two-ways-to-deploy]
+
+Slack có thể được kết nối theo hai cách. Cả hai cách đều sử dụng cùng một mã gateway và cùng hành vi runtime khi có yêu cầu đến.
+
+| | Workspace của tổ chức | Kết nối thủ công |
+| --- | --- | --- |
+| Phù hợp nhất cho | Tổ chức muốn dùng một bot Slack cho nhiều agent, được quản lý từ LibreChat | Một agent đơn lẻ, hoặc một triển khai không thể mở endpoint HTTPS công khai |
+| Ứng dụng Slack | Được đăng ký một lần bởi quản trị viên trong **Settings → Account → Slack** | Được tạo từ manifest mà LibreChat sinh ra cho agent |
+| Gateway | Một gateway dùng chung cho mọi ứng dụng đã đăng ký | Một tiến trình gateway cho mỗi kết nối |
+| Giao thức truyền tải | Webhook (HTTPS công khai) | Socket Mode (mặc định, không có lưu lượng vào) hoặc webhook |
+| Ai có thể sử dụng | Mọi thành viên đã liên kết, mỗi người với tài khoản riêng | Mọi thành viên đã liên kết, hoặc chỉ chủ sở hữu kết nối |
+| Agent | Gán một agent mặc định và agent theo từng kênh cho cùng một bot | Một agent cho mỗi ứng dụng Slack |
+
+[Tổng quan về Slack](/docs/features/agent_channels/slack) sẽ giúp bạn lựa chọn.
+
+## Vòng đời của một yêu cầu [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**Slack gửi một sự kiện.** Khi có người nhắc đến bot trong một kênh hoặc gửi tin nhắn trực tiếp cho bot, Slack sẽ gửi sự kiện đó qua HTTPS (webhook) hoặc kết nối Socket Mode.
+
+</Step>
+<Step>
+
+**Cổng (gateway) xác minh yêu cầu.** Ở chế độ webhook, cổng kiểm tra chữ ký yêu cầu và dấu thời gian (timestamp) của Slack. Cổng xác nhận rằng sự kiện thuộc về workspace và ứng dụng đã được cài đặt, bỏ qua tin nhắn từ bot và tin nhắn đã chỉnh sửa, loại bỏ phần đề cập (mention) bot khỏi nội dung văn bản, và phản hồi xác nhận sự kiện cho Slack trong vòng hai giây.
+
+</Step>
+<Step>
+
+**Cổng kết nối tìm ra agent.** Đối với không gian làm việc của tổ chức, một phân công riêng cho kênh sẽ được ưu tiên hơn phân công mặc định của bot. Tin nhắn trực tiếp sử dụng phân công mặc định. Nếu không có phân công nào, người dùng sẽ nhận được một thông báo riêng tư thay vì câu trả lời.
+
+</Step>
+<Step>
+
+**LibreChat kiểm tra người dùng.** Nếu người gửi chưa liên kết tài khoản đang hoạt động, họ sẽ nhận được một thông báo riêng tư **Liên kết tài khoản** và yêu cầu dừng lại tại đây. Ngược lại, LibreChat sẽ kiểm tra ngay tại thời điểm đó rằng tài khoản của họ đang hoạt động, vai trò của họ vẫn cho phép yêu cầu này, và họ có quyền Remote Access đối với agent.
+
+</Step>
+<Step>
+
+**LibreChat ghi lại lần chạy.** Yêu cầu được lưu một lần, được khóa theo định danh sự kiện của chính Slack, vì vậy một lần Slack gửi lại sự kiện do thử lại sẽ không bao giờ khiến agent chạy hai lần.
+
+</Step>
+<Step>
+
+**Tác nhân chạy ở chế độ nền.** Gateway khởi động một Response chạy nền bằng một thông tin xác thực có thời hạn ngắn, được gắn với người dùng và tác nhân đó. Trong khi chạy, Slack hiển thị một tin nhắn đang xử lý kèm nút **Stop**, cùng với nút **Review request** khi tác nhân cần một câu trả lời hoặc một phê duyệt.
+
+</Step>
+<Step>
+
+**Câu trả lời đã được gửi.** Câu trả lời cuối cùng được chuyển đổi sang định dạng Slack, các tệp được tải lên, và một chân trang ngắn hiển thị chi phí và thời gian. Mỗi lần gửi đều được ghi lại với một biên nhận, vì vậy lỗi mạng sẽ không bao giờ tạo ra câu trả lời trùng lặp.
+
+</Step>
+</Steps>
+
+## Cuộc trò chuyện và chuỗi tin nhắn [#conversations-and-threads]
+
+Một luồng (thread) trên Slack tương ứng với một cuộc trò chuyện trong LibreChat, nhưng mỗi người trong luồng đó đều có cuộc trò chuyện riêng của mình.
+
+- **Một lượt nhắc đến mới sẽ bắt đầu một cuộc hội thoại mới.** Lượt nhắc đến cấp cao nhất trong một kênh, hoặc tin nhắn trực tiếp mới cấp cao nhất, sẽ mở ra một cuộc hội thoại mới với tác nhân.
+- **Đề cập lại bot để tiếp tục trao đổi trong luồng kênh.** Bot chỉ nhận các tin nhắn trong kênh có đề cập đến nó, vì vậy một phản hồi trong luồng không có `@bot` sẽ không được gửi đến agent. Một phản hồi có đề cập đến bot sẽ tiếp tục cuộc trò chuyện.
+- **Mỗi người có làn riêng của mình**, tức là một chuỗi yêu cầu và phản hồi riêng tư trong cùng một chủ đề. Khi hai người cùng nhắc đến bot trong một chủ đề, mỗi người sẽ tiếp tục cuộc trò chuyện của riêng mình, với các tệp, phê duyệt và lịch sử riêng. Không ai có thể tiếp tục, dừng hoặc phê duyệt yêu cầu của người khác.
+- **Agent chỉ thấy tin nhắn kích hoạt.** Agent không đọc các tin nhắn trước đó trong luồng Slack. Ngữ cảnh được lấy từ các yêu cầu và câu trả lời trước đó của người đó trong luồng.
+- **Các yêu cầu được xử lý theo thứ tự.** Yêu cầu thứ hai của một người trong cùng một cuộc trò chuyện (thread) sẽ bắt đầu sau khi yêu cầu đầu tiên hoàn tất. Các yêu cầu từ những người hoặc cuộc trò chuyện khác nhau được xử lý song song.
+
+Một cuộc hội thoại cũng sẽ bắt đầu lại từ đầu khi người dùng liên kết lại tài khoản của họ, hoặc khi kết nối được cấu hình lại.
+
+## Danh tính và liên kết tài khoản [#identities-and-account-links]
+
+Ứng dụng nhắn tin nhận diện người dùng bằng ID người dùng trên nền tảng của họ, chứ không phải tài khoản LibreChat. Liên kết tài khoản sẽ kết nối hai bên với nhau, và không có liên kết này thì mọi thứ đều không hoạt động.
+
+Việc liên kết cần hai lần xác nhận, mỗi bên một lần, để không có liên kết bị rò rỉ hay tin nhắn giả mạo nào có thể gắn sai tài khoản:
+
+1. Trong Slack, bot sẽ gửi một nút **Link account** riêng tư. Nút này mở LibreChat, nơi người dùng đăng nhập và chấp nhận liên kết.
+2. Quay lại Slack, người dùng chọn **Confirm account** từ cùng tài khoản Slack.
+
+| Cài đặt | Mặc định | Được cấu hình bởi |
+| --- | --- | --- |
+| Thời gian tồn tại của liên kết prompt | 10 phút | `ticketLifetimeMs` |
+| Thời gian tồn tại của liên kết tài khoản | 30 ngày | `linkLifetimeMs` |
+
+Liên kết là cá nhân. Liên kết sẽ kết thúc khi hết hạn, khi người dùng ngắt kết nối trong **Settings → Account**, hoặc khi kết nối bị vô hiệu hóa hoặc cấu hình lại. Xem [Security and permissions](/docs/features/agent_channels/security#account-links) để biết tất cả những gì làm mất hiệu lực một liên kết.
+
+### Chế độ danh tính [#identity-modes]
+
+Không gian làm việc của tổ chức luôn sử dụng **tài khoản riêng cho từng người dùng**. Các kết nối thủ công có thể chọn:
+
+| Chế độ | Ai có thể sử dụng bot | Tài khoản nào chạy tác nhân |
+| --- | --- | --- |
+| Tài khoản theo từng người dùng | Bất kỳ ai liên kết tài khoản LibreChat của họ | Người đã gửi tin nhắn |
+| Chỉ chủ kênh | Chỉ người đã tạo kết nối | Chủ kết nối, và chỉ đối với tin nhắn của chính họ |
+
+Chỉ chủ kênh mới được sử dụng. Chủ sở hữu không cho người khác mượn tài khoản của mình. Những người khác đơn giản là không thể sử dụng bot đó.
+
+## Độ tin cậy [#reliability]
+
+Các nền tảng nhắn tin thường thử lại sự kiện, mạng có thể làm rớt phản hồi, và máy chủ có thể khởi động lại. Agent Channels được xây dựng để giữ một quy tắc xuyên suốt mọi tình huống này: mỗi yêu cầu được chấp nhận sẽ chỉ chạy một lần và chỉ được trả lời một lần.
+
+- **Thuê (lease).** Một worker của gateway nhận một run trong khoảng thời gian giới hạn (`leaseMs`, mặc định là 60 giây) và gia hạn nó trong khi đang xử lý. Nếu worker biến mất, một worker khác sẽ tiếp nhận run sau khi lease hết hạn.
+- **Biên nhận gửi.** Mọi bài đăng Slack đều được ghi lại trước và sau khi thử gửi. Nếu kết quả chưa rõ, gateway sẽ kiểm tra lại thay vì đăng lần nữa, đồng thời giữ làn xử lý của người dùng đó cho đến khi có kết quả.
+- **Dừng là một yêu cầu.** **Dừng** yêu cầu LibreChat hủy lượt chạy. Công việc mà một công cụ đã hoàn thành sẽ không được hoàn tác, và luồng hội thoại sẽ hiển thị trạng thái cuối cùng khi quá trình hủy hoàn tất.
+
+Người vận hành có thể tìm quy trình khôi phục trong [tài liệu tham chiếu gateway](/docs/features/agent_channels/deployment/reference#delivery-recovery).
+
+## Các trang liên quan [#related-pages]
+
+<Cards num={3}>
+  <Card title="Bảo mật và phân quyền" href="/docs/features/agent_channels/security" arrow>
+    Vai trò, quyền hạn và những gì mỗi người dùng có thể và không thể làm.
+  </Card>
+  <Card title="Phản hồi nền" href="/docs/features/background_responses" arrow>
+    Mô hình thực thi mà các lần chạy channel được xây dựng trên đó.
+  </Card>
+  <Card title="Tài liệu tham chiếu Gateway" href="/docs/features/agent_channels/deployment/reference" arrow>
+    API riêng tư, khôi phục việc giao hàng và các giới hạn vận hành.
+  </Card>
+</Cards>

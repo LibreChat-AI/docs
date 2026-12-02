@@ -1,0 +1,145 @@
+---
+title: Funktionsweise
+description: >-
+  Die Architektur hinter Agent Channels, von einer eingehenden Nachricht bis zur
+  zugestellten Antwort, sowie das Zusammenspiel von Unterhaltungen, Identitäten
+  und Deployments.
+icon: Workflow
+---
+
+Agent Channels fügen LibreChat drei Dinge hinzu: ein **Gateway**, das mit der Messaging-App kommuniziert, **Kontoverknüpfungen**, die jeden externen Benutzer mit einem LibreChat-Konto verbinden, und **dauerhafte Ausführungen** (durable runs), die sicherstellen, dass jede Anfrage genau einmal ausgeführt und beantwortet wird. Diese Seite erläutert jedes dieser Elemente am Beispiel von Slack, der derzeit unterstützten Plattform.
+
+## Die Bausteine [#the-building-blocks]
+
+<FlowDiagram summary="Komponenten von Agent-Kanälen, von der Messaging-App bis zur Datenbank" direction="both">
+  <FlowNode icon="Slack" title="Slack-App" label="Stellt die Bot-Identität bereit und sendet Ereignisse" />
+  <FlowNode icon="Network" title="Kanal-Gateway" label="Eigenständiger Dienst; überprüft Anfragen, formatiert und sendet Antworten" />
+  <FlowNode icon="Server" title="LibreChat-API" label="Private-Kanal-Routen plus die Hintergrund-Responses-API" />
+  <FlowNode icon="Database" title="MongoDB" label="Verbindungen, Links, Läufe und Zustellungsnachweise; benötigt Transaktionen" />
+</FlowDiagram>
+
+| Komponente | Rolle |
+| --- | --- |
+| Slack-App | Der Bot, mit dem Personen sprechen. Seine Zugangsdaten und Berechtigungen bestimmen, was der Bot sehen und veröffentlichen kann. |
+| Channel-Gateway | Ein eigenständiger Node.js-Dienst (`packages/channel-gateway` im LibreChat-Quellcode). Er empfängt Slack-Ereignisse, prüft deren Signaturen, bittet LibreChat, jede Anfrage zuzulassen und auszuführen, und übermittelt das Ergebnis zurück an Slack. Er greift niemals direkt auf die Datenbank zu. |
+| LibreChat-API | Trifft alle Entscheidungen: wer verknüpft ist, wer welchen Agenten verwenden darf und was der Agent geantwortet hat. Das Gateway erreicht sie über eine private, token-geschützte API. |
+| Background Responses | Jede Anfrage läuft als gespeicherte, asynchrone [Background Response](/docs/features/background_responses), sodass lange Ausführungen, Freigaben und Stop auf dieselbe Weise funktionieren wie in der Agents API. |
+| Datenbank | Speichert Verbindungen, Zuweisungen, Konto-Verknüpfungen, Ausführungen und Zustellbelege. Aktualisierungen umfassen mehrere Dokumente, daher muss die Datenbank Transaktionen unterstützen. |
+
+## Zwei Möglichkeiten zur Bereitstellung [#two-ways-to-deploy]
+
+Slack kann auf zwei Arten verbunden werden. Beide verwenden denselben Gateway-Code und dasselbe Laufzeitverhalten, sobald eine Anfrage eingeht.
+
+| | Organisations-Arbeitsbereiche | Manuelle Verbindung |
+| --- | --- | --- |
+| Am besten geeignet für | Organisationen, die einen Slack-Bot für viele Agenten nutzen und über LibreChat verwalten möchten | Einen einzelnen Agenten oder eine Bereitstellung, die keinen öffentlichen HTTPS-Endpunkt bereitstellen kann |
+| Slack-App | Einmalig von einem Administrator unter **Einstellungen → Konto → Slack** registriert | Aus einem Manifest erstellt, das LibreChat für den Agenten generiert |
+| Gateway | Ein gemeinsames Gateway für alle registrierten Apps | Ein Gateway-Prozess pro Verbindung |
+| Transport | Webhook (öffentliches HTTPS) | Socket Mode (Standard, kein eingehender Datenverkehr) oder Webhook |
+| Wer kann es nutzen | Jedes verknüpfte Mitglied, jeweils mit eigenem Konto | Jedes verknüpfte Mitglied oder nur der Verbindungsinhaber |
+| Agenten | Einen Standardagenten und agentenspezifische Kanäle demselben Bot zuweisen | Ein Agent pro Slack-App |
+
+Die [Slack-Übersicht](/docs/features/agent_channels/slack) hilft Ihnen bei der Auswahl.
+
+## Der Lebenszyklus einer Anfrage [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**Slack sendet ein Ereignis.** Jemand erwähnt den Bot in einem Kanal oder sendet ihm eine Direktnachricht. Slack übermittelt das Ereignis über HTTPS (Webhook) oder eine Socket-Mode-Verbindung.
+
+</Step>
+<Step>
+
+**Das Gateway überprüft sie.** Im Webhook-Modus prüft es die Signatur und den Zeitstempel der Anfrage von Slack. Es bestätigt, dass das Ereignis zum installierten Workspace und zur installierten App gehört, ignoriert Nachrichten von Bots und Bearbeitungen, entfernt die Bot-Erwähnung aus dem Text und bestätigt das Ereignis gegenüber Slack innerhalb von zwei Sekunden.
+
+</Step>
+<Step>
+
+**Das Gateway findet den Agenten.** Für Organisations-Workspaces hat eine kanalspezifische Zuweisung Vorrang vor der Standardzuweisung des Bots. Direktnachrichten verwenden die Standardzuweisung. Ist nichts zugewiesen, erhält die Person eine private Benachrichtigung statt einer Antwort.
+
+</Step>
+<Step>
+
+**LibreChat prüft die Person.** Hat der Absender keine aktive Kontoverknüpfung, erhält er eine private Aufforderung **Konto verknüpfen**, und die Anfrage endet an dieser Stelle. Andernfalls prüft LibreChat in diesem Moment, ob sein Konto aktiv ist, ob seine Rolle die Anfrage weiterhin erlaubt und ob er Remote-Zugriff auf den Agenten hat.
+
+</Step>
+<Step>
+
+**LibreChat protokolliert den Durchlauf.** Die Anfrage wird einmalig gespeichert und anhand der eigenen Ereignis-Identität von Slack abgelegt, sodass eine erneut gesendete Zustellung von Slack den Agenten niemals zweimal ausführt.
+
+</Step>
+<Step>
+
+**Der Agent läuft im Hintergrund.** Das Gateway startet eine Hintergrund-Response mit einem kurzlebigen Credential, das an diese Person und diesen Agenten gebunden ist. Während sie läuft, zeigt Slack eine Arbeitsmeldung mit **Stop** an, zusätzlich **Review request**, wenn der Agent eine Antwort oder eine Genehmigung benötigt.
+
+</Step>
+<Step>
+
+**Die Antwort wird zugestellt.** Die endgültige Antwort wird in das Slack-Format umgewandelt, Dateien werden hochgeladen, und eine kurze Fußzeile zeigt Kosten und Dauer an. Jeder Beitrag wird mit einem Beleg erfasst, sodass ein Netzwerkfehler nie zu einer doppelten Antwort führt.
+
+</Step>
+</Steps>
+
+## Unterhaltungen und Threads [#conversations-and-threads]
+
+Ein Slack-Thread entspricht einer LibreChat-Unterhaltung, aber jede Person darin hat ihre eigene.
+
+- **Eine neue Erwähnung startet eine neue Unterhaltung.** Eine Erwähnung auf oberster Ebene in einem Kanal oder eine neue Direktnachricht auf oberster Ebene beginnt eine neue Unterhaltung mit dem Agenten.
+- **Erwähne den Bot erneut, um in einem Kanal-Thread nachzufassen.** Der Bot empfängt nur Kanalnachrichten, die ihn erwähnen. Eine Thread-Antwort ohne `@bot` wird daher nicht an den Agenten gesendet. Eine Antwort, die den Bot erwähnt, setzt die Unterhaltung fort.
+- **Jede Person hat ihre eigene Spur**, also eine private Abfolge von Anfragen und Antworten innerhalb des Threads. Wenn zwei Personen den Bot im selben Thread erwähnen, führt jede ihre eigene Unterhaltung fort, mit eigenen Dateien, Freigaben und eigenem Verlauf. Niemand kann die Anfrage einer anderen Person fortsetzen, stoppen oder genehmigen.
+- **Der Agent sieht nur die auslösende Nachricht.** Er liest keine früheren Nachrichten aus dem Thread in Slack. Der Kontext stammt aus den vorherigen Anfragen und Antworten dieser Person im Thread.
+- **Anfragen werden der Reihe nach ausgeführt.** Die zweite Anfrage einer Person im selben Thread startet, nachdem die erste abgeschlossen ist. Anfragen von verschiedenen Personen oder aus verschiedenen Threads werden parallel ausgeführt.
+
+Eine Unterhaltung beginnt auch dann neu, wenn die Person ihr Konto erneut verknüpft oder wenn die Verbindung neu konfiguriert wird.
+
+## Identitäten und Kontoverknüpfungen [#identities-and-account-links]
+
+Messaging-Apps erkennen Personen anhand ihrer plattforminternen Benutzer-ID, nicht anhand ihres LibreChat-Kontos. Eine Kontoverknüpfung verbindet beide miteinander, und ohne sie läuft nichts.
+
+Das Verknüpfen erfordert zwei Bestätigungen, jeweils eine auf jeder Seite, damit weder ein geleakter Link noch eine gefälschte Nachricht das falsche Konto anhängen kann:
+
+1. In Slack sendet der Bot eine private Schaltfläche **Link account**. Sie öffnet LibreChat, wo sich die Person anmeldet und die Verknüpfung bestätigt.
+2. Zurück in Slack wählt die Person **Confirm account** im selben Slack-Konto aus.
+
+| Einstellung | Standard | Konfiguriert durch |
+| --- | --- | --- |
+| Gültigkeitsdauer des Verknüpfungs-Prompts | 10 Minuten | `ticketLifetimeMs` |
+| Gültigkeitsdauer der Kontoverknüpfung | 30 Tage | `linkLifetimeMs` |
+
+Links sind persönlich. Sie enden, wenn sie ablaufen, wenn die Person sie unter **Einstellungen → Konto** trennt oder wenn die Verbindung deaktiviert oder neu konfiguriert wird. Alle Faktoren, die einen Link ungültig machen, finden Sie unter [Sicherheit und Berechtigungen](/docs/features/agent_channels/security#account-links).
+
+### Identitätsmodi [#identity-modes]
+
+Organisations-Workspaces verwenden immer **Konten pro Benutzer**. Manuelle Verbindungen können wählen:
+
+| Modus | Wer kann den Bot nutzen | Wessen Konto führt den Agenten aus |
+| --- | --- | --- |
+| Konten pro Benutzer | Jeder, der sein LibreChat-Konto verknüpft | Die Person, die die Nachricht gesendet hat |
+| Nur Kanalinhaber | Nur die Person, die die Verbindung erstellt hat | Der Verbindungsinhaber, und nur für seine eigenen Nachrichten |
+
+Der Kanalinhaber verleiht sein Konto an niemand anderen. Andere Personen können diesen Bot einfach nicht verwenden.
+
+## Zuverlässigkeit [#reliability]
+
+Messaging-Plattformen wiederholen Ereignisse, Netzwerke verwerfen Antworten, und Server werden neu gestartet. Agent Channels sind so konzipiert, dass sie dabei eine Regel durchgehend einhalten: Jede angenommene Anfrage wird genau einmal ausgeführt und genau einmal beantwortet.
+
+- **Leases.** Ein Gateway-Worker beansprucht einen Lauf für eine begrenzte Zeit (`leaseMs`, standardmäßig 60 Sekunden) und verlängert diese Beanspruchung während der Arbeit. Wenn der Worker verschwindet, übernimmt ein anderer Worker den Lauf, nachdem das Lease abgelaufen ist.
+- **Zustellungsbestätigungen.** Jeder Slack-Beitrag wird sowohl vor als auch nach dem Versuch seiner Zustellung protokolliert. Ist das Ergebnis unbekannt, prüft das Gateway den Status, anstatt erneut zu posten, und hält die Warteschlange dieser Person an, bis das Ergebnis feststeht.
+- **Stop ist eine Anfrage.** **Stop** bittet LibreChat, den Lauf abzubrechen. Bereits abgeschlossene Arbeit eines Tools wird nicht rückgängig gemacht, und der Thread zeigt den endgültigen Status an, sobald der Abbruch abgeschlossen ist.
+
+Betreiber finden das Wiederherstellungsverfahren in der [Gateway-Referenz](/docs/features/agent_channels/deployment/reference#delivery-recovery).
+
+## Verwandte Seiten [#related-pages]
+
+<Cards num={3}>
+  <Card title="Sicherheit und Berechtigungen" href="/docs/features/agent_channels/security" arrow>
+    Rollen, Berechtigungen und was jede Person tun kann und nicht tun kann.
+  </Card>
+  <Card title="Hintergrund-Antworten" href="/docs/features/background_responses" arrow>
+    Das Ausführungsmodell, auf dem Channel-Läufe aufbauen.
+  </Card>
+  <Card title="Gateway-Referenz" href="/docs/features/agent_channels/deployment/reference" arrow>
+    Die private API, Zustellungswiederherstellung und betrieblichen Grenzwerte.
+  </Card>
+</Cards>

@@ -1,0 +1,348 @@
+---
+title: Deploy Gateway
+description: >-
+  Prasyarat, pengaturan Docker Compose dan source, serta verifikasi untuk
+  channel gateway, dalam mode organization workspace atau koneksi manual.
+icon: Server
+---
+
+Gateway channel adalah layanan terpisah yang menghubungkan LibreChat ke Slack. Panduan ini ditujukan untuk operator yang menjalankan LibreChat. Setelah gateway siap, administrator dan pemilik agent melanjutkan di [panduan Slack](/docs/features/agent_channels/slack).
+
+<Callout type="warning" title="Beta dan opt-in">
+Agent Channels tersedia di LibreChat **v0.8.9** dan versi yang lebih baru. Gunakan rilis yang sama untuk LibreChat dan gateway. Deployment yang tidak menggunakan channels tidak memerlukan semua ini.
+</Callout>
+
+## Pilih mode [#choose-a-mode]
+
+| | Workspace organisasi | Koneksi manual |
+| --- | --- | --- |
+| Proses gateway | Satu gateway bersama untuk setiap aplikasi Slack yang terdaftar | Satu gateway per koneksi |
+| Transport Slack | Webhook, sehingga gateway memerlukan alamat HTTPS publik | Socket Mode (tanpa lalu lintas masuk) atau webhook |
+| Kredensial Slack | Dimasukkan oleh administrator di LibreChat | Dimasukkan oleh pemilik agen di Agent Builder, ditambah token tingkat aplikasi di gateway untuk Socket Mode |
+| Diaktifkan oleh | `SLACK_WORKSPACES_ENABLED=true` | `endpoints.agents.channels` di `librechat.yaml` |
+
+**Socket Mode** berarti gateway membuka koneksi keluar ke Slack, sehingga tidak ada yang perlu menjangkau gateway dari internet. **Webhook** berarti Slack mengirimkan permintaan HTTPS ke gateway, yang memerlukan alamat publik.
+
+Pilih **organization workspaces** kecuali Anda tidak dapat mengekspos endpoint HTTPS publik. Opsi ini tidak memerlukan pekerjaan deployment per koneksi, dan administrator mengelola semuanya dari UI. Menggunakan Kubernetes? Baca halaman ini untuk mengetahui prasyaratnya, lalu ikuti [Kubernetes and Helm](/docs/features/agent_channels/deployment/kubernetes).
+
+## Prasyarat [#prerequisites]
+
+<Callout type="info" title="Daftar Periksa">
+- Deployment MongoDB yang mendukung transaksi, seperti replica set. Lihat [persyaratan database](#database-requirement).
+- **Remote Agents** menggunakan izin yang diberikan kepada setiap peran yang akan menggunakan bot, di [Admin Panel](/docs/features/admin_panel) atau dengan [`interface.remoteAgents`](/docs/configuration/librechat_yaml/object_structure/interface#remoteagents). Peran `USER` default tidak memilikinya.
+- Autentikasi kunci API Agents tetap diaktifkan (default), karena gateway menjalankan setiap permintaan dengan kunci terikat berumur pendek.
+- Sebuah **`CHANNEL_SERVICE_TOKEN`** privat dengan panjang minimal 32 karakter, yang harus identik di LibreChat dan gateway. Buat satu dengan `openssl rand -hex 32`.
+- **`DOMAIN_CLIENT`** diatur ke alamat publik LibreChat, sehingga tautan akun dan tautan ulasan dibuka di situs yang benar.
+- Untuk workspace organisasi: alamat **HTTPS** publik untuk LibreChat dan untuk callback Slack dari gateway.
+</Callout>
+
+Token layanan hanya memungkinkan gateway memanggil API kanal privat LibreChat. Token ini tidak dapat digunakan sebagai sesi browser atau sebagai kunci API Agents umum, dan tidak boleh muncul di kode klien, pesan Slack, maupun log.
+
+### Persyaratan database [#database-requirement]
+
+Channel menulis koneksi, run, dan tanda terima pengiriman secara bersamaan, sehingga database harus mendukung **transaksi** dan **partial index**. [Respons latar belakang](/docs/features/background_responses) yang disimpan memiliki persyaratan yang sama.
+
+| Database | Dapat menjalankan Agent Channels? |
+| --- | --- |
+| MongoDB replica set, termasuk replica set lokal satu anggota | Ya |
+| MongoDB Atlas | Ya |
+| MongoDB standalone | Tidak. LibreChat berjalan normal, tetapi channel dan Response latar belakang yang tersimpan tidak tersedia. |
+| FerretDB 2.7 | Tidak |
+| Amazon DocumentDB 4.0 | Tidak. [Partial index tidak didukung](https://docs.aws.amazon.com/documentdb/latest/devguide/indexes-single-field.html). |
+
+Mesin kompatibel MongoDB lainnya perlu divalidasi terlebih dahulu. Ketika transaksi tidak tersedia, permintaan channel gagal dengan `transactions_unavailable` dan Agent Builder menjelaskan persyaratannya. Pembacaan transaksional selalu dikirim ke primary, meskipun koneksi Anda lebih memilih secondary.
+
+Untuk Docker Compose, overlay `docker-compose.mongo-replica.yml` mengubah MongoDB yang disertakan menjadi replica set dengan satu anggota. Baca [Existing local data](#existing-local-data) sebelum menerapkannya ke database yang sudah berisi data.
+
+## Workspace organisasi [#organization-workspaces]
+
+Satu gateway bersama melayani setiap aplikasi Slack yang didaftarkan oleh administrator Anda. Tidak diperlukan proses, token, atau perubahan deployment per workspace setelah penyiapan satu kali ini.
+
+<FlowDiagram summary="Routing untuk workspace organisasi: callback Slack diarahkan ke gateway melalui proxy HTTPS Anda, sedangkan aplikasi dan callback OAuth diarahkan ke LibreChat" direction="both">
+  <FlowNode icon="Slack" title="Slack" label="Mengirim peristiwa dan klik tombol melalui HTTPS" />
+  <FlowNode icon="Shield" title="Proxy HTTPS" label="Rute /slack/events/ dan /slack/interactions/ ke gateway" />
+  <FlowNode icon="Network" title="Gerbang saluran" label="Port 8080 di dalam container, 127.0.0.1:3081 di host" />
+  <FlowNode icon="Server" title="LibreChat API" label="Melayani aplikasi dan callback OAuth Slack" />
+</FlowDiagram>
+
+<Steps>
+<Step>
+
+**Atur environment.** Tambahkan nilai-nilai berikut ke `.env` milik LibreChat, dengan menggantikan nilai default localhost. Jangan masukkan file ini ke dalam version control.
+
+```dotenv filename=".env"
+DOMAIN_SERVER=https://chat.example.com
+DOMAIN_CLIENT=https://chat.example.com
+CHANNEL_SERVICE_TOKEN=<output of openssl rand -hex 32>
+LIBRECHAT_IMAGE_TAG=v0.8.9
+# Optional: a separate public origin for Slack callbacks
+# SLACK_GATEWAY_URL=https://slack.example.com
+```
+
+`DOMAIN_SERVER`, `DOMAIN_CLIENT`, dan `SLACK_GATEWAY_URL` harus berupa URL HTTPS publik tanpa spasi di sekelilingnya, termasuk path dasar apa pun. LibreChat menolak untuk berjalan dengan localhost atau alamat privat dalam mode ini. Tanpa `SLACK_GATEWAY_URL`, callback Slack menggunakan `DOMAIN_SERVER`.
+
+</Step>
+<Step>
+
+**Jalankan LibreChat dan gateway.** Dari direktori LibreChat, dengan `librechat.yaml` sudah disiapkan seperti biasa:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels up -d api meilisearch channel-gateway
+```
+
+Hilangkan `docker-compose.mongo-replica.yml` jika Anda menggunakan database eksternal yang mendukung transaksi, dan berikan koneksinya melalui Compose override yang biasa Anda gunakan. Gunakan file dan nama proyek yang sama untuk setiap perintah berikutnya.
+
+</Step>
+<Step>
+
+**Arahkan callback Slack.** Konfigurasikan proxy HTTPS Anda untuk meneruskan `/slack/events/` dan `/slack/interactions/` ke gateway, dengan mempertahankan path lengkap. Semua yang lain, termasuk callback OAuth di `/api/channels/workspaces/oauth/callback`, diteruskan ke LibreChat.
+
+<Tabs items={['Caddy', 'nginx']}>
+<Tabs.Tab>
+
+```text filename="Caddyfile"
+chat.example.com {
+  handle /slack/events/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle /slack/interactions/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle {
+    reverse_proxy 127.0.0.1:3080
+  }
+}
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```nginx filename="nginx.conf"
+location /slack/events/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location /slack/interactions/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location / {
+  proxy_pass http://127.0.0.1:3080;
+}
+```
+
+</Tabs.Tab>
+</Tabs>
+
+Overlay bersama mempublikasikan gateway pada `127.0.0.1:3081`; atur `CHANNEL_GATEWAY_PORT` untuk mengubahnya. Proxy pada jaringan Compose yang sama dapat menggunakan `http://channel-gateway:8080` sebagai gantinya. Jika Anda menghapus komentar pada `SLACK_GATEWAY_URL` untuk menggunakan hostname terpisah (misalnya `https://slack.example.com`), teruskan `/slack/events/` dan `/slack/interactions/` pada hostname tersebut ke gateway, sambil tetap mengarahkan `/api/channels/workspaces/oauth/callback` dan lalu lintas aplikasi ke `DOMAIN_SERVER`. Jaga agar path health dan metrics gateway tetap bersifat privat.
+
+</Step>
+<Step>
+
+**Periksa kesiapan**, sebagaimana dijelaskan di [Verifikasi gateway](#verify-the-gateway). Kemudian serahkan ke administrator untuk [menghubungkan workspace Slack](/docs/features/agent_channels/slack/organization_setup).
+
+</Step>
+</Steps>
+
+<Accordions type="single" collapsible>
+<Accordion title="Apa yang diaktifkan oleh SLACK_WORKSPACES_ENABLED">
+
+Overlay bersama mengatur `SLACK_WORKSPACES_ENABLED=true` pada API. Pengaturan ini memaksa konfigurasi berikut, sambil tetap mempertahankan bagian lain dari `librechat.yaml` Anda:
+
+- `endpoints.agents.channels.enabled: true`
+- `endpoints.agents.channels.transport: webhook`
+- `endpoints.agents.channels.slackApp.enabled: true`
+- `endpoints.agents.remoteApi.background.enabled: true`
+
+Tanpa variabel tersebut, YAML saja yang mengontrol pengaturan ini. Karena transport menjadi webhook, setiap koneksi manual yang sudah ada pada deployment yang sama juga harus menggunakan webhook.
+
+Dalam mode bersama, gateway tidak memerlukan `CHANNEL_ID`, `CHANNEL_TENANT_ID`, atau `SLACK_APP_TOKEN`; overlay akan mengosongkannya. Kredensial aplikasi Slack dimasukkan oleh administrator dan disimpan secara terenkripsi di dalam database.
+
+</Accordion>
+<Accordion title="Bangun dari checkout yang belum dirilis">
+
+Tambahkan `-f docker-compose.channels-build.yml` tepat setelah `-f docker-compose.channels.yml` pada **setiap** perintah Compose, dan gunakan `up -d --build` alih-alih menarik (pull) image. Ini akan membangun LibreChat dan gateway dari checkout Anda.
+
+</Accordion>
+</Accordions>
+
+## Koneksi manual [#manual-connection]
+
+Setiap koneksi manual mendapatkan proses gateway tersendiri, yang terikat pada ID koneksi tersebut. Koneksi dibuat terlebih dahulu oleh pemilik agen, sehingga proses pengaturan perlu bolak-balik satu kali antara Anda dan mereka.
+
+<Steps>
+<Step>
+
+**Aktifkan Channels di `librechat.yaml`.** Kedua pengaturan secara default bernilai `false`:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+    channels:
+      enabled: true
+      transport: socket_mode # or webhook
+      # Required for webhook: the gateway's public HTTPS origin
+      # gatewayUrl: https://gateway.example.com
+```
+
+Dengan `socket_mode`, gateway membuka koneksi keluar ke Slack dan tidak memerlukan URL publik. Dengan `webhook`, atur `gatewayUrl` ke origin HTTPS tanpa kredensial, query, atau fragment; manifest Slack yang dihasilkan akan mengarah ke sana.
+
+</Step>
+<Step>
+
+**Jalankan LibreChat.** Atur `CHANNEL_SERVICE_TOKEN` dan `LIBRECHAT_IMAGE_TAG` di `.env`, lalu jalankan aplikasinya:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml up -d --pull always api meilisearch
+```
+
+</Step>
+<Step>
+
+**Minta pemilik agen untuk membuat koneksi.** Mereka mengikuti [Manual connection](/docs/features/agent_channels/slack/manual_setup) dan mengirimkan **Connection ID** kepada Anda. Untuk Socket Mode, mereka juga memberikan token tingkat aplikasi Slack (`xapp-`, dengan `connections:write`).
+
+</Step>
+<Step>
+
+**Konfigurasi dan jalankan gateway.** Tambahkan koneksi ke `.env`:
+
+```dotenv filename=".env"
+CHANNEL_ID=<connection ID from the Agent Builder>
+CHANNEL_TENANT_ID=_
+# Socket Mode only
+SLACK_APP_TOKEN=xapp-...
+```
+
+Biarkan `CHANNEL_TENANT_ID` sebagai `_` kecuali Anda menjalankan LibreChat dalam mode multi-tenant, dalam hal ini gunakan ID tenant yang tepat dari koneksi tersebut. Kemudian jalankan gateway:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml --profile channels up -d --pull always channel-gateway
+```
+
+</Step>
+<Step>
+
+**Untuk transport webhook**, arahkan path-path ini ke gateway melalui proxy HTTPS Anda. Dalam mode ini, overlay tidak mempublikasikan port host, sehingga jalankan proxy pada jaringan Compose yang sama dan teruskan ke `http://channel-gateway:8080`, atau tambahkan entri `ports` untuk `channel-gateway` di override Compose Anda. ID-nya di-encode menggunakan URL-encoding.
+
+```text
+https://gateway.example.com/slack/events/<tenantId>/<connectionId>
+https://gateway.example.com/slack/interactions/<tenantId>/<connectionId>
+```
+
+</Step>
+<Step>
+
+**Periksa kesiapan** sebagaimana dijelaskan di [Verifikasi gateway](#verify-the-gateway).
+
+</Step>
+</Steps>
+
+Gateway mengambil bot token dan signing secret dari LibreChat, sehingga keduanya tidak pernah disimpan di environment-nya. Layanan `channel-gateway` yang disertakan hanya melayani satu koneksi manual. Setiap koneksi tambahan memerlukan proses gateway sendiri dengan `CHANNEL_ID` miliknya sendiri (dan `SLACK_APP_TOKEN` untuk Socket Mode), misalnya [dijalankan dari source](#run-from-source) atau sebagai service yang Anda definisikan dalam Compose override Anda sendiri. Jika Anda berencana menggunakan beberapa bot, workspace organisasi dapat melayani semuanya dari satu gateway.
+
+### Jalankan dari source [#run-from-source]
+
+Gateway juga dapat berjalan sebagai proses Node.js 24 biasa. Gateway berkomunikasi dengan LibreChat melalui HTTP dan tidak pernah terhubung ke MongoDB.
+
+```sh
+npm ci
+npm run build:packages
+npm run build --workspace @librechat/channel-gateway
+node --env-file=/secure/channel-gateway.env packages/channel-gateway/dist/main.cjs
+```
+
+```dotenv filename="channel-gateway.env"
+LIBRECHAT_INTERNAL_URL=http://127.0.0.1:3080
+CHANNEL_SERVICE_TOKEN=<same value as LibreChat>
+CHANNEL_TENANT_ID=_
+CHANNEL_ID=<connection ID>
+SLACK_TRANSPORT=socket_mode
+SLACK_APP_TOKEN=xapp-...
+```
+
+Untuk workspace organisasi, jangan sertakan `CHANNEL_ID`, `SLACK_APP_TOKEN`, dan `SLACK_TRANSPORT` (atau atur `SLACK_TRANSPORT=webhook`); `CHANNEL_ID` yang kosong akan memilih mode shared, yang memerlukan transport webhook dan akan gagal saat startup jika `SLACK_TRANSPORT=socket_mode` diatur. `npm run backend:dev` hanya memulai LibreChat, bukan gateway. Jika Anda menggunakan ulang `.env` milik LibreChat, atur `PORT=8080` secara eksplisit agar gateway tidak mencoba menggunakan port LibreChat.
+
+## Data lokal yang sudah ada [#existing-local-data]
+
+Overlay replica dapat mengonversi MongoDB yang disertakan secara langsung di tempat, tetapi perlakukan seperti migrasi database pada umumnya:
+
+1. Cadangkan basis data.
+2. Hentikan LibreChat, setiap gateway, dan kemudian MongoDB.
+3. Pertahankan direktori `data-node` yang sudah ada beserta volumenya. Jangan menghapusnya.
+4. Mulai lagi dengan direktori data yang sama dan overlay replika.
+5. Sebelum mengaktifkan gateway, pastikan pengguna dan percakapan yang sudah ada tetap utuh, dan pertahankan overlay pada setiap restart berikutnya.
+
+Inisialisasi hanya mengonfigurasi anggota `rs0` lokal yang belum dikonfigurasi di `mongodb:27017`, mempertahankan dokumen yang sudah ada, dan menolak mengubah konfigurasi replica set yang berbeda. Replica set dengan satu anggota mengaktifkan transaksi tetapi tidak menyediakan high availability. Untuk produksi, ikuti [konversi standalone ke replica set](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/) dari MongoDB dengan praktik keamanan dan pencadangan yang biasa Anda terapkan. Jangan pernah menjalankan inisialisasi lokal terhadap database eksternal.
+
+## Pengaturan gateway [#gateway-settings]
+
+| Variabel | Default | Tujuan |
+| --- | --- | --- |
+| `CHANNEL_SERVICE_TOKEN` | Wajib | Rahasia bersama untuk API channel privat. Minimal 32 karakter, dengan nilai yang sama di LibreChat. |
+| `LIBRECHAT_INTERNAL_URL` | `http://localhost:3080` | Cara gateway menjangkau LibreChat. Di dalam container, `localhost` adalah container itu sendiri; overlay Compose menggunakan `http://api:3080`. |
+| `CHANNEL_ID` | Kosong (mode bersama) | Mode manual: ID koneksi dari Agent Builder. Bukan ID channel Slack atau ID agent. |
+| `CHANNEL_TENANT_ID` | `_` di overlay Compose | Mode manual: tenant yang tepat dari koneksi. Gunakan `_` untuk deployment single-tenant. |
+| `SLACK_TRANSPORT` | Dari LibreChat | Pemeriksaan opsional: `webhook` atau `socket_mode`. Startup gagal jika nilainya berbeda dari `librechat.yaml`. |
+| `SLACK_APP_TOKEN` | Tidak ada | Hanya untuk Socket Mode manual: token tingkat aplikasi untuk aplikasi Slack yang sama. |
+| `PORT` | `8080` | Port HTTP. |
+| `LISTEN_HOST` | `0.0.0.0` | Alamat listen. Gunakan `127.0.0.1` untuk proses yang hanya berjalan di host. |
+| `APP_TITLE` | `LibreChat` | Nama pada tombol seperti **Open in LibreChat**. 1-40 karakter, tanpa `<`, `>`, atau `\|`. |
+| `API_CALL_TIMEOUT_MS` | `10000` | Batas waktu untuk setiap pemanggilan ke LibreChat atau Slack. |
+| `AGENT_INVOKE_TIMEOUT_MS` | `120000` | Batas waktu untuk memulai Response di latar belakang. Eksekusi agent itu sendiri dapat berjalan lebih lama. |
+
+Pengaturan perilaku seperti sesi agen native, reaksi siklus hidup, dan jendela tanda tangan berada di bawah `endpoints.agents.channels` dalam `librechat.yaml`; gateway memuat pengaturan tersebut dari LibreChat saat startup. Variabel lama `SLACK_NATIVE_SESSIONS`, `SLACK_LIFECYCLE_REACTIONS`, dan `SLACK_SIGNATURE_TOLERANCE_SECS` akan menghentikan gateway dengan error. Lihat [referensi konfigurasi `channels`](/docs/configuration/librechat_yaml/object_structure/agents#channels) lengkap.
+
+## Verifikasi gateway [#verify-the-gateway]
+
+Gateway ini mengekspos endpoint-endpoint berikut pada port-nya:
+
+| Endpoint | Publik? | Tujuan |
+| --- | --- | --- |
+| `/slack/events/...` | Ya, untuk transport webhook | Callback event Slack |
+| `/slack/interactions/...` | Ya, untuk transport webhook | Callback tombol dan formulir Slack |
+| `/livez` | Tidak | Proses sedang berjalan. |
+| `/readyz`, `/healthz` | Tidak | Proses startup telah selesai dan transport Slack siap. Mengembalikan `503` sampai kondisi tersebut terpenuhi. |
+| `/metrics` | Tidak | Metrik Prometheus. |
+
+Periksa kontainer dan log-nya dengan file Compose yang sama dengan yang Anda gunakan untuk menjalankannya:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels ps -a
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels logs --tail=100 api mongodb-init channel-gateway
+```
+
+Untuk koneksi manual, abaikan `docker-compose.slack-workspaces.yml`. `mongodb-init` yang berhenti dengan status `0` adalah hal yang diharapkan. API dan gateway seharusnya berjalan dan dalam kondisi sehat.
+
+| Masalah | Kemungkinan penyebab |
+| --- | --- |
+| Panggilan gateway ke LibreChat mengembalikan `401` | `CHANNEL_SERVICE_TOKEN` berbeda di antara keduanya, atau `LIBRECHAT_INTERNAL_URL` mengarah ke instance lain. |
+| Gateway tetap tidak siap | Transport tidak sesuai dengan `librechat.yaml`, koneksi manual tidak aktif, atau token Socket Mode milik aplikasi lain. Mulai ulang gateway setelah mengubah transport atau aplikasi Slack. |
+| LibreChat gagal dengan pesan "Invalid shared Slack setup" | Domain atau URL gateway bukan HTTPS publik. |
+
+Pemeriksaan terakhir bersifat menyeluruh: tautkan akun di Slack lalu kirim permintaan baru ke bot. Lihat [Menggunakan agen di Slack](/docs/features/agent_channels/slack/using_slack).
+
+## Hentikan atau hapus gateway [#stop-or-remove-the-gateway]
+
+Hentikan dengan file Compose yang sama dan `stop channel-gateway`. Untuk mematikan channel sepenuhnya, hapus terlebih dahulu override `SLACK_WORKSPACES_ENABLED` yang berlaku pada API (hilangkan `-f docker-compose.slack-workspaces.yml` jika menggunakan overlay Compose bersama, dan hapus `SLACK_WORKSPACES_ENABLED=true` dari `.env` atau environment proses Anda jika diatur di sana), atur `endpoints.agents.channels.enabled: false` di `librechat.yaml` jika Anda mengaktifkannya secara manual, lalu buat ulang atau mulai ulang layanan `api`. Pertahankan replica set: menghentikan gateway tidak memerlukan konversi atau penghapusan data apa pun.
+
+## Langkah selanjutnya [#next-steps]
+
+<Cards num={3}>
+  <Card title="Kubernetes dan Helm" href="/docs/features/agent_channels/deployment/kubernetes" arrow>
+    Deploy gateway dengan Helm chart LibreChat.
+  </Card>
+  <Card title="Hubungkan ruang kerja Slack" href="/docs/features/agent_channels/slack/organization_setup" arrow>
+    Serahkan kepada administrator untuk mendaftarkan aplikasi.
+  </Card>
+  <Card title="Referensi Gateway" href="/docs/features/agent_channels/deployment/reference" arrow>
+    Pemulihan API privat dan pengiriman.
+  </Card>
+</Cards>

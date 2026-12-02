@@ -1,0 +1,145 @@
+---
+title: Hoe het werkt
+description: >-
+  De architectuur achter Agent Channels, van een binnenkomend bericht tot een
+  afgeleverd antwoord, en hoe gesprekken, identiteiten en deployments
+  samenwerken.
+icon: Workflow
+---
+
+Agent Channels voegen drie dingen toe aan LibreChat: een **gateway** die communiceert met de berichtenapp, **accountkoppelingen** die elke externe gebruiker koppelen aan een LibreChat-account, en **duurzame runs** die ervoor zorgen dat elk verzoek precies één keer wordt uitgevoerd en beantwoord. Deze pagina legt elk van deze onderdelen uit aan de hand van Slack, het momenteel ondersteunde platform.
+
+## De bouwstenen [#the-building-blocks]
+
+<FlowDiagram summary="Componenten van Agent-kanalen, van de berichtenapp tot de database" direction="both">
+  <FlowNode icon="Slack" title="Slack-app" label="Levert de bot-identiteit en verzendt gebeurtenissen" />
+  <FlowNode icon="Network" title="Kanaalgateway" label="Aparte service; verifieert verzoeken, formatteert en plaatst antwoorden" />
+  <FlowNode icon="Server" title="LibreChat API" label="Privékanaalroutes plus de achtergrond-Responses-API" />
+  <FlowNode icon="Database" title="MongoDB" label="Verbindingen, koppelingen, uitvoeringen en leveringsrecords; vereist transacties" />
+</FlowDiagram>
+
+| Component | Rol |
+| --- | --- |
+| Slack app | De bot waarmee mensen praten. De referenties en machtigingen bepalen wat de bot kan zien en plaatsen. |
+| Channel gateway | Een zelfstandige Node.js-service (`packages/channel-gateway` in de LibreChat-broncode). Deze ontvangt Slack-gebeurtenissen, controleert hun handtekeningen, vraagt LibreChat om elk verzoek toe te laten en uit te voeren, en levert het resultaat terug aan Slack. Deze leest nooit rechtstreeks uit de database. |
+| LibreChat API | Beheert alle beslissingen: wie is gekoppeld, wie mag welke agent gebruiken, en wat de agent heeft geantwoord. De gateway bereikt deze via een privé, op token beveiligde API. |
+| Background Responses | Elk verzoek wordt uitgevoerd als een opgeslagen, asynchrone [background Response](/docs/features/background_responses), zodat lange runs, goedkeuringen en Stop op dezelfde manier werken als in de Agents API. |
+| Database | Slaat verbindingen, toewijzingen, accountkoppelingen, runs en leveringsbewijzen op. Updates omvatten meerdere documenten, dus de database moet transacties ondersteunen. |
+
+## Twee manieren om te implementeren [#two-ways-to-deploy]
+
+Slack kan op twee manieren worden verbonden. Beide gebruiken dezelfde gateway-code en hetzelfde runtimegedrag zodra een verzoek binnenkomt.
+
+| | Organisatie-werkruimten | Handmatige verbinding |
+| --- | --- | --- |
+| Het meest geschikt voor | Organisaties die één Slack-bot voor veel agents willen, beheerd vanuit LibreChat | Eén enkele agent, of een implementatie die geen openbaar HTTPS-eindpunt kan blootstellen |
+| Slack-app | Eenmalig geregistreerd door een beheerder onder **Instellingen → Account → Slack** | Aangemaakt op basis van een manifest dat LibreChat voor de agent genereert |
+| Gateway | Eén gedeelde gateway voor elke geregistreerde app | Eén gateway-proces per verbinding |
+| Transport | Webhook (openbaar HTTPS) | Socket Mode (standaard, geen inkomend verkeer) of webhook |
+| Wie kan het gebruiken | Elk gekoppeld lid, elk met het eigen account | Elk gekoppeld lid, of alleen de eigenaar van de verbinding |
+| Agents | Stel een standaardagent en agents per kanaal in voor dezelfde bot | Eén agent per Slack-app |
+
+De [Slack-overzicht](/docs/features/agent_channels/slack) helpt je bij het kiezen.
+
+## De levensloop van een verzoek [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**Slack stuurt een gebeurtenis.** Iemand vermeldt de bot in een kanaal of stuurt er een direct bericht naar. Slack levert de gebeurtenis af via HTTPS (webhook) of een Socket Mode-verbinding.
+
+</Step>
+<Step>
+
+**De gateway verifieert het.** In webhookmodus controleert deze de handtekening en tijdstempel van het Slack-verzoek. Hij bevestigt dat de gebeurtenis bij de geïnstalleerde workspace en app hoort, negeert berichten van bots en bewerkingen, verwijdert de bot-vermelding uit de tekst en bevestigt de gebeurtenis binnen twee seconden aan Slack.
+
+</Step>
+<Step>
+
+**De gateway vindt de agent.** Voor organisatiewerkruimtes heeft een kanaalspecifieke toewijzing voorrang op de standaardtoewijzing van de bot. Directe berichten gebruiken de standaardtoewijzing. Als er niets is toegewezen, krijgt de persoon een privémelding in plaats van een antwoord.
+
+</Step>
+<Step>
+
+**LibreChat controleert de persoon.** Als de afzender geen actieve accountkoppeling heeft, ontvangt hij of zij een privé-prompt **Account koppelen** en stopt het verzoek hier. Anders controleert LibreChat op dat moment of het account actief is, of de rol nog steeds het verzoek toestaat, en of de gebruiker Remote Access heeft tot de agent.
+
+</Step>
+<Step>
+
+**LibreChat registreert de run.** Het verzoek wordt één keer opgeslagen, gekoppeld aan de eigen gebeurtenisidentiteit van Slack, zodat een opnieuw verzonden gebeurtenis van Slack de agent nooit twee keer laat draaien.
+
+</Step>
+<Step>
+
+**De agent draait op de achtergrond.** De gateway start een achtergrondresponse met een kortlevende credential die gebonden is aan die persoon en die agent. Terwijl de agent draait, toont Slack een werkbericht met **Stop**, plus **Review request** wanneer de agent een antwoord of goedkeuring nodig heeft.
+
+</Step>
+<Step>
+
+**Het antwoord is afgeleverd.** Het uiteindelijke antwoord wordt omgezet naar Slack-opmaak, bestanden worden geüpload en een korte voettekst toont de kosten en de doorlooptijd. Elke post wordt vastgelegd met een ontvangstbewijs, zodat een netwerkstoring nooit tot een dubbel antwoord leidt.
+
+</Step>
+</Steps>
+
+## Gesprekken en threads [#conversations-and-threads]
+
+Een Slack-thread komt overeen met één LibreChat-gesprek, maar iedere persoon in die thread heeft zijn of haar eigen gesprek.
+
+- **Een nieuwe vermelding start een nieuw gesprek.** Een vermelding op het hoogste niveau in een kanaal, of een nieuw direct bericht op het hoogste niveau, begint een nieuw gesprek met de agent.
+- **Vermeld de bot opnieuw om een channelthread te vervolgen.** De bot ontvangt alleen channelberichten waarin hij wordt vermeld, dus een threadreactie zonder `@bot` wordt niet naar de agent verzonden. Een reactie waarin de bot wordt vermeld, zet het gesprek voort.
+- **Elke persoon heeft zijn of haar eigen baan**, een privéreeks van verzoeken en antwoorden binnen de thread. Wanneer twee personen de bot in dezelfde thread vermelden, zet elk van hen zijn of haar eigen gesprek voort, met eigen bestanden, goedkeuringen en geschiedenis. Niemand kan het verzoek van een andere persoon voortzetten, stoppen of goedkeuren.
+- **De agent ziet alleen het triggerbericht.** Hij leest geen eerdere threadberichten uit Slack. Context komt uit de eerdere verzoeken en antwoorden van die persoon in de thread.
+- **Verzoeken worden na elkaar uitgevoerd.** Het tweede verzoek van een persoon in dezelfde thread begint pas nadat het eerste is afgerond. Verzoeken van verschillende personen of threads worden parallel uitgevoerd.
+
+Een gesprek begint ook opnieuw wanneer de persoon zijn account opnieuw koppelt, of wanneer de verbinding opnieuw wordt geconfigureerd.
+
+## Identiteiten en accountkoppelingen [#identities-and-account-links]
+
+Berichtenapps herkennen mensen aan hun platformgebruikers-ID, niet aan hun LibreChat-account. Een accountkoppeling verbindt die twee, en zonder koppeling wordt er niets uitgevoerd.
+
+Het koppelen vereist twee bevestigingen, één aan elke kant, zodat noch een gelekte koppeling noch een nagemaakt bericht het verkeerde account kan koppelen:
+
+1. In Slack stuurt de bot een privé-knop **Link account**. Deze opent LibreChat, waar de persoon inlogt en de koppeling accepteert.
+2. Terug in Slack selecteert de persoon **Confirm account** vanuit hetzelfde Slack-account.
+
+| Instelling | Standaard | Geconfigureerd door |
+| --- | --- | --- |
+| Levensduur van koppelingsprompt | 10 minuten | `ticketLifetimeMs` |
+| Levensduur van accountkoppeling | 30 dagen | `linkLifetimeMs` |
+
+Links zijn persoonlijk. Ze eindigen wanneer ze verlopen, wanneer de persoon ze verbreekt via **Settings → Account**, of wanneer de verbinding wordt uitgeschakeld of opnieuw geconfigureerd. Zie [Security and permissions](/docs/features/agent_channels/security#account-links) voor alles wat een link ongeldig maakt.
+
+### Identiteitsmodi [#identity-modes]
+
+Organisatiewerkruimten gebruiken altijd **accounts per gebruiker**. Handmatige verbindingen kunnen kiezen:
+
+| Modus | Wie kan de bot gebruiken | Wiens account voert de agent uit |
+| --- | --- | --- |
+| Accounts per gebruiker | Iedereen die zijn LibreChat-account koppelt | De persoon die het bericht heeft verzonden |
+| Alleen kanaaleigenaar | Alleen de persoon die de verbinding heeft aangemaakt | De eigenaar van de verbinding, en alleen voor hun eigen berichten |
+
+Alleen de eigenaar van het kanaal leent het account van de eigenaar niet uit aan anderen. Andere mensen kunnen die bot simpelweg niet gebruiken.
+
+## Betrouwbaarheid [#reliability]
+
+Berichtenplatforms herhalen gebeurtenissen, netwerken verliezen antwoorden en servers worden opnieuw opgestart. Agent Channels zijn ontworpen om in al deze situaties één regel te handhaven: elk geaccepteerd verzoek wordt precies één keer uitgevoerd en precies één keer beantwoord.
+
+- **Leases.** Een gateway-worker claimt een run voor een beperkte tijd (`leaseMs`, standaard 60 seconden) en verlengt die claim terwijl hij aan het werk is. Als de worker wegvalt, neemt een andere worker de run over nadat de lease is verlopen.
+- **Bezorgbevestigingen.** Elke Slack-bericht wordt vóór en na de verzendpoging vastgelegd. Als het resultaat onbekend is, controleert de gateway eerst en plaatst het bericht niet opnieuw. Daarnaast houdt de gateway de lane van die persoon vast totdat de uitkomst bekend is.
+- **Stoppen is een verzoek.** **Stoppen** vraagt LibreChat om de run te annuleren. Werk dat een tool al heeft afgerond, wordt niet ongedaan gemaakt, en de thread toont de eindstatus zodra de annulering is voltooid.
+
+Operators kunnen de herstelprocedure vinden in de [gatewaynaslagwerk](/docs/features/agent_channels/deployment/reference#delivery-recovery).
+
+## Gerelateerde pagina's [#related-pages]
+
+<Cards num={3}>
+  <Card title="Beveiliging en machtigingen" href="/docs/features/agent_channels/security" arrow>
+    Rollen, rechten en wat elke persoon wel en niet kan doen.
+  </Card>
+  <Card title="Achtergrondreacties" href="/docs/features/background_responses" arrow>
+    Het uitvoeringsmodel waarop channel-runs zijn gebouwd.
+  </Card>
+  <Card title="Gateway-referentie" href="/docs/features/agent_channels/deployment/reference" arrow>
+    De private API, het herstel van levering en operationele limieten.
+  </Card>
+</Cards>

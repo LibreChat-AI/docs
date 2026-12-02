@@ -1,0 +1,346 @@
+---
+title: Gateway 배포하기
+description: '채널 게이트웨이의 사전 요구 사항, Docker Compose 및 소스 설정, 그리고 조직 워크스페이스 또는 수동 연결 모드에서의 검증'
+icon: Server
+---
+
+채널 게이트웨이는 LibreChat을 Slack에 연결하는 별도의 서비스입니다. 이 가이드는 LibreChat을 운영하는 운영자를 위한 것입니다. 게이트웨이 준비가 끝나면 관리자와 에이전트 소유자는 [Slack 가이드](/docs/features/agent_channels/slack)에서 이어서 진행합니다.
+
+<Callout type="warning" title="베타 및 옵트인">
+에이전트 채널은 LibreChat **v0.8.9** 이상에서 제공됩니다. LibreChat과 게이트웨이에는 동일한 릴리스를 사용하십시오. 채널을 사용하지 않는 배포라면 이 내용은 필요하지 않습니다.
+</Callout>
+
+## 모드 선택 [#choose-a-mode]
+
+| | 조직 워크스페이스 | 수동 연결 |
+| --- | --- | --- |
+| 게이트웨이 프로세스 | 등록된 모든 Slack 앱이 하나의 공유 게이트웨이를 사용 | 연결마다 게이트웨이 하나 |
+| Slack 전송 방식 | 웹훅 방식이므로 게이트웨이에 공개 HTTPS 주소가 필요함 | Socket Mode(인바운드 트래픽 없음) 또는 웹훅 |
+| Slack 자격 증명 | 관리자가 LibreChat에서 입력 | 에이전트 소유자가 Agent Builder에서 입력하며, Socket Mode의 경우 게이트웨이에 앱 수준 토큰을 추가로 입력 |
+| 활성화 방법 | `SLACK_WORKSPACES_ENABLED=true` | `librechat.yaml`의 `endpoints.agents.channels` |
+
+**Socket Mode**는 게이트웨이가 Slack으로 아웃바운드 연결을 열기 때문에, 인터넷에서 게이트웨이로 접근할 필요가 없습니다. **Webhook**은 Slack이 게이트웨이로 HTTPS 요청을 보내는 방식이므로, 게이트웨이에 공개 주소가 필요합니다.
+
+**조직 워크스페이스**를 선택하세요. 공개 HTTPS 엔드포인트를 노출할 수 없는 경우는 예외입니다. 연결별 배포 작업이 필요 없으며, 관리자는 모든 것을 UI에서 관리할 수 있습니다. Kubernetes를 사용하시나요? 이 페이지에서 사전 요구 사항을 확인한 다음 [Kubernetes 및 Helm](/docs/features/agent_channels/deployment/kubernetes)을 따르세요.
+
+## 필수 조건 [#prerequisites]
+
+<Callout type="info" title="체크리스트">
+- 트랜잭션을 지원하는 **MongoDB** 배포 환경(예: 레플리카 셋). [데이터베이스 요구 사항](#database-requirement)을 참고하세요.
+- **Remote Agents**는 봇을 사용할 모든 역할에 부여된 권한을 사용하며, 이는 [관리자 패널](/docs/features/admin_panel)이나 [`interface.remoteAgents`](/docs/configuration/librechat_yaml/object_structure/interface#remoteagents)에서 설정할 수 있습니다. 기본 `USER` 역할에는 이 권한이 없습니다.
+- Agents API 키 인증은 기본값대로 활성화된 상태로 두십시오. 게이트웨이가 각 요청을 짧은 수명의 바인딩된 키로 실행하기 때문입니다.
+- LibreChat과 게이트웨이에서 동일하게 사용하는 최소 32자 이상의 비공개 **`CHANNEL_SERVICE_TOKEN`**입니다. `openssl rand -hex 32` 명령으로 생성할 수 있습니다.
+- **`DOMAIN_CLIENT`**을 LibreChat의 공개 주소로 설정하면 계정 연결 및 검토 링크가 올바른 사이트로 열립니다.
+- 조직 워크스페이스의 경우: LibreChat용 공개 **HTTPS** 주소와 게이트웨이의 Slack 콜백용 공개 HTTPS 주소.
+</Callout>
+
+서비스 토큰은 게이트웨이가 LibreChat의 비공개 채널 API를 호출하는 용도로만 사용할 수 있습니다. 브라우저 세션이나 일반 Agents API 키로는 사용할 수 없으며, 클라이언트 코드, Slack 메시지, 로그에 절대 노출되어서는 안 됩니다.
+
+### 데이터베이스 요구 사항 [#database-requirement]
+
+채널은 연결 정보, 실행 기록, 전달 영수증을 함께 기록하므로, 데이터베이스는 **트랜잭션**과 **부분 인덱스**를 지원해야 합니다. 저장된 [백그라운드 Responses](/docs/features/background_responses)도 동일한 요구 사항을 가집니다.
+
+| 데이터베이스 | Agent Channels 실행 가능 여부 |
+| --- | --- |
+| MongoDB 복제본 세트(단일 멤버 로컬 복제본 세트 포함) | 예 |
+| MongoDB Atlas | 예 |
+| 단독 실행(Standalone) MongoDB | 아니요. LibreChat은 정상적으로 실행되지만 채널과 저장된 백그라운드 응답을 사용할 수 없습니다. |
+| FerretDB 2.7 | 아니요 |
+| Amazon DocumentDB 4.0 | 아니요. [부분 인덱스(Partial indexes)는 지원되지 않습니다](https://docs.aws.amazon.com/documentdb/latest/devguide/indexes-single-field.html). |
+
+다른 MongoDB 호환 엔진은 먼저 검증이 필요합니다. 트랜잭션을 사용할 수 없는 경우 채널 요청은 `transactions_unavailable`과 함께 실패하며, Agent Builder가 이 요구 사항을 설명합니다. 트랜잭션 읽기는 연결이 보조 노드를 선호하도록 설정되어 있더라도 항상 기본(primary) 노드로 전달됩니다.
+
+Docker Compose의 경우, `docker-compose.mongo-replica.yml` 오버레이는 번들된 MongoDB를 단일 멤버 레플리카 셋으로 구성합니다. 이미 데이터가 있는 데이터베이스에 적용하기 전에 [Existing local data](#existing-local-data)를 먼저 읽어보세요.
+
+## 조직 워크스페이스 [#organization-workspaces]
+
+하나의 공유 게이트웨이가 관리자가 등록하는 모든 Slack 앱을 처리합니다. 이 일회성 설정 이후에는 워크스페이스마다 별도의 프로세스, 토큰 또는 배포 변경이 필요하지 않습니다.
+
+<FlowDiagram summary="조직 워크스페이스 라우팅: Slack 콜백은 HTTPS 프록시를 통해 게이트웨이로 전달되고, 앱 및 OAuth 콜백은 LibreChat으로 전달됨" direction="both">
+  <FlowNode icon="Slack" title="Slack" label="HTTPS로 이벤트와 버튼 클릭을 전송합니다" />
+  <FlowNode icon="Shield" title="HTTPS 프록시" label="Routes /slack/events/ and /slack/interactions/ to the gateway" />
+  <FlowNode icon="Network" title="채널 게이트웨이" label="컨테이너의 8080 포트, 호스트의 127.0.0.1:3081" />
+  <FlowNode icon="Server" title="LibreChat API" label="앱과 Slack OAuth 콜백을 제공합니다" />
+</FlowDiagram>
+
+<Steps>
+<Step>
+
+**환경 설정.** LibreChat의 `.env` 파일에 다음 값을 추가하고, localhost 기본값을 대체하세요. 이 파일은 버전 관리에서 제외하세요.
+
+```dotenv filename=".env"
+DOMAIN_SERVER=https://chat.example.com
+DOMAIN_CLIENT=https://chat.example.com
+CHANNEL_SERVICE_TOKEN=<output of openssl rand -hex 32>
+LIBRECHAT_IMAGE_TAG=v0.8.9
+# Optional: a separate public origin for Slack callbacks
+# SLACK_GATEWAY_URL=https://slack.example.com
+```
+
+`DOMAIN_SERVER`, `DOMAIN_CLIENT`, `SLACK_GATEWAY_URL`은 공백 없이 기본 경로를 포함한 공개 HTTPS URL이어야 합니다. 이 모드에서는 localhost 또는 사설 주소를 사용하면 LibreChat이 시작되지 않습니다. `SLACK_GATEWAY_URL`이 없으면 Slack 콜백은 `DOMAIN_SERVER`를 사용합니다.
+
+</Step>
+<Step>
+
+**LibreChat와 게이트웨이를 시작합니다.** LibreChat 디렉터리에서, 평소와 같이 `librechat.yaml`을 준비한 뒤 실행하세요:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels up -d api meilisearch channel-gateway
+```
+
+외부 트랜잭션을 지원하는 데이터베이스를 사용하는 경우 `docker-compose.mongo-replica.yml`은 생략하고, 일반적으로 사용하는 Compose override를 통해 해당 데이터베이스의 연결 정보를 제공하십시오. 이후의 모든 명령에서도 동일한 파일과 프로젝트 이름을 사용하십시오.
+
+</Step>
+<Step>
+
+**Slack 콜백 라우팅.** HTTPS 프록시를 설정하여 `/slack/events/` 및 `/slack/interactions/` 경로를 전체 경로를 유지한 채 게이트웨이로 전달하십시오. `/api/channels/workspaces/oauth/callback` 경로의 OAuth 콜백을 포함한 그 밖의 모든 요청은 LibreChat으로 전달됩니다.
+
+<Tabs items={['Caddy', 'nginx']}>
+<Tabs.Tab>
+
+```text filename="Caddyfile"
+chat.example.com {
+  handle /slack/events/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle /slack/interactions/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle {
+    reverse_proxy 127.0.0.1:3080
+  }
+}
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```nginx filename="nginx.conf"
+location /slack/events/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location /slack/interactions/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location / {
+  proxy_pass http://127.0.0.1:3080;
+}
+```
+
+</Tabs.Tab>
+</Tabs>
+
+공유 오버레이는 게이트웨이를 `127.0.0.1:3081`에 게시합니다. 변경하려면 `CHANNEL_GATEWAY_PORT`를 설정하십시오. 같은 Compose 네트워크의 프록시는 대신 `http://channel-gateway:8080`을 사용할 수 있습니다. 별도의 호스트 이름(예: `https://slack.example.com`)을 사용하려고 `SLACK_GATEWAY_URL`의 주석을 해제하는 경우, 해당 호스트 이름의 `/slack/events/` 및 `/slack/interactions/` 요청은 게이트웨이로 전달하고, `/api/channels/workspaces/oauth/callback` 및 앱 트래픽은 `DOMAIN_SERVER`에서 계속 처리하십시오. 게이트웨이의 상태 확인 및 메트릭 경로는 비공개로 유지하십시오.
+
+</Step>
+<Step>
+
+**준비 상태 확인**은 [게이트웨이 확인](#verify-the-gateway)에 설명된 대로 진행합니다. 그런 다음 관리자에게 넘겨 [Slack 워크스페이스 연결](/docs/features/agent_channels/slack/organization_setup)을 진행하도록 합니다.
+
+</Step>
+</Steps>
+
+<Accordions type="single" collapsible>
+<Accordion title="SLACK_WORKSPACES_ENABLED가 활성화하는 기능">
+
+공유 오버레이는 API에서 `SLACK_WORKSPACES_ENABLED=true`를 설정합니다. 이 설정은 `librechat.yaml`의 나머지 내용은 그대로 유지하면서 다음 설정을 강제로 적용합니다:
+
+- `endpoints.agents.channels.enabled: true`
+- `endpoints.agents.channels.transport: webhook`
+- `endpoints.agents.channels.slackApp.enabled: true`
+- `endpoints.agents.remoteApi.background.enabled: true`
+
+환경 변수가 없으면 이 설정은 YAML만으로 제어됩니다. 전송 방식이 webhook으로 바뀌므로, 같은 배포에 있는 기존 수동 연결도 webhook을 사용해야 합니다.
+
+공유 모드에서는 게이트웨이에 `CHANNEL_ID`, `CHANNEL_TENANT_ID`, `SLACK_APP_TOKEN`이 필요하지 않습니다. 오버레이가 이 값들을 비웁니다. Slack 앱 자격 증명은 관리자가 입력하며, 데이터베이스에 암호화되어 저장됩니다.
+
+</Accordion>
+<Accordion title="미출시 체크아웃에서 빌드하기">
+
+모든 Compose 명령에서 `-f docker-compose.channels.yml` 바로 뒤에 `-f docker-compose.channels-build.yml`을 추가하고, 이미지를 pull하는 대신 `up -d --build`를 사용하세요. 이렇게 하면 현재 체크아웃한 소스로부터 LibreChat과 게이트웨이가 모두 빌드됩니다.
+
+</Accordion>
+</Accordions>
+
+## 수동 연결 [#manual-connection]
+
+각 수동 연결마다 해당 연결의 ID에 바인딩된 고유한 게이트웨이 프로세스가 생성됩니다. 연결은 에이전트 소유자가 먼저 생성하므로, 설정은 사용자와 소유자 사이에서 한 번 주고받는 과정을 거칩니다.
+
+<Steps>
+<Step>
+
+**`librechat.yaml`에서 채널 활성화.** 두 설정 모두 기본값은 `false`입니다:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+    channels:
+      enabled: true
+      transport: socket_mode # or webhook
+      # Required for webhook: the gateway's public HTTPS origin
+      # gatewayUrl: https://gateway.example.com
+```
+
+`socket_mode`를 사용하면 게이트웨이가 Slack으로 아웃바운드 연결을 열므로 공개 URL이 필요하지 않습니다. `webhook`을 사용하는 경우에는 `gatewayUrl`을 자격 증명, 쿼리, 프래그먼트가 없는 HTTPS 오리진으로 설정하세요. 생성된 Slack 매니페스트는 이 주소를 가리킵니다.
+
+</Step>
+<Step>
+
+**LibreChat 시작.** `.env`에 `CHANNEL_SERVICE_TOKEN`과 `LIBRECHAT_IMAGE_TAG`를 설정한 다음 애플리케이션을 시작합니다:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml up -d --pull always api meilisearch
+```
+
+</Step>
+<Step>
+
+**에이전트 소유자가 연결을 생성합니다.** 소유자는 [수동 연결](/docs/features/agent_channels/slack/manual_setup)을 따라 진행한 뒤 **Connection ID**를 전달합니다. Socket Mode의 경우 Slack 앱 수준 토큰(`xapp-`, `connections:write` 권한 포함)도 함께 전달합니다.
+
+</Step>
+<Step>
+
+**게이트웨이를 구성하고 시작합니다.** `.env`에 연결 정보를 추가합니다:
+
+```dotenv filename=".env"
+CHANNEL_ID=<connection ID from the Agent Builder>
+CHANNEL_TENANT_ID=_
+# Socket Mode only
+SLACK_APP_TOKEN=xapp-...
+```
+
+`CHANNEL_TENANT_ID`는 LibreChat을 멀티 테넌트 모드로 실행하지 않는 한 `_`로 그대로 두세요. 멀티 테넌트 모드로 실행하는 경우에는 해당 연결(connection)의 정확한 테넌트 ID를 사용하세요. 그런 다음 게이트웨이를 시작하세요:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml --profile channels up -d --pull always channel-gateway
+```
+
+</Step>
+<Step>
+
+**웹훅 전송**의 경우, HTTPS 프록시를 통해 이 경로들을 게이트웨이로 라우팅하십시오. 이 모드에서는 오버레이가 호스트 포트를 게시하지 않으므로, 프록시를 같은 Compose 네트워크에서 실행하고 `http://channel-gateway:8080`으로 전달하거나, Compose 오버라이드 파일에 `channel-gateway`용 `ports` 항목을 추가하십시오. ID는 URL 인코딩되어 있습니다.
+
+```text
+https://gateway.example.com/slack/events/<tenantId>/<connectionId>
+https://gateway.example.com/slack/interactions/<tenantId>/<connectionId>
+```
+
+</Step>
+<Step>
+
+**준비 상태 확인**은 [게이트웨이 확인](#verify-the-gateway)에 설명된 대로 진행합니다.
+
+</Step>
+</Steps>
+
+게이트웨이는 봇 토큰과 서명 시크릿을 LibreChat에서 가져오므로, 이 값들은 게이트웨이의 환경 변수에 저장되지 않습니다. 번들로 제공되는 `channel-gateway` 서비스는 하나의 수동 연결만 처리합니다. 연결을 추가할 때마다 고유한 `CHANNEL_ID`(Socket Mode를 사용하는 경우 `SLACK_APP_TOKEN`도 함께)를 가진 별도의 게이트웨이 프로세스가 필요합니다. 예를 들어 [소스에서 실행](#run-from-source)하거나, 직접 정의한 Compose 오버라이드의 서비스로 실행할 수 있습니다. 여러 봇을 운영할 것으로 예상된다면, 조직 워크스페이스를 사용하면 하나의 게이트웨이로 모든 봇을 처리할 수 있습니다.
+
+### 소스에서 실행하기 [#run-from-source]
+
+게이트웨이는 일반 Node.js 24 프로세스로도 실행할 수 있습니다. LibreChat과는 HTTP로 통신하며, MongoDB에는 직접 연결하지 않습니다.
+
+```sh
+npm ci
+npm run build:packages
+npm run build --workspace @librechat/channel-gateway
+node --env-file=/secure/channel-gateway.env packages/channel-gateway/dist/main.cjs
+```
+
+```dotenv filename="channel-gateway.env"
+LIBRECHAT_INTERNAL_URL=http://127.0.0.1:3080
+CHANNEL_SERVICE_TOKEN=<same value as LibreChat>
+CHANNEL_TENANT_ID=_
+CHANNEL_ID=<connection ID>
+SLACK_TRANSPORT=socket_mode
+SLACK_APP_TOKEN=xapp-...
+```
+
+조직 워크스페이스의 경우 `CHANNEL_ID`, `SLACK_APP_TOKEN`, `SLACK_TRANSPORT`를 생략하거나 `SLACK_TRANSPORT=webhook`으로 설정하십시오. `CHANNEL_ID`를 비워 두면 공유 모드가 선택되며, 이 모드에서는 웹훅 전송 방식이 필요합니다. `SLACK_TRANSPORT=socket_mode`가 설정되어 있으면 시작이 실패합니다. `npm run backend:dev`는 게이트웨이가 아닌 LibreChat만 시작합니다. LibreChat의 `.env`를 재사용하는 경우, 게이트웨이가 LibreChat의 포트를 점유하지 않도록 `PORT=8080`을 명시적으로 설정하십시오.
+
+## 기존 로컬 데이터 [#existing-local-data]
+
+복제본 오버레이는 번들된 MongoDB를 제자리에서 변환할 수 있지만, 이를 다른 데이터베이스 마이그레이션과 마찬가지로 다루어야 합니다:
+
+1. 데이터베이스를 백업하세요.
+2. LibreChat, 모든 게이트웨이, 그리고 MongoDB를 중지하세요.
+3. 기존 `data-node` 디렉터리와 해당 볼륨을 유지하세요. 이들을 삭제하지 마세요.
+4. 같은 데이터 디렉터리와 레플리카 오버레이로 다시 시작하세요.
+5. 기능을 활성화하기 전에 기존 사용자와 대화가 정상적으로 유지되는지 확인하고, 앞으로 재시작할 때마다 오버레이를 계속 적용하세요.
+
+초기화는 설정되지 않은 로컬 `rs0` 멤버(`mongodb:27017`)만 구성하며, 기존 문서는 그대로 유지하고, 다른 레플리카 셋 구성은 변경하지 않습니다. 단일 멤버 레플리카 셋은 트랜잭션을 활성화하지만 고가용성은 제공하지 않습니다. 프로덕션 환경에서는 [standalone에서 레플리카 셋으로 전환](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/) 가이드를 따르고, 평소 사용하는 보안 및 백업 방식을 함께 적용하세요. 로컬 초기화 도구는 외부 데이터베이스에 절대 실행하지 마세요.
+
+## 게이트웨이 설정 [#gateway-settings]
+
+| 변수 | 기본값 | 용도 |
+| --- | --- | --- |
+| `CHANNEL_SERVICE_TOKEN` | 필수 | 비공개 채널 API용 공유 시크릿입니다. 최소 32자이며, LibreChat과 동일한 값을 사용해야 합니다. |
+| `LIBRECHAT_INTERNAL_URL` | `http://localhost:3080` | 게이트웨이가 LibreChat에 접근하는 방법입니다. 컨테이너 내부에서 `localhost`는 컨테이너 자신을 가리키며, Compose 오버레이에서는 `http://api:3080`을 사용합니다. |
+| `CHANNEL_ID` | 비어 있음 (공유 모드) | 수동 모드: Agent Builder의 연결 ID입니다. Slack 채널 ID나 에이전트 ID가 아닙니다. |
+| `CHANNEL_TENANT_ID` | Compose 오버레이에서 `_` | 수동 모드: 연결의 정확한 테넌트입니다. 단일 테넌트 배포에서는 `_`를 사용하세요. |
+| `SLACK_TRANSPORT` | LibreChat에서 가져옴 | 선택적 확인 항목: `webhook` 또는 `socket_mode`입니다. `librechat.yaml`과 다르면 시작이 실패합니다. |
+| `SLACK_APP_TOKEN` | 없음 | 수동 Socket Mode 전용: 동일한 Slack 앱의 앱 레벨 토큰입니다. |
+| `PORT` | `8080` | HTTP 포트입니다. |
+| `LISTEN_HOST` | `0.0.0.0` | 리스닝 주소입니다. 호스트 전용 프로세스에는 `127.0.0.1`을 사용하세요. |
+| `APP_TITLE` | `LibreChat` | **Open in LibreChat** 같은 버튼에 표시되는 이름입니다. 1~40자이며, `<`, `>`, `\|` 문자를 포함하면 안 됩니다. |
+| `API_CALL_TIMEOUT_MS` | `10000` | LibreChat 또는 Slack에 대한 각 호출의 타임아웃입니다. |
+| `AGENT_INVOKE_TIMEOUT_MS` | `120000` | 백그라운드 Response 시작에 대한 타임아웃입니다. 에이전트 실행 자체는 이보다 더 오래 걸릴 수 있습니다. |
+
+네이티브 에이전트 세션, 수명 주기 반응, 서명 허용 시간 창과 같은 동작 설정은 `librechat.yaml`의 `endpoints.agents.channels` 아래에 있습니다. 게이트웨이는 시작 시 LibreChat에서 이 설정을 불러옵니다. 기존의 `SLACK_NATIVE_SESSIONS`, `SLACK_LIFECYCLE_REACTIONS`, `SLACK_SIGNATURE_TOLERANCE_SECS` 변수는 설정되어 있으면 게이트웨이를 오류와 함께 중지시킵니다. 전체 내용은 [`channels` 설정 참조](/docs/configuration/librechat_yaml/object_structure/agents#channels)를 확인하세요.
+
+## 게이트웨이 확인하기 [#verify-the-gateway]
+
+게이트웨이는 해당 포트에서 다음 엔드포인트를 노출합니다:
+
+| 엔드포인트 | 공개 여부 | 용도 |
+| --- | --- | --- |
+| `/slack/events/...` | 예, 웹훅 전송용 | Slack 이벤트 콜백 |
+| `/slack/interactions/...` | 예, 웹훅 전송용 | Slack 버튼 및 양식 콜백 |
+| `/livez` | 아니요 | 프로세스가 살아 있음. |
+| `/readyz`, `/healthz` | 아니요 | 시작이 완료되고 Slack 전송이 준비됨. 그 전까지는 `503`을 반환함. |
+| `/metrics` | 아니요 | Prometheus 메트릭. |
+
+컨테이너와 해당 로그는 시작할 때 사용한 것과 동일한 Compose 파일로 확인하세요:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels ps -a
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels logs --tail=100 api mongodb-init channel-gateway
+```
+
+수동 연결의 경우 `docker-compose.slack-workspaces.yml`은 포함하지 마세요. `mongodb-init`이 상태 `0`으로 종료되는 것은 정상입니다. API와 게이트웨이가 실행 중이고 정상 상태여야 합니다.
+
+| 문제 | 가능한 원인 |
+| --- | --- |
+| LibreChat에 대한 Gateway 호출이 `401`을 반환함 | 두 곳의 `CHANNEL_SERVICE_TOKEN`이 서로 다르거나, `LIBRECHAT_INTERNAL_URL`이 다른 인스턴스를 가리키고 있습니다. |
+| Gateway가 준비되지 않은 상태로 유지됨 | 전송 방식이 `librechat.yaml`과 일치하지 않거나, 수동 연결이 활성화되지 않았거나, Socket Mode 토큰이 다른 앱의 것입니다. 전송 방식이나 Slack 앱을 변경한 후에는 Gateway를 재시작하세요. |
+| LibreChat에서 "Invalid shared Slack setup" 오류가 발생함 | 도메인 또는 Gateway URL이 공개 HTTPS가 아닙니다. |
+
+최종 확인은 엔드 투 엔드로 진행합니다. Slack에서 계정을 연결하고 봇에 새 요청을 보내세요. [Slack에서 에이전트 사용하기](/docs/features/agent_channels/slack/using_slack)를 참고하세요.
+
+## 게이트웨이 중지 또는 제거 [#stop-or-remove-the-gateway]
+
+같은 Compose 파일과 `stop channel-gateway`를 사용해 중지하세요. 채널을 완전히 끄려면 먼저 API에 적용된 유효 `SLACK_WORKSPACES_ENABLED` 재정의를 해제하세요(공용 Compose 오버레이를 사용하는 경우 `-f docker-compose.slack-workspaces.yml`을 제외하고, `.env` 또는 프로세스 환경에 `SLACK_WORKSPACES_ENABLED=true`가 설정되어 있다면 이를 제거하세요). 수동으로 활성화했다면 `librechat.yaml`에서 `endpoints.agents.channels.enabled: false`로 설정하고, `api` 서비스를 다시 생성하거나 재시작하세요. 복제 세트는 그대로 유지하세요. 게이트웨이를 중지해도 데이터를 변환하거나 삭제할 필요는 없습니다.
+
+## 다음 단계 [#next-steps]
+
+<Cards num={3}>
+  <Card title="Kubernetes와 Helm" href="/docs/features/agent_channels/deployment/kubernetes" arrow>
+    LibreChat Helm 차트를 사용하여 게이트웨이를 배포하세요.
+  </Card>
+  <Card title="Slack 워크스페이스 연결" href="/docs/features/agent_channels/slack/organization_setup" arrow>
+    앱을 등록할 수 있도록 관리자에게 인계하세요.
+  </Card>
+  <Card title="게이트웨이 참조" href="/docs/features/agent_channels/deployment/reference" arrow>
+    사적 API 및 전달 복구.
+  </Card>
+</Cards>

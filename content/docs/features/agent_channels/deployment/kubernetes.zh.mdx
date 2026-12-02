@@ -1,0 +1,90 @@
+---
+title: Kubernetes 与 Helm
+description: '使用 LibreChat Helm 图表部署渠道网关,用于共享组织工作区或手动连接。'
+icon: Ship
+---
+
+LibreChat Helm chart 可以将渠道网关与 LibreChat 一同部署，支持用于组织工作区的共享模式，或用于单个手动连接的单一模式。请先阅读[前提条件](/docs/features/agent_channels/deployment#prerequisites)：两种模式都需要支持事务的数据库，并且 chart 默认的独立 MongoDB 无法运行渠道功能。有关应用本身的环境变量、凭据和数据库设置，请参阅 [Helm 配置](/docs/local/helm_chart)。
+
+启用网关需要显式设置 `image.tag`,且该值必须指向包含 Channels 功能的已发布 LibreChat 版本(v0.8.9 或更高版本);Chart 会拒绝静默使用其较旧的应用版本默认值。网关镜像标签默认与所选版本相同。较早的版本没有网关镜像。如需刻意覆盖镜像,可使用自定义的 `channelGateway.image.tag`。
+
+## 共享工作区部署 [#shared-workspace-deployment]
+
+选择包含组织工作区的版本,并提供一个已存在的 Secret,其中包含 `CHANNEL_SERVICE_TOKEN`。该服务令牌与 LibreChat 共享。此 Secret 中不应包含任何 Slack 应用凭据:组织管理员会在部署后通过 UI 注册其应用。已显式设置的 API 环境变量条目优先于自动生成的服务令牌引用。
+
+以下示例为**全新的内置 MongoDB** 选择副本集。对于现有的独立数据库，在更改拓扑结构之前，请规划并完成其数据迁移；Helm 值本身不会迁移现有数据。对于支持事务的外部数据库，请通过常规应用配置提供其连接信息，并使用 `mongodb.enabled: false` 禁用未使用的内置数据库。共享模式在 LibreChat 将使用内置独立 MongoDB 时会拒绝渲染；现有的外部连接覆盖配置仍然受支持。
+
+```yaml filename="shared-workspace-values.yaml"
+image:
+  tag: v0.8.9
+mongodb:
+  architecture: replicaset
+channelGateway:
+  enabled: true
+  mode: shared
+  replicaCount: 2
+  existingSecretName: gateway-service-credentials
+  ingress:
+    enabled: true
+    host: slack.example.com
+    tls:
+      - hosts: [slack.example.com]
+        secretName: slack-gateway-tls
+```
+
+通过应用的常规环境变量设置公共 HTTPS 的 `DOMAIN_SERVER` 和 `DOMAIN_CLIENT`。共享模式会提供应用启用标志,并从其入口主机推导 `SLACK_GATEWAY_URL`,除非在 `librechat.configEnv` 中显式配置。它不包含连接 ID、租户 ID 和 Socket Mode 令牌。共享副本使用滚动更新和现有的持久化声明;`mode: single` 要求单个副本并使用替换更新。部署完成后,组织管理员通过账户设置注册其应用并配置显示的 Slack URL,然后使用 Agent Builder;无需为每个工作区配置 Helm 值或 Pod。
+
+## 手动连接部署 [#manual-connection-deployment]
+
+首先将应用升级到包含 Channels 且网关已禁用的已发布版本。在你提供给 Chart 的 `librechat.yaml` 中配置[手动渠道策略](/docs/features/agent_channels/deployment#manual-connection)(`librechat.configYamlContent` 或 `librechat.existingConfigYaml`),然后在 Agent 构建器中创建并激活连接。获取网关的连接 ID 后再启用网关:
+
+```yaml filename="channel-values.yaml"
+image:
+  tag: v0.8.9
+channelGateway:
+  enabled: true
+  channelId: <connection-ID-from-Agent-builder>
+  tenantId: "_"
+  # Defaults to global.librechat.existingSecretName.
+  existingSecretName: librechat-credentials-env
+```
+
+要设置网关消息中使用的名称,请配置 `channelGateway.appTitle`。它默认取 `librechat.configEnv.APP_TITLE`,其次为 `LibreChat`。如果 API 通过 Secret 或 `global.librechat.env` 获取 `APP_TITLE`,请显式设置该项。
+
+网关标题必须：
+
+- The text you provided, "Be nonempty after trimming.", is a fragment that appears to be a validation rule or a constraint description rather than complete documentation. Please send the full Markdown/MDX content you'd like translated.
+- 最多使用 40 个 UTF-16 字符。
+- 不得包含 `<`、`>`、`|` 或控制字符。
+
+如果应用名称过长而无法放入,请选择一个更短的网关标题。Helm 会在部署前拒绝不兼容的继承标题;应用可以保留其现有的较长名称。
+
+对于手动 Socket Mode,现有的 Secret 必须包含与 LibreChat 服务器配置相匹配的 `CHANNEL_SERVICE_TOKEN`,以及与对应应用匹配的 `SLACK_APP_TOKEN`。默认情况下,应用现有的 Secret 会向 LibreChat 提供相同的服务令牌。网关仅引用这些单独的键,而不引用所有提供商或数据库凭据。如果您选择单独的网关 Secret,请确保其服务令牌与 API 的服务令牌完全相同。请通过您常规的密钥管理流程进行轮换,并在轮换后重启 API 和网关;更改现有 Secret 不会自动重启 Pod。
+
+网关会根据 Chart 的内部 Service 和端口推导出 API URL。若需要刻意使用不同的服务边界,请覆盖 `channelGateway.internalUrl`。网关的资源和注解通过 `channelGateway` 进行配置。Pod 身份、`enableServiceLinks`、DNS、主机别名、镜像拉取密钥、节点选择器、容忍度和亲和性遵循 Chart 的共享平台设置。网关会复用已配置的 ServiceAccount,同时保持其 Kubernetes API 令牌自动挂载处于禁用状态。手动单实例模式下只安装一个网关,并采用替换式更新,因此升级时 Slack 连接可能短暂中断;它不会创建另一个渠道或 Slack 应用。
+
+对于 webhook 传输方式,请将服务器策略设置为 `webhook`,配置其公共 HTTPS 网关 URL,并清空 `channelGateway.slackAppTokenKey`。使用您已安装的 Ingress 控制器和受信任的 TLS 证书启用专用网关 Ingress:
+
+```yaml filename="channel-values.yaml"
+channelGateway:
+  slackAppTokenKey: ""
+  ingress:
+    enabled: true
+    host: gateway.example.com
+    # Empty inherits ingress.className; set this for a different controller.
+    className: nginx
+    annotations: {}
+    tls:
+      - hosts: [gateway.example.com]
+        secretName: gateway-tls
+```
+
+结合上述已启用的网关和明确的应用发布版本进行这些设置。将服务器的 `gatewayUrl` 设置为 `https://gateway.example.com`，且不带路径前缀。新的 Ingress 仅将 `/slack/events` 和 `/slack/interactions` 路由到端口 8080 上的网关 Service；其健康检查和指标路由保持私有。它可以与应用共享同一主机名：更具体的 Slack 路径路由到网关，而现有的应用 Ingress 保留其自身的后端。网关的注解是独立的，因此应用的重写规则不会悄然更改回调路径。网关 Ingress 需要 Kubernetes 1.19+。
+
+该 Chart 不会安装 Ingress 控制器，也不会签发 TLS 证书。请通过示例 Secret、您常用的证书控制器/注解，或现有的 HTTPS 终止层来配置 TLS。Slack 需要一个公网可信的 HTTPS 端点。如果您管理独立的外部 Ingress，或需要自定义 base-path 重写，请保持 `channelGateway.ingress.enabled: false`，并自行将回调路径路由到渲染出的网关 Service；不要将它们添加为主应用 Ingress 的路径，因为该 Ingress 的后端是 LibreChat。Socket Mode 不需要公网 Ingress。
+
+默认情况下,网关运行时不会自动挂载 Kubernetes API 令牌,并以非 root 用户身份运行,使用只读文件系统且丢弃了相关能力(capabilities)。Chart 的全局 Pod/容器安全上下文会被遵循,以便进行特定平台的覆盖配置。网关的版本标签与其所选的镜像标签保持一致。`/livez` 用于驱动存活探针(liveness),`/readyz` 用于驱动就绪探针(readiness)。在 API 或通道可用之前的启动过程会采用失败即关闭(fail closed)的策略;Kubernetes 会重试该进程,并且在验证共享应用策略或其绑定的活动连接和传输之后,网关才会变为就绪状态。
+
+Helm 升级完成后,请检查 gateway Deployment、Pod 事件、日志以及就绪状态。缺少 Secret 键会阻止 Pod 启动;凭据或通道绑定不正确会导致 Pod 无法就绪。
+
+一旦准备就绪,[连接 Slack 工作区](/docs/features/agent_channels/slack/organization_setup)(共享模式),[分配智能体](/docs/features/agent_channels/slack/assign_agents),并[关联您的账户](/docs/features/agent_channels/slack/using_slack#link-your-account)。向机器人发送一条新请求,以测试完整的设置。

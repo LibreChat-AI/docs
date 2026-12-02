@@ -1,0 +1,348 @@
+---
+title: Implante o Gateway
+description: >-
+  Pré-requisitos, configuração do Docker Compose e da fonte, e verificação do
+  gateway de canais, no modo de workspace da organização ou de conexão manual.
+icon: Server
+---
+
+O gateway de canais é um serviço separado que conecta o LibreChat ao Slack. Este guia é destinado ao operador que executa o LibreChat. Quando o gateway estiver pronto, administradores e proprietários de agentes continuam nos [guias do Slack](/docs/features/agent_channels/slack).
+
+<Callout type="warning" title="Beta e opt-in">
+Os Canais de Agentes são disponibilizados com o LibreChat **v0.8.9** e versões posteriores. Use a mesma versão para o LibreChat e para o gateway. Uma implantação que não usa canais não precisa de nada disso.
+</Callout>
+
+## Escolha um modo [#choose-a-mode]
+
+| | Workspaces da organização | Conexão manual |
+| --- | --- | --- |
+| Processos de gateway | Um gateway compartilhado para todos os apps Slack registrados | Um gateway por conexão |
+| Transporte do Slack | Webhook, portanto o gateway precisa de um endereço HTTPS público | Socket Mode (sem tráfego de entrada) ou webhook |
+| Credenciais do Slack | Inseridas pelos administradores no LibreChat | Inseridas pelo proprietário do agente no Agent Builder, além de um token de nível de aplicativo no gateway para o Socket Mode |
+| Ativado por | `SLACK_WORKSPACES_ENABLED=true` | `endpoints.agents.channels` em `librechat.yaml` |
+
+**Socket Mode** significa que o gateway abre uma conexão de saída com o Slack, de modo que nada precisa alcançá-lo a partir da internet. **Webhook** significa que o Slack envia requisições HTTPS ao gateway, o que exige um endereço público.
+
+Escolha **workspaces da organização**, a menos que você não consiga expor um endpoint HTTPS público. Ele não exige nenhum trabalho de implantação por conexão, e os administradores gerenciam tudo pela interface. Usando Kubernetes? Leia esta página para ver os pré-requisitos e, em seguida, siga [Kubernetes e Helm](/docs/features/agent_channels/deployment/kubernetes).
+
+## Pré-requisitos [#prerequisites]
+
+<Callout type="info" title="Lista de verificação">
+- Uma implantação do **MongoDB com suporte a transações**, como um replica set. Consulte o [requisito de banco de dados](#database-requirement).
+- Os **Agentes Remotos** utilizam a permissão concedida a cada perfil que usará o bot, no [Painel de Administração](/docs/features/admin_panel) ou com [`interface.remoteAgents`](/docs/configuration/librechat_yaml/object_structure/interface#remoteagents). O perfil padrão `USER` não possui essa permissão.
+- A autenticação por chave de API do Agents permanece habilitada (o padrão), pois o gateway executa cada requisição com uma chave vinculada de curta duração.
+- Um **`CHANNEL_SERVICE_TOKEN`** privado de pelo menos 32 caracteres, idêntico no LibreChat e no gateway. Gere um com `openssl rand -hex 32`.
+- **`DOMAIN_CLIENT`** definido como o endereço público do LibreChat, para que os links de vinculação de conta e de revisão abram o site correto.
+- Para workspaces de organização: endereços **HTTPS** públicos para o LibreChat e para os callbacks do Slack do gateway.
+</Callout>
+
+O token de serviço permite apenas que o gateway chame a API de canal privado do LibreChat. Ele não pode ser usado como sessão de navegador nem como chave geral da API de Agents, e nunca deve aparecer em código do cliente, mensagens do Slack ou logs.
+
+### Requisito de banco de dados [#database-requirement]
+
+Os canais gravam conexões, execuções e recibos de entrega em conjunto, portanto o banco de dados deve oferecer suporte a **transações** e **índices parciais**. As [respostas em segundo plano](/docs/features/background_responses) armazenadas têm o mesmo requisito.
+
+| Banco de dados | Pode executar Agent Channels? |
+| --- | --- |
+| Conjunto de réplicas do MongoDB, incluindo um conjunto de réplicas local com um único membro | Sim |
+| MongoDB Atlas | Sim |
+| MongoDB standalone | Não. O LibreChat funciona normalmente, mas os canais e as Responses em segundo plano armazenadas ficam indisponíveis. |
+| FerretDB 2.7 | Não |
+| Amazon DocumentDB 4.0 | Não. [Índices parciais não são suportados](https://docs.aws.amazon.com/documentdb/latest/devguide/indexes-single-field.html). |
+
+Outros mecanismos compatíveis com MongoDB precisam ser validados primeiro. Quando as transações não estão disponíveis, as requisições do canal falham com `transactions_unavailable` e o Agent Builder explica o requisito. Leituras transacionais sempre são direcionadas ao primário, mesmo que sua conexão prefira secundários.
+
+Para o Docker Compose, o overlay `docker-compose.mongo-replica.yml` transforma o MongoDB incluído em um conjunto de réplicas com um único membro. Leia [Dados locais existentes](#existing-local-data) antes de aplicá-lo a um banco de dados que já contém dados.
+
+## Workspaces da organização [#organization-workspaces]
+
+Um único gateway compartilhado atende a todos os aplicativos Slack que seus administradores registrarem. Nenhum processo, token ou alteração de implantação por workspace é necessário após essa configuração única.
+
+<FlowDiagram summary="Roteamento para espaços de trabalho da organização: os callbacks do Slack vão para o gateway através do seu proxy HTTPS, enquanto o callback do aplicativo e do OAuth vão para o LibreChat" direction="both">
+  <FlowNode icon="Slack" title="Slack" label="Envia eventos e cliques em botões via HTTPS" />
+  <FlowNode icon="Shield" title="Proxy HTTPS" label="Roteia /slack/events/ e /slack/interactions/ para o gateway" />
+  <FlowNode icon="Network" title="Gateway de canal" label="Porta 8080 no contêiner, 127.0.0.1:3081 no host" />
+  <FlowNode icon="Server" title="API do LibreChat" label="Serve o aplicativo e o callback OAuth do Slack" />
+</FlowDiagram>
+
+<Steps>
+<Step>
+
+**Defina o ambiente.** Adicione estes valores ao `.env` do LibreChat, substituindo os padrões de localhost. Mantenha o arquivo fora do controle de versão.
+
+```dotenv filename=".env"
+DOMAIN_SERVER=https://chat.example.com
+DOMAIN_CLIENT=https://chat.example.com
+CHANNEL_SERVICE_TOKEN=<output of openssl rand -hex 32>
+LIBRECHAT_IMAGE_TAG=v0.8.9
+# Optional: a separate public origin for Slack callbacks
+# SLACK_GATEWAY_URL=https://slack.example.com
+```
+
+`DOMAIN_SERVER`, `DOMAIN_CLIENT` e `SLACK_GATEWAY_URL` devem ser URLs HTTPS públicas, sem espaços em branco no início ou no fim, incluindo qualquer caminho base. O LibreChat se recusa a iniciar com localhost ou endereços privados nesse modo. Sem `SLACK_GATEWAY_URL`, os callbacks do Slack usam `DOMAIN_SERVER`.
+
+</Step>
+<Step>
+
+**Inicie o LibreChat e o gateway.** No diretório do LibreChat, com o `librechat.yaml` preparado como de costume:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels up -d api meilisearch channel-gateway
+```
+
+Omita `docker-compose.mongo-replica.yml` se você usar um banco de dados externo com suporte a transações e forneça a conexão dele pelo seu override habitual do Compose. Use os mesmos arquivos e o mesmo nome de projeto em todos os comandos posteriores.
+
+</Step>
+<Step>
+
+**Direcione os callbacks do Slack.** Configure seu proxy HTTPS para encaminhar `/slack/events/` e `/slack/interactions/` ao gateway, mantendo o caminho completo. Todo o restante, incluindo o callback OAuth em `/api/channels/workspaces/oauth/callback`, é encaminhado ao LibreChat.
+
+<Tabs items={['Caddy', 'nginx']}>
+<Tabs.Tab>
+
+```text filename="Caddyfile"
+chat.example.com {
+  handle /slack/events/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle /slack/interactions/* {
+    reverse_proxy 127.0.0.1:3081
+  }
+  handle {
+    reverse_proxy 127.0.0.1:3080
+  }
+}
+```
+
+</Tabs.Tab>
+<Tabs.Tab>
+
+```nginx filename="nginx.conf"
+location /slack/events/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location /slack/interactions/ {
+  proxy_pass http://127.0.0.1:3081;
+}
+location / {
+  proxy_pass http://127.0.0.1:3080;
+}
+```
+
+</Tabs.Tab>
+</Tabs>
+
+O overlay compartilhado publica o gateway em `127.0.0.1:3081`; defina `CHANNEL_GATEWAY_PORT` para alterar essa porta. Um proxy na mesma rede do Compose pode usar `http://channel-gateway:8080` no lugar. Se você descomentar `SLACK_GATEWAY_URL` para usar um nome de host separado (como `https://slack.example.com`), encaminhe `/slack/events/` e `/slack/interactions/` nesse host para o gateway, mantendo `/api/channels/workspaces/oauth/callback` e o tráfego da aplicação em `DOMAIN_SERVER`. Mantenha privados os caminhos de health e métricas do gateway.
+
+</Step>
+<Step>
+
+**Verifique a prontidão**, conforme descrito em [Verifique o gateway](#verify-the-gateway). Em seguida, passe para um administrador para [conectar um workspace do Slack](/docs/features/agent_channels/slack/organization_setup).
+
+</Step>
+</Steps>
+
+<Accordions type="single" collapsible>
+<Accordion title="O que SLACK_WORKSPACES_ENABLED ativa">
+
+A sobreposição compartilhada define `SLACK_WORKSPACES_ENABLED=true` na API. Ela força estas configurações, mantendo o restante do seu `librechat.yaml`:
+
+- `endpoints.agents.channels.enabled: true`
+- `endpoints.agents.channels.transport: webhook`
+- `endpoints.agents.channels.slackApp.enabled: true`
+- `endpoints.agents.remoteApi.background.enabled: true`
+
+Sem a variável, apenas o YAML controla essas configurações. Como o transporte passa a ser webhook, qualquer conexão manual existente na mesma implantação também deve usar webhook.
+
+No modo compartilhado, o gateway não precisa de `CHANNEL_ID`, `CHANNEL_TENANT_ID` ou `SLACK_APP_TOKEN`; o overlay os limpa. As credenciais do aplicativo Slack são inseridas pelos administradores e armazenadas criptografadas no banco de dados.
+
+</Accordion>
+<Accordion title="Compilar a partir de um checkout não lançado">
+
+Adicione `-f docker-compose.channels-build.yml` logo após `-f docker-compose.channels.yml` em **todos** os comandos do Compose e use `up -d --build` em vez de baixar as imagens. Isso compila o LibreChat e o gateway a partir do seu checkout.
+
+</Accordion>
+</Accordions>
+
+## Conexão manual [#manual-connection]
+
+Cada conexão manual recebe seu próprio processo de gateway, vinculado ao ID dessa conexão. A conexão é criada primeiro por um proprietário do agente, então a configuração vai e volta uma vez entre você e ele.
+
+<Steps>
+<Step>
+
+**Ative os canais no `librechat.yaml`.** Ambas as configurações têm `false` como padrão:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+    channels:
+      enabled: true
+      transport: socket_mode # or webhook
+      # Required for webhook: the gateway's public HTTPS origin
+      # gatewayUrl: https://gateway.example.com
+```
+
+Com `socket_mode`, o gateway abre uma conexão de saída com o Slack e não precisa de uma URL pública. Com `webhook`, defina `gatewayUrl` como uma origem HTTPS sem credenciais, query ou fragmento; o manifesto do Slack gerado aponta para essa URL.
+
+</Step>
+<Step>
+
+**Inicie o LibreChat.** Defina `CHANNEL_SERVICE_TOKEN` e `LIBRECHAT_IMAGE_TAG` no `.env` e, em seguida, inicie a aplicação:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml up -d --pull always api meilisearch
+```
+
+</Step>
+<Step>
+
+**Peça ao proprietário do agente para criar a conexão.** Ele segue o [Manual connection](/docs/features/agent_channels/slack/manual_setup) e envia a você o **Connection ID**. Para o Socket Mode, ele também fornece o token de nível de aplicativo do Slack (`xapp-`, com `connections:write`).
+
+</Step>
+<Step>
+
+**Configure e inicie o gateway.** Adicione a conexão ao `.env`:
+
+```dotenv filename=".env"
+CHANNEL_ID=<connection ID from the Agent Builder>
+CHANNEL_TENANT_ID=_
+# Socket Mode only
+SLACK_APP_TOKEN=xapp-...
+```
+
+Deixe `CHANNEL_TENANT_ID` como `_`, a menos que você execute o LibreChat no modo multilocatário; nesse caso, use o ID exato do locatário da conexão. Em seguida, inicie o gateway:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.mongo-replica.yml --profile channels up -d --pull always channel-gateway
+```
+
+</Step>
+<Step>
+
+**Para o transporte webhook**, roteie estes caminhos para o gateway através do seu proxy HTTPS. Neste modo, o overlay não publica nenhuma porta do host, então execute o proxy na mesma rede do Compose e encaminhe para `http://channel-gateway:8080`, ou adicione uma entrada `ports` para `channel-gateway` no seu override do Compose. Os IDs são codificados em URL.
+
+```text
+https://gateway.example.com/slack/events/<tenantId>/<connectionId>
+https://gateway.example.com/slack/interactions/<tenantId>/<connectionId>
+```
+
+</Step>
+<Step>
+
+**Verifique a prontidão** conforme descrito em [Verifique o gateway](#verify-the-gateway).
+
+</Step>
+</Steps>
+
+O gateway busca o token do bot e o segredo de assinatura no LibreChat, por isso eles nunca são colocados no seu ambiente. O serviço `channel-gateway` incluído oferece uma única conexão manual. Cada conexão adicional precisa de seu próprio processo de gateway, com seu próprio `CHANNEL_ID` (e `SLACK_APP_TOKEN` para o Socket Mode), por exemplo [executado a partir do código-fonte](#run-from-source) ou como um serviço que você define em seu próprio override do Compose. Se você espera vários bots, os workspaces de organização atendem todos eles a partir de um único gateway.
+
+### Executar a partir do código-fonte [#run-from-source]
+
+O gateway também pode ser executado como um processo Node.js 24 simples. Ele se comunica com o LibreChat via HTTP e nunca se conecta ao MongoDB.
+
+```sh
+npm ci
+npm run build:packages
+npm run build --workspace @librechat/channel-gateway
+node --env-file=/secure/channel-gateway.env packages/channel-gateway/dist/main.cjs
+```
+
+```dotenv filename="channel-gateway.env"
+LIBRECHAT_INTERNAL_URL=http://127.0.0.1:3080
+CHANNEL_SERVICE_TOKEN=<same value as LibreChat>
+CHANNEL_TENANT_ID=_
+CHANNEL_ID=<connection ID>
+SLACK_TRANSPORT=socket_mode
+SLACK_APP_TOKEN=xapp-...
+```
+
+Para espaços de trabalho de organizações, deixe `CHANNEL_ID`, `SLACK_APP_TOKEN` e `SLACK_TRANSPORT` de fora (ou defina `SLACK_TRANSPORT=webhook`); um `CHANNEL_ID` vazio seleciona o modo compartilhado, que exige transporte webhook e falha na inicialização caso `SLACK_TRANSPORT=socket_mode` esteja definido. `npm run backend:dev` inicia apenas o LibreChat, não o gateway. Se você reutilizar o `.env` do LibreChat, defina `PORT=8080` explicitamente para que o gateway não tente ocupar a porta do LibreChat.
+
+## Dados locais existentes [#existing-local-data]
+
+O overlay replica pode converter o MongoDB incluído no pacote in place, mas trate-o como qualquer migração de banco de dados:
+
+1. Faça backup do banco de dados.
+2. Pare o LibreChat, todos os gateways e, em seguida, o MongoDB.
+3. Mantenha o diretório `data-node` existente e seu volume. Não os exclua.
+4. Comece novamente com o mesmo diretório de dados e o overlay de réplica.
+5. Verifique se os usuários e conversas existentes estão íntegros antes de habilitar o gateway, e mantenha o overlay em todas as reinicializações futuras.
+
+A inicialização apenas configura um membro local `rs0` não configurado em `mongodb:27017`, mantém os documentos existentes e se recusa a alterar uma configuração de replica set diferente. Um replica set com um único membro habilita transações, mas não oferece alta disponibilidade. Para produção, siga a [conversão de standalone para replica set](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/) do MongoDB, com suas práticas habituais de segurança e backup. Nunca execute o inicializador local contra um banco de dados externo.
+
+## Configurações do gateway [#gateway-settings]
+
+| Variável | Padrão | Finalidade |
+| --- | --- | --- |
+| `CHANNEL_SERVICE_TOKEN` | Obrigatório | Segredo compartilhado para a API privada de canais. Pelo menos 32 caracteres, o mesmo valor no LibreChat. |
+| `LIBRECHAT_INTERNAL_URL` | `http://localhost:3080` | Como o gateway alcança o LibreChat. Dentro de um contêiner, `localhost` é o próprio contêiner; o overlay do Compose usa `http://api:3080`. |
+| `CHANNEL_ID` | Vazio (modo compartilhado) | Modo manual: o ID da conexão no Agent Builder. Não é um ID de canal do Slack nem um ID de agente. |
+| `CHANNEL_TENANT_ID` | `_` no overlay do Compose | Modo manual: o tenant exato da conexão. Use `_` para implantações de tenant único. |
+| `SLACK_TRANSPORT` | Do LibreChat | Verificação opcional: `webhook` ou `socket_mode`. A inicialização falha se for diferente do `librechat.yaml`. |
+| `SLACK_APP_TOKEN` | Nenhum | Somente para Socket Mode manual: o token em nível de aplicativo para o mesmo app do Slack. |
+| `PORT` | `8080` | Porta HTTP. |
+| `LISTEN_HOST` | `0.0.0.0` | Endereço de escuta. Use `127.0.0.1` para um processo acessível apenas no host. |
+| `APP_TITLE` | `LibreChat` | Nome em botões como **Open in LibreChat**. De 1 a 40 caracteres, sem `<`, `>` ou `\|`. |
+| `API_CALL_TIMEOUT_MS` | `10000` | Tempo limite para cada chamada ao LibreChat ou ao Slack. |
+| `AGENT_INVOKE_TIMEOUT_MS` | `120000` | Tempo limite para iniciar uma Response em segundo plano. A execução do agente em si pode levar mais tempo. |
+
+As configurações de comportamento, como sessões nativas de agentes, reações de ciclo de vida e a janela de assinatura, ficam em `endpoints.agents.channels` no `librechat.yaml`; o gateway as carrega do LibreChat na inicialização. As variáveis antigas `SLACK_NATIVE_SESSIONS`, `SLACK_LIFECYCLE_REACTIONS` e `SLACK_SIGNATURE_TOLERANCE_SECS` interrompem o gateway com um erro. Consulte a [referência completa da configuração de `channels`](/docs/configuration/librechat_yaml/object_structure/agents#channels).
+
+## Verificar o gateway [#verify-the-gateway]
+
+O gateway expõe estes endpoints em sua porta:
+
+| Endpoint | Público? | Finalidade |
+| --- | --- | --- |
+| `/slack/events/...` | Sim, para transporte por webhook | Callbacks de eventos do Slack |
+| `/slack/interactions/...` | Sim, para transporte por webhook | Callbacks de botões e formulários do Slack |
+| `/livez` | Não | O processo está em execução. |
+| `/readyz`, `/healthz` | Não | A inicialização foi concluída e o transporte do Slack está pronto. Retorna `503` até então. |
+| `/metrics` | Não | Métricas do Prometheus. |
+
+Verifique os contêineres e seus logs usando os mesmos arquivos Compose com os quais você os iniciou:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels ps -a
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels logs --tail=100 api mongodb-init channel-gateway
+```
+
+Para uma conexão manual, deixe de fora `docker-compose.slack-workspaces.yml`. A saída do `mongodb-init` com status `0` é esperada. A API e o gateway devem estar em execução e saudáveis.
+
+| Problema | Causa provável |
+| --- | --- |
+| As chamadas do gateway para o LibreChat retornam `401` | `CHANNEL_SERVICE_TOKEN` é diferente entre os dois, ou `LIBRECHAT_INTERNAL_URL` aponta para outra instância. |
+| O gateway permanece não pronto | O transporte não corresponde ao `librechat.yaml`, a conexão manual não está ativa ou o token do Socket Mode pertence a outro aplicativo. Reinicie o gateway após alterar o transporte ou o aplicativo do Slack. |
+| O LibreChat falha com "Invalid shared Slack setup" | Um domínio ou a URL do gateway não é HTTPS público. |
+
+A verificação final é de ponta a ponta: vincule uma conta no Slack e envie uma nova solicitação ao bot. Veja [Usar agentes no Slack](/docs/features/agent_channels/slack/using_slack).
+
+## Pare ou remova o gateway [#stop-or-remove-the-gateway]
+
+Pare-o com os mesmos arquivos Compose e com `stop channel-gateway`. Para desativar os canais por completo, primeiro desative o override efetivo de `SLACK_WORKSPACES_ENABLED` na API (remova `-f docker-compose.slack-workspaces.yml` ao usar o overlay Compose compartilhado e remova `SLACK_WORKSPACES_ENABLED=true` do `.env` ou do ambiente do processo, caso esteja definido ali), defina `endpoints.agents.channels.enabled: false` no `librechat.yaml` se você tiver habilitado manualmente, e recrie ou reinicie o serviço `api`. Mantenha o conjunto de réplicas: parar o gateway não exige converter nem excluir nenhum dado.
+
+## Próximos passos [#next-steps]
+
+<Cards num={3}>
+  <Card title="Kubernetes e Helm" href="/docs/features/agent_channels/deployment/kubernetes" arrow>
+    Implante o gateway com o chart Helm do LibreChat.
+  </Card>
+  <Card title="Conecte um espaço de trabalho do Slack" href="/docs/features/agent_channels/slack/organization_setup" arrow>
+    Entregue a um administrador para registrar o aplicativo.
+  </Card>
+  <Card title="Referência do Gateway" href="/docs/features/agent_channels/deployment/reference" arrow>
+    A recuperação da API privada e da entrega.
+  </Card>
+</Cards>
