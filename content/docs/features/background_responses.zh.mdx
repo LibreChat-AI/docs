@@ -1,0 +1,168 @@
+---
+title: 后台智能体响应
+description: '在后台启动代理请求,查看其进度,并审阅或停止您的请求。'
+icon: Workflow
+---
+
+在需要先发起智能体请求、稍后再查看其进度的场景中,可以使用后台响应。提交请求后,保存返回的响应 ID,并通过现有的 [Agents API](/docs/features/agents_api) 使用该 ID 检查更新。
+
+如果智能体需要审批、回答或登录，响应中会包含一个供所有者查看的审核链接。
+
+<Callout type="info" title="可选功能">
+默认情况下禁用后台执行。在启用之前,请使用支持后台 Responses 的 LibreChat 版本。
+</Callout>
+
+## 启用后台执行 [#enable-background-execution]
+
+将以下内容合并到您现有的配置中:
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+```
+
+`enabled` 默认值为 `false`。现有的远程智能体权限、智能体访问、条款接受、内容检查以及提供方/工具策略仍然适用。
+
+`acknowledgementTimeoutMs` 用于控制 API 等待 worker 确认请求的时长。默认值为 `10000` 毫秒,可接受的整数范围为 `100` 至 `60000`。它不会限制智能体的总执行时间。
+
+存储的后台 Responses 需要 MongoDB 副本集或其他经过验证、支持事务的数据库。单机 MongoDB 和 FerretDB 2.7 不支持此持久化功能;普通的 LibreChat 仍可正常使用。请参阅[本地副本集配置](/docs/configuration/channel_gateway#docker-compose)。
+
+后台提交需要 **Agent API 密钥**,即使普通推理同时接受 OIDC 时也是如此。管理 API 的机器令牌不是执行凭证。请单独配置 [Remote Agents 权限](/docs/features/agents_api#setup)。
+
+如果您的智能体需要工具审批或 Ask User 暂停,请通过现有的 [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval)、Ask User 和 [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) 设置,配置持久化的 MongoDB 检查点存储。
+
+内存型检查点（checkpointer）无法为这些后台暂停提供持久化的恢复能力。启用后台执行并不会自动启用审批，也不会绕过拒绝规则。不涉及人工暂停的请求将保持其正常的执行路径。
+
+将 `DOMAIN_CLIENT` 设置为受信任的公共浏览器 URL,以便生成的审核链接指向您的部署地址。请勿根据传入的 Host 请求头构造审核目标地址。
+
+## 提交并轮询 [#submit-and-poll]
+
+按照相同的响应，从提交到完成：
+
+1. 发送一个后台请求。
+2. 保存 API 返回的响应 ID。
+3. 用该 ID 查看进度并处理任何需要执行的操作。
+
+### 发送请求 [#send-a-request]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+API 在接受后台请求时会返回 HTTP `202` 状态码以及一个响应对象。请保存其中的 ID,以便用于下一步。
+
+带有 `background: true` 的请求需要存储:省略 `store` 或将其设置为 `true`。这类请求会拒绝 `store: false` 和 `stream: true`。若要使用普通的同步或流式 Responses,请省略 `background` 或将其设置为 `false`。
+
+如果在收到响应之前连接中断,请使用相同的 `Idempotency-Key` 重试同一请求。处理新的任务时,请选择新的密钥。
+
+密钥是可选的,但若省略它,每次提交都会被视为一个新请求。在网络结果不确定之后进行重试时,可能会启动重复的工作。提供密钥时,它必须非空白,且长度不超过 256 个字符。
+
+### 查看进度 [#check-progress]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
+```
+
+持续检查同一个响应 ID,直到其达到最终状态:
+
+| 状态 | 操作 |
+| --- | --- |
+| `queued`, `in_progress` | 继续检查。如果存在 `required_action`，请[查看它](#review-a-required-action)。 |
+| `completed`, `failed`, `incomplete`, `cancelled` | 阅读最终结果或错误信息。这些状态为终止状态。 |
+
+服务器会重新校验发起请求的 API 密钥以及当前的访问权限。仅凭响应 ID 并不能授予读取或恢复该响应的权限。
+
+要继续受支持的对话,请传入返回的 ID 作为 `previous_response_id`,而无需重新发送原始输入。
+
+### 存储与恢复 [#storage-and-recovery]
+
+后台响应在提供方完成处理且对话历史与响应一同保存后，报告最终状态。如果存储暂时不可用，结果会保持待恢复状态，而不会再次调用提供方。
+
+在滚动升级或回滚期间,请保留一个兼容的 worker 可用,以完成待处理的结果。
+
+普通的同步请求和流式请求在存储方面遵循不同的约定:如果可选的保存操作失败,生成的回答仍可能以 `store: false` 的状态成功返回。在依赖检索或续接之前,请先检查该返回值。
+
+## 审核必需操作 [#review-a-required-action]
+
+一条公开响应可以包含:
+
+```json
+{
+  "status": "in_progress",
+  "required_action": {
+    "type": "librechat_review",
+    "kind": "tool_approval",
+    "action_id": "ACTION_ID",
+    "expires_at": 1800000000,
+    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
+  }
+}
+```
+
+当 `in_progress` 响应处于等待状态而非正在运行模型时，它可能正在等待您的操作。请检查 `required_action` 以了解下一步：
+
+- `kind` 的值为 `tool_approval`、`question` 或 `oauth`。
+- `expires_at` 是过期时间,以 Unix 秒为单位。仅当操作仍然存在且未过期时才会生效。
+- 私有审批详情和提供商 OAuth URL 可通过经身份验证的审核流程获取,而不会出现在此公开响应中。
+
+在浏览器中打开 `review_url`,并以响应所有者的身份登录正确的租户。在此页面中,您可以检查待处理的工具调用、回答问题,或继续 MCP OAuth 登录。
+
+仅拥有同一智能体（Agent）的访问权限，并不足以批准他人的请求。
+
+浏览器生命周期使用会话认证,而非 Agent API 密钥或管理令牌:
+
+| 方法 | 路由 | 用途 |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | 读取仅限所有者查看的审阅视图 |
+| `POST` | `/api/agents/responses/{id}/review` | 提交当前操作决定 |
+| `POST` | `/api/agents/responses/{id}/cancel` | 为已拥有的响应请求停止 |
+
+提交决策时，必须包含当前的 `actionId` 以及该操作对应的字段：
+
+- **问题:** 使用 `answer`,或使用以所呈现问题的标识为键的 `answers`。
+- **工具审批:** 使用 `decisions`,并指定准确的 `tool_call_id` 以及允许的 `decision`(`approve`、`reject`、`edit` 或 `respond`)。必要时包含编辑后的参数或响应文本。
+
+使用提供的审核界面查看可用的选项和作用域。API 架构中列出的某个值并不代表有权使用不可用的审批作用域。
+
+决定被接受后,API 会返回 HTTP `202`,并附带 `responseId`、`actionId`、`intentId` 和 `status`(`queued` 或 `settled`)。请查看审核页面或重新获取响应,以了解后续结果;接受决定并不意味着执行已经完成。
+
+如果提交结果不确定,请勿以不同的意图重新提交,也不要在发生冲突后复用过时的操作。恢复执行之前,服务器会重新检查对代理、模型、工具、项目和文件的访问权限,并同时核对已保存的执行上下文。
+
+## OAuth 恢复限制 [#oauth-recovery-limits]
+
+通过提供的提供方流程完成 MCP OAuth 登录。该提示仅在截止时间前对其所有者可见。审批决定不能替代提供方的 OAuth 回调。
+
+成功登录后，可以在该请求的登录处理程序仍处于活动状态时，继续处理正在等待的请求。
+
+### 如果服务器在登录过程中重启 [#if-the-server-restarts-during-sign-in]
+
+等待登录的请求在服务器重启后可能无法恢复,即使其提示仍然可见。OAuth 登录处理程序保存在内存中;持久化的问题与工具审批检查点则使用另一套机制。
+
+如果保存的执行状态缺失或不再匹配,响应将保持非最终状态,包含 `recovery: "execution_state_unavailable"`,并移除过时的可操作提示。该请求既未被确认为已完成,也未被取消,且工作不会被重新执行。
+
+登录后可能会保存您的凭据，但不会恢复原始请求。重试之前：
+
+1. 检查原始请求以及任何外部结果，例如可能已经完成的工具操作。
+2. 如果执行状态仍然未知,请先让管理员核对被挂起的运行记录,然后再将其清除。
+3. 避免复用旧的授权 URL,也不要假设重新登录后模型已经重启。
+
+请参阅 [MCP 身份验证](/docs/features/mcp#sign-in-with-oauth) 了解登录流程。
+
+## 停止与恢复 [#stop-and-recovery]
+
+API 密钥客户端可以通过 `POST /api/agents/v1/responses/{id}/cancel` 请求取消。所有者可以在审阅界面中使用 **Stop**。两种方式都作用于同一个持久化的响应,且均不会启动替代执行。
+
+在请求停止后,请持续检查,直到响应显示 `cancelled` 或其他最终状态。服务提供方停止、检查点清理以及最终状态保存都可能需要一些时间。
+
+已完成的工具操作不会被撤销。即使响应被取消,也请在重复执行工作前检查其结果。
+
+已撤销的源密钥、已变更的渠道/账户绑定、缺失的授权、过期的检查点标识以及已变更的特权代码目标都会以失败关闭方式处理。临时存储故障可能会延迟终态发布和清理;请勿为更改状态而强制删除执行证明或手动重放工具。

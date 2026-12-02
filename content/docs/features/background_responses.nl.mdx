@@ -1,0 +1,170 @@
+---
+title: Achtergrondagentreacties
+description: >-
+  Start agentverzoeken op de achtergrond, controleer hun voortgang en bekijk of
+  stop uw verzoeken.
+icon: Workflow
+---
+
+Gebruik achtergrondreacties wanneer je toepassing een agentverzoek moet starten en de voortgang later moet controleren. Dien het verzoek in, sla de geretourneerde reactie-ID op en gebruik die ID om te controleren op updates via de bestaande [Agents API](/docs/features/agents_api).
+
+Als de agent een goedkeuring, een antwoord of een aanmelding nodig heeft, bevat het antwoord een beoordelingslink voor de eigenaar.
+
+<Callout type="info" title="Opt-in functie">
+Achtergrondexecutie is standaard uitgeschakeld. Gebruik een LibreChat-versie die achtergrond-Responses ondersteunt voordat u deze inschakelt.
+</Callout>
+
+## Achtergrond-uitvoering inschakelen [#enable-background-execution]
+
+Voeg dit blok samen met je bestaande configuratie:
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+```
+
+`enabled` staat standaard op `false`. Bestaande machtigingen voor Remote Agents, Agent-toegang, acceptatie van voorwaarden, inhoudscontroles en provider- en toolbeleid blijven van toepassing.
+
+`acknowledgementTimeoutMs` bepaalt hoe lang de API wacht tot de worker het verzoek bevestigt. De standaardwaarde is `10000` milliseconden en er worden gehele getallen van `100` tot en met `60000` geaccepteerd. Het beperkt niet de totale uitvoeringstijd van de agent.
+
+Opgeslagen achtergrondreacties vereisen een MongoDB-replicaset of een andere geverifieerde database met transactieondersteuning. Standalone MongoDB en FerretDB 2.7 ondersteunen deze duurzame functie niet; gewoon LibreChat blijft beschikbaar. Zie de [lokale replicaopstelling](/docs/configuration/channel_gateway#docker-compose).
+
+Achtergrondverwerking vereist een **Agent API-sleutel**, ook wanneer gewone inferentie ook OIDC accepteert. Een machinetoken van de beheer-API is geen uitvoeringsreferentie. Configureer [Remote Agents-machtigingen](/docs/features/agents_api#setup) afzonderlijk.
+
+Als je agent goedkeuring van tools of Ask User-pauzes nodig heeft, configureer dan duurzame MongoDB-checkpointopslag via de bestaande instellingen [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval), Ask User en [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer).
+
+Een in-memory checkpointer kan geen duurzame hervatting bieden voor deze achtergrondpauzes. Het inschakelen van achtergronduitvoering schakelt goedkeuring niet automatisch in en omzeilt een weigerregel niet. Verzoeken zonder menselijke pauze behouden hun normale uitvoeringspad.
+
+Stel `DOMAIN_CLIENT` in op de vertrouwde publieke browser-URL, zodat gegenereerde reviewlinks naar je deployment verwijzen. Bouw reviewbestemmingen niet op basis van inkomende Host-headers.
+
+## Verzenden en pollen [#submit-and-poll]
+
+Volg hetzelfde antwoord van indiening tot voltooiing:
+
+1. Stuur een achtergrondverzoek.
+2. Bewaar de response-ID die door de API wordt teruggegeven.
+3. Gebruik die ID om de voortgang te controleren en eventuele vereiste acties uit te voeren.
+
+### Een verzoek verzenden [#send-a-request]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+De API geeft HTTP `202` terug met een responsobject wanneer het de achtergrondaanvraag accepteert. Bewaar de ID voor de volgende stap.
+
+Verzoeken met `background: true` vereisen opslag: laat `store` weg of stel het in op `true`. Ze weigeren `store: false` en `stream: true`. Om gewone synchrone of streaming Responses te gebruiken, laat je `background` weg of stel je het in op `false`.
+
+Als de verbinding wordt verbroken voordat je een antwoord ontvangt, probeer dan opnieuw hetzelfde verzoek met dezelfde `Idempotency-Key`. Kies een nieuwe sleutel voor nieuw werk.
+
+De sleutel is optioneel, maar als je deze weglaat, wordt elke indiening een nieuw verzoek. Een nieuwe poging na een onzeker netwerkresultaat kan dan dubbel werk starten. Indien opgegeven, moet de sleutel niet leeg zijn en maximaal 256 tekens bevatten.
+
+### Voortgang controleren [#check-progress]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
+```
+
+Blijf dezelfde response-ID controleren totdat deze een definitieve status bereikt:
+
+| Status | Wat te doen |
+| --- | --- |
+| `queued`, `in_progress` | Blijf controleren. Als `required_action` aanwezig is, [bekijk het](#review-a-required-action). |
+| `completed`, `failed`, `incomplete`, `cancelled` | Lees het eindresultaat of de fout. Deze statussen zijn eindstatussen. |
+
+De server controleert opnieuw de API-sleutel waarmee het verzoek is gestart en de huidige toegangsrechten. Een response-ID alleen geeft geen toegang om deze te lezen of te hervatten.
+
+Om een ondersteund gesprek voort te zetten, geef je de geretourneerde ID door als `previous_response_id` in plaats van de oorspronkelijke invoer opnieuw te verzenden.
+
+### Opslag en herstel [#storage-and-recovery]
+
+Een achtergrondreactie meldt een eindstatus nadat de provider klaar is en de gespreksgeschiedenis samen met de reactie is opgeslagen. Als de opslag tijdelijk niet beschikbaar is, blijft het resultaat in behandeling voor herstel, zonder dat de provider opnieuw wordt uitgevoerd.
+
+Tijdens een rolling upgrade of rollback, houd een compatibele worker beschikbaar om openstaande resultaten af te ronden.
+
+Gewone synchrone en streaming-verzoeken hebben een ander opslagcontract: als optioneel opslaan mislukt, kan het gegenereerde antwoord nog steeds slagen met `store: false`. Controleer die geretourneerde waarde voordat je erop vertrouwt voor het ophalen of voortzetten.
+
+## Een vereiste actie beoordelen [#review-a-required-action]
+
+Een openbaar antwoord kan het volgende bevatten:
+
+```json
+{
+  "status": "in_progress",
+  "required_action": {
+    "type": "librechat_review",
+    "kind": "tool_approval",
+    "action_id": "ACTION_ID",
+    "expires_at": 1800000000,
+    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
+  }
+}
+```
+
+Een `in_progress`-antwoord kan op jou wachten in plaats van dat het model draait. Controleer `required_action` voor de volgende stap:
+
+- `kind` is `tool_approval`, `question`, of `oauth`.
+- `expires_at` is de vervaltijd, in Unix-seconden. Voer de actie alleen uit zolang deze nog aanwezig is en niet verlopen is.
+- Privé-goedkeuringsgegevens en OAuth-URL's van providers zijn beschikbaar via de geverifieerde beoordelingsstroom, in plaats van via deze openbare reactie.
+
+Open `review_url` in een browser en meld je aan als de eigenaar van het antwoord in de juiste tenant. Vanaf daar kun je de openstaande toolaanroep inspecteren, een vraag beantwoorden of een MCP OAuth-aanmelding voortzetten.
+
+Toegang tot dezelfde agent is niet voldoende om het verzoek van iemand anders goed te keuren.
+
+De browserlevenscyclus gebruikt sessieauthenticatie, niet een Agent API-sleutel of een beheertoken:
+
+| Methode | Route | Doel |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | De alleen voor de eigenaar zichtbare beoordelingsweergave lezen |
+| `POST` | `/api/agents/responses/{id}/review` | De huidige actiebeslissing indienen |
+| `POST` | `/api/agents/responses/{id}/cancel` | Stoppen aanvragen voor een eigen antwoord |
+
+Beslissingsinzendingen moeten de huidige `actionId` en de velden voor die actie bevatten:
+
+- **Vragen:** gebruik `answer`, of `answers` gesleuteld op de gepresenteerde vraagidentiteiten.
+- **Goedkeuringen voor tools:** gebruik `decisions` met de exacte `tool_call_id` en een toegestane `decision` (`approve`, `reject`, `edit` of `respond`). Voeg indien nodig bewerkte argumenten of antwoordtekst toe.
+
+Gebruik de meegeleverde reviewinterface om te zien welke keuzes en scopes beschikbaar zijn. Een waarde die in het API-schema staat, geeft geen toestemming om een niet-beschikbare goedkeuringsscope te gebruiken.
+
+Nadat een beslissing is geaccepteerd, retourneert de API HTTP `202` met `responseId`, `actionId`, `intentId` en `status` (`queued` of `settled`). Controleer de beoordelingspagina of het antwoord opnieuw om te zien wat er daarna is gebeurd; acceptatie betekent niet dat de uitvoering is voltooid.
+
+Als het resultaat van een verzending onzeker is, verzend het dan niet opnieuw met een andere intentie en hergebruik geen verouderde actie na een conflict. Voordat de verwerking wordt hervat, controleert de server opnieuw de toegang tot de agent, het model, de tools, het project en de bestanden, samen met de opgeslagen uitvoeringscontext.
+
+## OAuth-herstelbeperkingen [#oauth-recovery-limits]
+
+Voltooi de MCP OAuth-aanmelding via de aangeboden providerstroom. De prompt blijft alleen beschikbaar voor de eigenaar tot de deadline. Een goedkeuringsbeslissing kan de OAuth-callback van de provider niet vervangen.
+
+Een geslaagde aanmelding kan het wachtende verzoek voortzetten terwijl de aanmeldingshandler van dat verzoek nog actief is.
+
+### Als de server tijdens het inloggen opnieuw wordt opgestart [#if-the-server-restarts-during-sign-in]
+
+Een verzoek dat wacht op aanmelding kan na een serverherstart mogelijk niet hervat worden, zelfs als de prompt nog zichtbaar is. OAuth-aanmeldingshandlers worden in het geheugen bewaard; duurzame controlepunten voor vragen en goedkeuring van tools gebruiken een ander mechanisme.
+
+Als de opgeslagen uitvoeringsstatus ontbreekt of niet meer overeenkomt, behoudt het antwoord een niet-definitieve status, bevat het `recovery: "execution_state_unavailable"` en verwijdert het verouderde actiegerichte prompts. Het verzoek is niet bevestigd als voltooid of geannuleerd, en het werk wordt niet opnieuw uitgevoerd.
+
+Het inloggen kan uw inloggegevens opslaan zonder het oorspronkelijke verzoek te hervatten. Voordat u het opnieuw probeert:
+
+1. Controleer het oorspronkelijke verzoek en eventuele externe resultaten, zoals een toolactie die mogelijk al is voltooid.
+2. Als de uitvoeringsstatus onbekend blijft, vraag dan een beheerder om de vastgehouden run te controleren en af te stemmen voordat je deze wist.
+3. Vermijd het opnieuw gebruiken van een oude autorisatie-URL of aannemen dat het model opnieuw is gestart door het inloggen.
+
+Zie [MCP-authenticatie](/docs/features/mcp#sign-in-with-oauth) voor de aanmeldingsstroom.
+
+## Stoppen en herstel [#stop-and-recovery]
+
+API-sleutelclients kunnen annulering aanvragen met `POST /api/agents/v1/responses/{id}/cancel`. Eigenaren kunnen **Stop** gebruiken in de review-UI. Beide routes werken op hetzelfde duurzame response; geen van beide start een vervangende uitvoering.
+
+Nadat je Stop hebt aangevraagd, blijf controleren totdat de respons `cancelled` of een andere definitieve status meldt. Het kan even duren voordat de provider is gestopt, de checkpoints zijn opgeruimd en de definitieve status is opgeslagen.
+
+Voltooide toolacties worden niet ongedaan gemaakt. Controleer hun resultaten voordat je werk herhaalt, ook als het antwoord is geannuleerd.
+
+Ingetrokken bronsleutels, gewijzigde kanaal- of accountkoppelingen, ontbrekende autoriteit, verouderde checkpoint-identiteiten en gewijzigde geprivilegieerde codedoelen leiden tot een gesloten (fail-closed) fout. Tijdelijke storingen in de opslag kunnen de definitieve publicatie en opschoning vertragen; forceer het verwijderen van het uitvoeringsbewijs niet en speel tools niet handmatig opnieuw af om de statuswijziging door te voeren.

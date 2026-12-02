@@ -1,0 +1,359 @@
+---
+title: Slack Kanal Geçidi (Beta)
+description: >-
+  Organizasyon çalışma alanları veya manuel olarak yapılandırılmış bir bağlantı
+  için Slack ağ geçidini dağıtın.
+icon: MessagesSquare
+---
+
+LibreChat ile birlikte Slack gateway'ini çalıştırarak agent'ları Slack'e bağlayın. Bu kılavuz dağıtımı kapsar. Gateway hazır olduğunda, bir Slack uygulaması bağlamak, bir agent atamak ve hesabınızı bağlamak için [Agent Channels](/docs/features/agent_channels) bölümünü takip edin.
+
+Bir kurulum yolu seçin:
+
+- **Kuruluş çalışma alanları:** [tek bir paylaşılan ağ geçidi çalıştırın](#organization-workspaces), ardından LibreChat içinde Slack uygulamalarını yönetin.
+- **Manuel bağlantı:** [bir ağ geçidini tek bir bağlantıya bağlayın](#run-the-slack-gateway).
+
+Helm kullanıyorsanız [Kubernetes ve Helm](#kubernetes-and-helm) bölümüne gidin. Kaynaktan derleme yapıyorsanız [Kaynaktan](#from-source) bölümüne bakın.
+
+<Callout type="warning" title="Beta ve isteğe bağlı katılım">
+LibreChat ve gateway sürümlerinin Channels özelliğini içeren eşleşen sürümlerini kullanın. Normal LibreChat'in gateway'e ihtiyacı yoktur; Channels'ı etkinleştirmek ise işlem (transaction) destekleyen bir veritabanı ve aşağıda açıklanan indeksleri gerektirir.
+</Callout>
+
+## Yapılandırma ve ön koşullar [#configuration-and-prerequisites]
+
+Her iki kurulum yolu da aşağıdakilere ihtiyaç duyar. Paylaşımlı modda tek bir ağ geçidi birden fazla kuruluma hizmet verirken her kişi kendi hesabını ve araç kimlik bilgilerini korur:
+
+- Doğrulanmış işlem desteğine sahip, aşağıdaki indeksleri içeren bir veritabanı.
+- Remote Agents (API) üzerinden Agent'lara erişmek ve bunları sorgulamak için katılımcılara rol izinleri, ayrıca kurulum için Agent paylaşımı veya yönetici erişimi. Paylaşım, Agent'ı düzenleme iznini gerektirmez.
+- Ağ geçidinin bağlı yürütme kimlik bilgisi için API anahtarı kimlik doğrulaması etkinleştirildi.
+- Aynı değere sahip, özel bir `CHANNEL_SERVICE_TOKEN` hem API'de hem de gateway'de kullanılmalıdır. Sunucu tarafında tutun. Bu token gateway'i kimlik doğrulamak için kullanılır; tarayıcı token'ı veya genel Agent API anahtarı olarak kullanılamaz.
+- Güvenilir bir `DOMAIN_CLIENT`, hesap bağlama ve sahip inceleme URL'leri için kullanılır. Kuruluş çalışma alanları ayrıca aşağıda açıklanan genel HTTPS adreslerini de gerektirir.
+
+Bir hesabın bağlanması, Agent erişimi, yeni araçlar veya bağlı hizmetlere çevrimdışı erişim sağlamaz. İlke sınırları ve varsayılanları için [kanal yapılandırma başvuru kılavuzuna](/docs/configuration/librechat_yaml/object_structure/agents#channels) bakın.
+
+### Veritabanı gereksinimi [#database-requirement]
+
+Channels'ı etkinleştirmeden önce veritabanınızı kontrol edin. Kalıcı Channels ve saklanan arka plan Responses'ları hem **transactions** hem de **partial indexes** dahil olmak üzere gerekli indekslere ihtiyaç duyar.
+
+| Veritabanı | Kurulum açısından anlamı |
+| --- | --- |
+| MongoDB replica set veya işlem desteği doğrulanmış başka bir dağıtım | Gerekli indekslerin de desteklendiğini kontrol edin. |
+| Tek başına (standalone) MongoDB veya FerretDB 2.7 | Bu dayanıklı özellik olmadan LibreChat'i çalıştırabilir. Kanallar (Channels) ve arka planda saklanan Responses için farklı bir veritabanı kurulumu gerekir. |
+| Amazon DocumentDB 4.0 | [Kısmi indeksler desteklenmediğinden](https://docs.aws.amazon.com/documentdb/latest/devguide/indexes-single-field.html) bu gateway'i çalıştıramaz. |
+
+Diğer MongoDB uyumlu motorlar kullanılmadan önce uyumluluk doğrulamasından geçirilmelidir. Desteklenmeyen kanal yazma işlemleri `transactions_unavailable` döndürür ve Agent Builder, kurulum gereksinimini açıklar. İşlemsel okumalar, bağlantınız normalde ikincil okumaları tercih etse bile birincil sunucuyu kullanır.
+
+## Kuruluş çalışma alanları [#organization-workspaces]
+
+Bu mod, LibreChat içinde yönetilen kuruluşa ait Slack uygulamaları için kullanılır. Bir operatör tek bir paylaşımlı ağ geçidi (gateway) dağıtır; ardından kuruluş yöneticileri [Hesap ayarları](/docs/features/agent_channels#organization-workspaces) üzerinden uygulamaları kaydeder ve çalışma alanlarını yükler. Her uygulama aynı anda yalnızca bir etkin çalışma alanını destekler. Çalışma alanı başına ayrı bir ağ geçidi süreci veya dağıtım sırrı gerekmez.
+
+### Tek seferlik operatör kurulumu [#one-time-operator-setup]
+
+<Steps>
+<Step>
+
+**Veritabanını ve servis token'ını hazırlayın.** [Ön koşulları](#configuration-and-prerequisites) karşılayın; buna işlem (transaction) destekleyen MongoDB de dahildir. `openssl rand -hex 32` komutuyla gizli bir servis token'ı oluşturun ve bu değeri API'de ve gateway'de aynı şekilde kullanın.
+
+</Step>
+<Step>
+
+**Genel adresleri ayarlayın.** `.env` dosyasında, varsayılan localhost değerlerinin yerine herkese açık HTTPS `DOMAIN_SERVER` ve `DOMAIN_CLIENT` değerlerini yapılandırın. Her ikisi de zorunludur. Mevcutsa uygulama temel yolunu (base path) ekleyin ve çevreleyen boşlukları kaldırın.
+
+Callback'ler ayrı bir genel origin kullanıyorsa, `SLACK_GATEWAY_URL` değerini bu origin olarak ayarlayın. Aksi takdirde callback'ler `DOMAIN_SERVER` kullanır. Paylaşılan dağıtım için verilen onay, yerel adresleri reddeder.
+
+</Step>
+<Step>
+
+**Slack geri çağrılarını ağ geçidine yönlendirin.** `/slack/events/` ve `/slack/interactions/` yollarını, bunlara ait kuruluş/uygulama son eklerini de dahil ederek iletin. Geri çağrılar `DOMAIN_SERVER` kullanıyorsa, uygulama kaynağındaki bu yolları da ağ geçidine yönlendirin.
+
+Gateway konteyneri 8080 numaralı portta dinler. Ortak Compose katmanı, ana makine düzeyindeki bir HTTPS proxy için bunu `127.0.0.1:3081` adresinde yayınlar.
+
+Uygulamayı ve OAuth geri çağrısını LibreChat'e yönlendirin. Gateway durum kontrolü ve metriklerini özel tutun. Bu dağıtım adımı için Slack kontrol paneline erişim veya uygulama kimlik bilgileri gerekmez.
+
+</Step>
+</Steps>
+
+Docker Compose ile ayrı bir gateway origin'i kullanıyorsanız, bu değerleri `.env` dosyanıza ekleyin. Dosyayı sürüm kontrolüne dahil etmeyin:
+
+```dotenv filename=".env"
+SLACK_GATEWAY_URL=https://slack.example.com
+CHANNEL_SERVICE_TOKEN=<private random token, at least 32 characters>
+DOMAIN_SERVER=https://chat.example.com
+DOMAIN_CLIENT=https://chat.example.com
+LIBRECHAT_IMAGE_TAG=<published release containing organization workspaces>
+```
+
+<Callout type="warning" title="Zaten MongoDB verileriniz var mı?">
+Aşağıdaki komut, yeni bir yerel veritabanı için replika katmanını içerir. Mevcut bir kurulumu dönüştürmeden önce [Mevcut yerel veriler](#existing-local-data) bölümünü okuyun. Doğrulanmış bir harici veritabanı için bu katmanı atlayın ve normal bağlantı yapılandırmanızı sağlayın.
+</Callout>
+
+`.env` ve `librechat.yaml` hazırlandıktan sonra, sürümle eşleşen uygulamayı ve paylaşılan ağ geçidini başlatın:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels up -d api meilisearch channel-gateway
+```
+
+Aynı Compose projesini ve dosyalarını sonraki komutlar için kullanın.
+
+Hâlâ HTTPS proxy'nizi ve güvenilir sertifikanızı yapılandırmanız gerekiyor. Ana makine düzeyindeki bir proxy, organizasyon/uygulama son eklerini koruyarak iki Slack yolunu `http://127.0.0.1:3081` adresine yönlendirir. Bu loopback portunu değiştirmek için `.env` dosyasında `CHANNEL_GATEWAY_PORT` değerini ayarlayın. Aynı Compose ağındaki bir proxy ise bunun yerine `http://channel-gateway:8080` adresine yönlendirme yapabilir.
+
+Paylaşılan katman `SLACK_WORKSPACES_ENABLED=true` değerini sağlar; bu da webhook Kanallarını, paylaşılan uygulama kurulumunu ve arka planda saklanan Yanıtları etkinleştirirken, ilgisiz YAML politikasını, sınırları ve açık API kimlik doğrulama ayarlarını korur. Slack uygulama kimlik bilgileri kuruluş yöneticileri tarafından kullanıcı arayüzü üzerinden girilir ve şifreli olarak saklanır; bunlar dağıtım ortam değişkenleri veya YAML alanları değildir. Bayrak ayarlanmamışsa veya false ise, özelliği YAML kontrol etmeye devam eder. Paylaşılan kurulumun seçilmesi, dağıtımın kanal aktarımını webhook'a değiştirir; mevcut bağlı bağlantılar eşleşen webhook yapılandırmasını kullanmalıdır. Manuel kurulum seçildiğinde ise Manuel Socket Mode kullanılabilir durumda kalır.
+
+Paylaşılan modda `CHANNEL_ID`, `CHANNEL_TENANT_ID` veya uygulama düzeyinde `SLACK_APP_TOKEN` gerekmez. Gateway, hizmet token'ını ve özel çalışma zamanı politikasını alır; uygulama istemci kimlik bilgileri LibreChat içinde kalır ve yüklenen bot token'ları veritabanında şifrelenmiş olarak saklanır. Yayımlanmamış bir kaynak kontrolü (source checkout) için her komutta `docker-compose.channels.yml` dosyasının ardından `docker-compose.channels-build.yml` dosyasını ekleyin ve yayımlanmamış bir sürüm imajını beklemek yerine `up -d --build` kullanın.
+
+Slack'i bağlamadan önce, [ağ geçidi hazırlığını kontrol edin](#verify-the-gateway). Ardından [uygulama kaydı](/docs/features/agent_channels#organization-workspaces) adımına devam edin.
+
+## Slack geçidini çalıştırın [#run-the-slack-gateway]
+
+Bu manuel kurulumu tek bir kiracı ve bağlantı için kullanın. Önce `librechat.yaml` dosyasında Channels ve arka plan Responses özelliklerini etkinleştirin; her ikisi de varsayılan olarak `false` değerindedir:
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+    channels:
+      enabled: true
+      transport: socket_mode
+```
+
+`transport` seçeneği `socket_mode` (varsayılan) veya `webhook` değerlerini kabul eder. Manuel bağlantılar eşleşen bir Slack manifest'i oluşturur; kuruluş çalışma alanları ise [yukarıdaki webhook kurulumunu](#organization-workspaces) kullanır. Bir transport seçmek bir receiver dağıtmaz. Webhook manifest'leri, kimlik bilgisi, sorgu veya fragment içermeyen HTTPS `gatewayUrl` gerektirir. Gateway, giriş noktasını seçmeden önce bu politikayı LibreChat'ten yükler. `SLACK_TRANSPORT` isteğe bağlı bir dağıtım doğrulamasıdır; sağlanırsa sunucunun seçtiği modla eşleşmelidir. Gateway politikasının eksik veya desteklenmemesi, başlatmayı engeller.
+
+[manuel Slack bağlantısı](/docs/features/agent_channels#set-up-a-manual-slack-app-connection) oluşturup etkinleştirin; bu, ağ geçidini başlatmadan önce yapılmalıdır. Bağlantı kimliği aşağıda gerekli olacaktır. Konteyner dağıtımı için [Docker Compose](#docker-compose) bölümüne geçin; kaynak kod üzerinden çalışan bir süreç için ise Node.js 24+ gerekir.
+
+### Kaynaktan [#from-source]
+
+Gateway, Slack'in resmi Node SDK'larını kullanır ve LibreChat'e HTTP üzerinden istek gönderir. MongoDB'ye doğrudan bağlanmaz. Paylaşımlı modda aynı kaynak giriş noktası, bağlı kiracı/bağlantı kimlikleri veya uygulama düzeyindeki belirteç olmadan çalışır; bunun yerine dahili API URL'sini ve servis belirtecini sağlamanız gerekir.
+
+LibreChat kaynak kodunu içeren ve `packages/channel-gateway` dizinini barındıran bir depodan:
+
+```sh
+npm ci
+npm run build:packages
+npm run build --workspace @librechat/channel-gateway
+node --env-file=/secure/channel-gateway.env packages/channel-gateway/dist/main.cjs
+```
+
+`npm run backend:dev` yalnızca LibreChat'i başlatır; gateway'i başlatmaz. Uygulamayı LibreChat'in normal geliştirme kurulumunu kullanarak derleyin ve gateway'i ayrıca çalıştırın. Uygulamanın `.env` dosyasını yeniden kullanırsanız, gateway portunu açıkça belirtin: `PORT=8080 node --env-file=.env packages/channel-gateway/dist/main.cjs`. Bu, gateway'in uygulamanın portuna bağlanmasını önler.
+
+Ortam dosyasını normal gizli anahtar yönetim sürecinizle sağlayın. Bu dosyayı commit etmeyin. Socket Mode yapılandırması şu şekildedir:
+
+```dotenv filename="channel-gateway.env"
+LIBRECHAT_INTERNAL_URL=http://127.0.0.1:3080
+CHANNEL_SERVICE_TOKEN=<same server-side token configured in LibreChat>
+CHANNEL_TENANT_ID=_
+CHANNEL_ID=<connection ID from the Agent builder>
+SLACK_TRANSPORT=socket_mode
+SLACK_APP_TOKEN=<app-level token with connections:write>
+```
+
+`LIBRECHAT_INTERNAL_URL` gateway sürecinden erişilebilir olmalıdır. Örneğin, bir konteyner içinde çalışırken `127.0.0.1`, gateway'in kendi konteynerini ifade eder. Çok kiracılı (multi-tenant) bir dağıtım için tam kiracı kimliğini (tenant ID) kullanın; kiracı kimliği olmayan tek kiracılı bir dağıtımda yalnızca `_` kullanın. Gateway, bot token'ını ve imzalama sırrını LibreChat'in kimliği doğrulanmış bağlantı paketinden alır; bu nedenle bu değerler için ayrı gateway ortam değişkenlerine ihtiyaç yoktur.
+
+Socket Mode için, aynı Slack uygulamasında Socket Mode'u etkinleştirin ve `connections:write` kapsamına sahip bir uygulama düzeyinde token oluşturun. Bu token'ı yalnızca gateway'in gizli yapılandırmasında saklayın. Herkese açık bir geri çağırma (callback) URL'sine gerek yoktur, ancak gateway'in Slack ve LibreChat'e giden (outbound) erişime sahip olması gerekir.
+
+Webhook'lar için bunun yerine `SLACK_TRANSPORT=webhook` ayarlayın ve `SLACK_APP_TOKEN` değişkenini ekleyin. Gateway'i HTTPS arkasına yerleştirin ve yer tutucuları yapılandırılmış, URL-kodlanmış kimliklerle değiştirerek aşağıdaki Slack istek URL'lerini ayarlayın:
+
+```text
+Events:       https://gateway.example.com/slack/events/<tenantId>/<channelId>
+Interactivity: https://gateway.example.com/slack/interactions/<tenantId>/<channelId>
+```
+
+Webhook alıcısı, Slack imzalarını bağlantının imzalama sırrını kullanarak doğrular. LibreChat'in kanal servisi rotalarını yalnızca güvenilir entegrasyonlara açık tutun. Yalnızca gerekli Slack geri çağırma yollarını herkese açık hale getirin; sağlık ve metrik uç noktalarını dahili bir ağda tutun.
+
+### Docker Compose [#docker-compose]
+
+Isteğe bağlı `docker-compose.channels.yml` katmanı, sürümle eşleşen LibreChat ve ağ geçidi (gateway) imajlarını çeker. Kurmakta olduğunuz sürüm etiketini (bir sürüm adayı için `-rcN` dahil) `.env` dosyasında `LIBRECHAT_IMAGE_TAG` değişkenine atayın; her iki imaj da aynı etiketi kullanır. Bu değişken belirtilmezse, her iki imaj da en son kararlı sürümü kullanır. İmajlar, ilgili LibreChat sürümü yayımlandığında Linux AMD64 ve ARM64 mimarileri için yayımlanır. Agent Channels özelliğinden önceki bir etiket, ağ geçidi imajı içermez. Ayrı `docker-compose.mongo-replica.yml` katmanı, tek bir yerel MongoDB replika üyesini başlatır ve uygulama başlamadan önce yazılabilir bir primary (birincil) üyenin hazır olmasını bekler. Ağ geçidi, uygulama sağlık kontrolünü geçtikten sonra kanal bağlamasını ve seçilen Slack taşıma yöntemini doğrular. Bu hizmetlerin hiçbiri varsayılan yığına otomatik olarak eklenmez.
+
+Yeni bir **yerel veritabanı** için LibreChat depo kök dizininden şu komutları çalıştırın:
+
+1. `.env` ve `librechat.yaml` dosyalarını normal LibreChat kurulumunu ve yukarıdaki kanal politikasını kullanarak hazırlayın. `LIBRECHAT_IMAGE_TAG` değerini Channels özelliğini içeren yayınlanmış LibreChat sürümüne ayarlayın. `openssl rand -hex 32` komutuyla özel bir servis belirteci oluşturun ve bunu `.env` dosyasında `CHANNEL_SERVICE_TOKEN` olarak ayarlayın. Sonraki komutlarda aynı Compose dosyalarını ve proje adını kullanmaya devam edin.
+2. Uygulamayı ve bağımlılıklarını çekip başlatın:
+
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml up -d --pull always api meilisearch
+   ```
+
+3. Oturum açın, bir Agent kaydedin ve [Slack kanalını ayarlayın](/docs/features/agent_channels#set-up-a-manual-slack-app-connection). Bot token'ını Agent oluşturucusuna girin. `.env` dosyasında `CHANNEL_ID` değerini, ortaya çıkan bağlantı kimliğine ayarlayın. `CHANNEL_TENANT_ID` varsayılan olarak, sıradan bir OSS kurulumu için `_` değerindedir; kiracıya özgü bir kurulum için gerçek kiracı kimliğini girin. Socket Mode için ayrıca `SLACK_APP_TOKEN` değerini, `connections:write` yetkisine sahip eşleşen uygulama düzeyindeki token ile ayarlayın.
+4. Ağ geçidini başlatın:
+
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml --profile channels up -d --pull always channel-gateway
+   ```
+
+5. Hazırlık durumunu ve başlatma hatalarını kontrol edin:
+
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml --profile channels ps -a
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml --profile channels logs --tail=100 api mongodb-init channel-gateway
+   ```
+
+`mongodb-init` sonlandığında durum kodu 0 ile çıkması beklenen bir davranıştır. Uygulamanın ve ağ geçidinin (gateway) çalıştığını ve sağlıklı olduğunu kontrol edin. Eksik servis/uygulama bağlantıları ağ geçidinin başlamasını engeller.
+
+Etkinleştirme, Slack kimlik bilgilerinizi kontrol eder. Ayrıca ağ geçidi hazırlığını da kontrol edin, ardından [hesabınızı bağlayın](/docs/features/agent_channels#account-linking) ve bağlantıyı test etmek için bota yeni bir istek gönderin.
+
+Overlay, Compose ağında `LIBRECHAT_INTERNAL_URL` değerini `http://api:${PORT:-3080}` olarak ayarlar. Ağ geçidi konteyner portu `8080` üzerinde dinler ve herhangi bir host portu yayımlanmaz. Socket Mode için gelen (inbound) bir porta ihtiyaç yoktur; webhook'lar ise gerekli callback yollarını `channel-gateway:8080` adresine yönlendiren bir HTTPS ters proxy gerektirir. Ağ geçidi, salt okunur dosya sistemine sahip, yetkileri düşürülmüş (dropped capabilities) root olmayan bir kullanıcı olarak çalışır.
+
+Mevcut, işlem destekleyen bir harici veritabanı için yerel MongoDB replica overlay'ini atlayın ve uygulama bağlantısını normal Compose override dosyanız üzerinden sağlayın. Temel Compose dosyası API servisinin `MONGO_URI` değerini ayarlar; bu nedenle yalnızca `.env` dosyasını değiştirmek o servis ortam girişini değiştirmez. Harici bir veritabanına karşı yerel başlatıcıyı asla çalıştırmayın.
+
+Ayrı bir gateway ortam dosyası `--env-file .env --env-file /secure/channel-gateway.env` komutuyla sağlanabilir. `CHANNEL_SERVICE_TOKEN` değerini LibreChat'in kendi `.env` dosyasında birebir aynı tutun; Compose değişken yerine koyma işlemi, uygulamaya bağlanan dosyayı güncellemez.
+
+Geliştirme veya yayınlanmamış bir checkout için, **her** Compose komutuna `-f docker-compose.channels.yml` satırının hemen ardından `-f docker-compose.channels-build.yml` ekleyin. Bu, her iki hizmeti de yayın imajları yerine checkout'tan açıkça derler. Bu yolda `up -d --pull always` yerine `up -d --build` kullanın. Normal yayın yolu için yerel bir Node.js kurulumu veya imaj derlemesi gerekmez.
+
+Yalnızca gateway imajını oluşturmak için depo kökünü derleme bağlamı (build context) olarak kullanın:
+
+```sh
+docker build -f packages/channel-gateway/Dockerfile \
+  -t librechat-channel-gateway:local .
+```
+
+#### Mevcut yerel veriler [#existing-local-data]
+
+Veritabanını yedekleyin, LibreChat'i ve buna yazan her gateway/worker'ı durdurun, ardından replica overlay'i uygulamadan önce veritabanını durdurun. Mevcut `data-node` dizinini saklayın; silmeyin ve volume'unu kaldırmayın. Yukarıdaki overlay'ler ile aynı veri dizininden başlatın. Başlatma işlemi mevcut belgeleri korur ve yalnızca `mongodb:27017` adresindeki yapılandırılmamış yerel `rs0` üyesini başlatır. Farklı bir replica yapılandırmasını sessizce yeniden yapılandırmak yerine reddeder. Gateway'i etkinleştirmeden önce mevcut kullanıcıları ve geçmişi doğrulayın ve overlay'i gelecekteki yeniden başlatmalarda da saklayın.
+
+Tek bir yerel replika üyesi işlemleri (transactions) etkinleştirir, ancak yüksek erişilebilirlik sağlamaz. Bu overlay, temel geliştirme Compose dosyasının kimlik doğrulama ve ağ ayarlarını takip eder; üretime hazır bir replika seti tarifi değildir. Kimlik doğrulamalı, çok üyeli veya üretim dağıtımları için [MongoDB dönüştürme prosedürünü](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/) ve dağıtımınızın yedekleme/güvenlik uygulamalarını kullanın.
+
+### Gateway ayarları [#gateway-settings]
+
+| Ortam değişkeni | Varsayılan | Amaç |
+| --- | --- | --- |
+| `PORT` | `8080` | Gateway HTTP bağlantı noktası |
+| `LISTEN_HOST` | `0.0.0.0` | Dinleme adresi; yalnızca ana makineye özgü yerel bir süreç için loopback kullanın |
+| `LIBRECHAT_INTERNAL_URL` | `http://localhost:3080` | LibreChat hizmet kaynağı |
+| `CHANNEL_SERVICE_TOKEN` | Zorunlu | Sunucu tarafında paylaşılan hizmet sınırı belirteci |
+| `CHANNEL_TENANT_ID` | Manuel modda zorunlu | Tam bağlantı kiracısı; tek kiracılı dağıtımlar için `_` |
+| `CHANNEL_ID` | Manuel modda zorunlu | Bağlantı kimliği; Slack kanal kimliği veya Agent kimliği değildir |
+| `SLACK_TRANSPORT` | Sunucu politikası | İsteğe bağlı doğrulama: `webhook` veya `socket_mode`; sunucu politikasıyla eşleşmelidir |
+| `SLACK_APP_TOKEN` | Socket Mode için zorunlu | Aynı Slack uygulamasına ait uygulama düzeyinde belirteç |
+| `APP_TITLE` | `LibreChat` | “LibreChat'te Aç” gibi tarayıcı inceleme düğmesi etiketlerinde kullanılan uygulama adı |
+| `API_CALL_TIMEOUT_MS` | `10000` | Tek tek hizmet ve Slack API çağrıları için zaman aşımı |
+| `AGENT_INVOKE_TIMEOUT_MS` | `120000` | İlk arka plan Response gönderimi için zaman aşımı; Agent'ın tam çalışma süresi için değil |
+
+`SLACK_API_BASE_URL` varsayılan olarak `https://slack.com/api/` değerindedir; kontrollü testler dışında değiştirilmeden bırakılmalıdır. Ingress modu, yerel oturumlar, yaşam döngüsü tepkileri, imza toleransı ve yeniden bağlanma hızı, süreç özellik bayrakları yerine `librechat.yaml` dosyasındaki `endpoints.agents.channels` bölümünden alınır. Aktör ile bağlı kalıcı yürütme devre dışı bırakılamaz.
+
+## Ağ geçidini doğrulayın [#verify-the-gateway]
+
+Slack kurulumuna geçmeden önce hazır olduğunuzu kontrol edin. Ağ geçidi aşağıdaki dahili uç noktaları sunar:
+
+| Endpoint | Neyi kontrol eder |
+| --- | --- |
+| `/livez` | HTTP süreci çalışıyor mu. |
+| `/readyz`, `/healthz` | Başlatma ve iletim hazırlığı. |
+| `/metrics` | Prometheus metrikleri. |
+
+Bu yolları özel tutun. Hazır olma kontrolleri ve günlükler için, ağ geçidini başlatmak için kullandığınız dağıtım yapılandırmasının aynısını kullanın. Ortak Compose için `docker-compose.slack-workspaces.yml` dosyasını ve varsa veritabanı/derleme katman dosyalarını da dahil edin.
+
+Ingress modu veya Socket uygulama bağlaması eşleşmezse, ağ geçidi hazır değil olarak bildirir. Ingress modunu veya Socket uygulama kimliğini değiştirdikten sonra ağ geçidi replikalarını yeniden başlatın.
+
+Etkinleştirme, Slack kimlik bilgilerinizi kontrol eder. Bağlantının tamamını test etmek için [hesabınızı bağlayın](/docs/features/agent_channels#account-linking), ardından bota yeni bir istek gönderin.
+
+Gateway'den LibreChat'e yapılan istekler `401` dönerse, her iki sürecin de aynı `CHANNEL_SERVICE_TOKEN` değerini kullandığını ve `LIBRECHAT_INTERNAL_URL` adresinin hedeflenen örneğe ulaştığını kontrol edin. Bu kontrol, Slack geri çağırma imzası doğrulamasından ayrıdır.
+
+İsteğe bağlı ağ geçidini durdurmak için, aynı Compose projesini ve dosya listesini kullanarak `stop channel-gateway` komutunu çalıştırın veya Helm'de `channelGateway.enabled` seçeneğini devre dışı bırakın ve paylaşılan API katılım seçeneğini kaldırın. Veritabanı yapılandırmasını koruyun: ağ geçidini durdurmak, verilerinin dönüştürülmesini veya silinmesini gerektirmez.
+
+### Yerel Agent UI ve son yanıtlar [#native-agent-ui-and-final-replies]
+
+Varsayılan olarak Slack, agent çalışırken bir çalışma mesajı ile gerektiğinde **Stop** ve **Review** kontrollerini gösterir. Nihai yanıt, üretim tamamlandıktan sonra gönderilir.
+
+Yanıtlar, mevcut olduğunda kod, tablolar, bağlantılar, dosya ekleri ile zaman ve maliyet ayrıntılarını içerebilir. Eksik maliyetler tahmin edilmez.
+
+Slack'in yerel Agent oturumlarını kullanmak için Slack uygulamasında Agent modunu etkinleştirin, `assistant:write` bot kapsamını ekleyin ve `agent_session_stopped` olayının abone olunmuş olduğunu doğrulayın. Eksikse bu olayı ekleyin; oluşturulan manuel manifest bu olayı zaten içerir, ancak [temel organizasyon kurulumu](/docs/features/agent_channels#register-an-organizations-slack-app) içermez. Ardından uygulamayı yeniden yükleyin ve `librechat.yaml` dosyasında `endpoints.agents.channels.nativeSessions: true` ayarını yapın. Gerekli izinler veya Stop aboneliği olmadan ağ geçidi kalıcı ilerleme kontrollerine geri döner. Uygulama yapılandırması için [Slack Agent oturumları](https://docs.slack.dev/ai/agent-sessions/) sayfasına bakın.
+
+Yerel oturumlar, çalıştırma tamamlandığında işlenme veya girdi bekleme durumunu gösterir ve etkin duruma geri döner. Tamamlanan yanıtlar Yardımcı oldu/Yardımcı olmadı kontrollerini içerebilir. İsteğe bağlı yaşam döngüsü tepkileri `endpoints.agents.channels.lifecycleReactions: true` kullanır, yerel oturumlardan ayrıdır ve temel bot kapsamlarında zaten listelenen tepki izinlerini gerektirir. Ne bir onay ne de bir tepki, bir aracın tamamlandığını kanıtlar; Durdur, başka bir katılımcının çalıştırmasını değil, gönderenin yetkili işini iptal etme isteği gönderir.
+
+## Kubernetes ve Helm [#kubernetes-and-helm]
+
+LibreChat Helm chart'ı, paylaşılan çalışma alanlarını ve manuel bağlantıları destekler. Her ikisi de işlem (transaction) destekli bir veritabanı gerektirir; varsayılan bağımsız veritabanı Channels'ı çalıştıramaz. Uygulamanın ortam değişkenleri, kimlik bilgileri ve veritabanı kurulumu için [Helm yapılandırması](/docs/local/helm_chart) bölümüne bakın.
+
+Gateway'i etkinleştirmek, Channels içeren yayımlanmış bir LibreChat sürümünü seçen açık bir `image.tag` gerektirir; chart, eski uygulama sürümü varsayılanını sessizce kullanmayı reddeder. Gateway image etiketi varsayılan olarak aynı seçilen sürüme ayarlanır. Önceki sürümlerde gateway image bulunmaz. Bilinçli image geçersiz kılmaları için özel bir `channelGateway.image.tag` kullanılabilir.
+
+### Paylaşılan çalışma alanı dağıtımı [#shared-workspace-deployment]
+
+Organizasyon çalışma alanlarını içeren bir sürüm seçin ve `CHANNEL_SERVICE_TOKEN` içeren mevcut bir Secret sağlayın. Hizmet belirteci LibreChat ile paylaşılır. Bu Secret'ta hiçbir Slack uygulama kimlik bilgisi bulunmamalıdır: kuruluş yöneticileri uygulamalarını dağıtımdan sonra kullanıcı arayüzünde kaydeder. Mevcut açık API ortam girdileri, oluşturulan hizmet belirteci başvurusundan önceliklidir.
+
+Aşağıdaki örnek, **yeni kurulan paketli MongoDB** için bir replica set seçer. Mevcut bir standalone veritabanı için, topolojiyi değiştirmeden önce veri geçişini planlayın ve tamamlayın; bir Helm değeri mevcut verileri taşımaz. İşlem destekleyen harici bir veritabanı için bağlantısını normal uygulama yapılandırmanız üzerinden sağlayın ve kullanılmayan paketli veritabanını `mongodb.enabled: false` ile devre dışı bırakın. Paylaşımlı mod, LibreChat'in paketli bir standalone MongoDB kullanacağı durumda işlemeyi reddeder; mevcut harici bağlantı geçersiz kılmaları desteklenmeye devam eder.
+
+```yaml filename="shared-workspace-values.yaml"
+image:
+  tag: <published-release-containing-organization-workspaces>
+mongodb:
+  architecture: replicaset
+channelGateway:
+  enabled: true
+  mode: shared
+  replicaCount: 2
+  existingSecretName: gateway-service-credentials
+  ingress:
+    enabled: true
+    host: slack.example.com
+    tls:
+      - hosts: [slack.example.com]
+        secretName: slack-gateway-tls
+```
+
+`DOMAIN_SERVER` ve `DOMAIN_CLIENT` değerlerini uygulamanın normal ortam ayarları üzerinden herkese açık HTTPS adresleri olarak yapılandırın. Paylaşımlı mod, uygulama etkinleştirme bayrağını sağlar ve `librechat.configEnv` içinde açıkça yapılandırılmadığı sürece `SLACK_GATEWAY_URL` değerini giriş (ingress) ana makine adından türetir. Bağlantı kimliklerini, kiracı (tenant) kimliklerini ve Socket Mode belirtecini içermez. Paylaşımlı kopyalar (replica) yuvarlanan güncellemeleri (rolling updates) ve mevcut kalıcı talepleri (durable claims) kullanır; `mode: single` ise tek bir kopya gerektirir ve değiştirme güncellemelerini (replacement updates) kullanır. Dağıtımdan sonra kuruluş yöneticileri uygulamalarını kaydeder ve görüntülenen Slack URL'lerini Hesap ayarları üzerinden yapılandırır, ardından Agent Builder'ı kullanır; çalışma alanı başına Helm değerleri veya pod gerekmez.
+
+### Manuel bağlantı dağıtımı [#manual-connection-deployment]
+
+Önce uygulamayı, Channels özelliğini içeren ve gateway devre dışıyken çalışan yayınlanmış bir sürüme yükseltin. [manuel kanal politikasını](#run-the-slack-gateway) yapılandırın, ardından Agent builder içinde bağlantıyı oluşturup etkinleştirin. Bağlantı kimliğini aldıktan sonra gateway'i etkinleştirin:
+
+```yaml filename="channel-values.yaml"
+image:
+  tag: <published-release-containing-channels>
+channelGateway:
+  enabled: true
+  channelId: <connection-ID-from-Agent-builder>
+  tenantId: "_"
+  # Defaults to global.librechat.existingSecretName.
+  existingSecretName: librechat-credentials-env
+```
+
+Gateway mesajlarında kullanılan adı ayarlamak için `channelGateway.appTitle` yapılandırın. Varsayılan olarak `librechat.configEnv.APP_TITLE` kullanılır, o da yoksa `LibreChat` kullanılır. API, `APP_TITLE` değerini bir Secret veya `global.librechat.env` üzerinden alıyorsa, bunu açıkça belirtin.
+
+Ağ geçidi başlığı şunları sağlamalıdır:
+
+- Boşluklar kırpıldıktan sonra boş olmayan olmalıdır.
+- Maksimum 40 UTF-16 karakter olmalıdır.
+- Herhangi bir `<`, `>`, `|` karakteri veya kontrol karakteri içermemelidir.
+
+Uygulama adı sığmıyorsa daha kısa bir ağ geçidi başlığı seçin. Helm, dağıtımdan önce uyumsuz devralınan başlıkları reddeder; uygulama mevcut daha uzun adını koruyabilir.
+
+Manuel Socket Mode için mevcut Secret, LibreChat sunucu yapılandırmasıyla eşleşen `CHANNEL_SERVICE_TOKEN` ve ilgili uygulama için `SLACK_APP_TOKEN` anahtarlarını içermelidir. Varsayılan olarak uygulamanın mevcut Secret'ı, aynı servis token'ını LibreChat'e sağlar. Gateway, tüm sağlayıcı/veritabanı kimlik bilgilerini değil, yalnızca bu tekil anahtarlara başvurur. Ayrı bir gateway Secret'ı kullanmayı seçerseniz, onun servis token'ının API'nin token'ıyla birebir aynı olmasını sağlayın. Token'ları normal gizli bilgi yönetimi süreciniz üzerinden döndürün ve döndürmeden sonra API ile gateway'i yeniden başlatın; mevcut bir Secret'ı değiştirmek pod'ları otomatik olarak yeniden başlatmaz.
+
+Ağ geçidi (gateway), API URL'sini grafiğin dahili Service ve port bilgisinden türetir. Kasıtlı olarak farklı bir servis sınırı gerekiyorsa `channelGateway.internalUrl` değerini geçersiz kılın. Ağ geçidi kaynaklarını ve annotation'larını `channelGateway` üzerinden yapılandırın. Pod kimliği, `enableServiceLinks`, DNS, host alias'ları, image pull secret'ları, node selector'ları, toleration'lar ve affinity, grafiğin paylaşılan platform ayarlarını izler. Yapılandırılan ServiceAccount yeniden kullanılır; ağ geçidi ise Kubernetes API token'ının otomatik bağlanmasını devre dışı bırakılmış durumda tutar. Manuel tek mod kurulumu, değiştirme tabanlı güncellemelerle tek bir ağ geçidi kurar; bu nedenle bir yükseltme Slack bağlantısını kısa süreliğine kesebilir. Ayrıca başka bir kanal veya Slack uygulaması oluşturmaz.
+
+Webhook taşıma yöntemi için sunucu politikasını `webhook` olarak ayarlayın, herkese açık HTTPS ağ geçidi URL'sini yapılandırın ve `channelGateway.slackAppTokenKey` değerini temizleyin. Kurulu ingress denetleyicinizi ve güvenilir bir TLS sertifikasını kullanarak ayrılmış ağ geçidi Ingress'ini etkinleştirin:
+
+```yaml filename="channel-values.yaml"
+channelGateway:
+  slackAppTokenKey: ""
+  ingress:
+    enabled: true
+    host: gateway.example.com
+    # Empty inherits ingress.className; set this for a different controller.
+    className: nginx
+    annotations: {}
+    tls:
+      - hosts: [gateway.example.com]
+        secretName: gateway-tls
+```
+
+Bu ayarları, etkin ağ geçidi ve açık uygulama sürümüyle birlikte kullanın. Sunucunun `gatewayUrl` değerini, herhangi bir yol öneki olmadan `https://gateway.example.com` olarak ayarlayın. Yeni Ingress yalnızca `/slack/events` ve `/slack/interactions` yollarını 8080 portundaki ağ geçidi Service'ine yönlendirir; sağlık ve metrik yolları özel kalır. Uygulamanın ana bilgisayar adını paylaşabilir: daha spesifik Slack yolları ağ geçidine yönlendirilirken mevcut uygulama Ingress'i kendi arka ucunu korur. Ağ geçidi ek açıklamaları (annotations) ayrıdır, böylece uygulamanın yeniden yazma kuralları geri çağırma yollarını sessizce değiştiremez. Ağ geçidi Ingress'i Kubernetes 1.19 ve üzeri sürümleri gerektirir.
+
+Grafik bir ingress denetleyicisi kurmaz ve TLS sertifikası oluşturmaz. TLS'yi örnek Secret, normal sertifika denetleyicinizle/annotation'larınızla veya mevcut bir HTTPS sonlandırma katmanıyla yapılandırın. Slack, herkese açık olarak güvenilen bir HTTPS uç noktası gerektirir. Ayrı bir harici Ingress yönetiyorsanız veya özel bir base-path yeniden yazımına ihtiyacınız varsa, `channelGateway.ingress.enabled: false` olarak bırakın ve callback yollarını oluşturulan gateway Service'ine kendiniz yönlendirin; bunları ana uygulama Ingress'inin yolları olarak eklemeyin, çünkü onun backend'i LibreChat'tir. Socket Mode herkese açık bir ingress gerektirmez.
+
+Varsayılan olarak ağ geçidi, otomatik olarak bağlanan bir Kubernetes API token'ı olmadan, root olmayan bir kullanıcı olarak, salt okunur dosya sistemi ve bırakılmış yetenekler (dropped capabilities) ile çalışır. Chart'ın genel pod/konteyner güvenlik bağlamları, platmforma özgü geçersiz kılmalar için dikkate alınır. Ağ geçidi sürüm etiketleri, seçilen imaj etiketini takip eder. `/livez`, canlılık (liveness) durumunu, `/readyz` ise hazır olma (readiness) durumunu yönetir. API veya kanal kullanılabilir olmadan önce gerçekleşen başlatma, güvenli tarafta kalacak şekilde başarısız olur; Kubernetes süreci yeniden dener ve paylaşılan uygulama politikasını ya da bağlı aktif bağlantıyı ve taşıma katmanını doğruladıktan sonra hazır hale gelir.
+
+Helm yükseltmesinden sonra gateway Deployment'ını, pod olaylarını, logları ve hazır olma (readiness) durumunu kontrol edin. Eksik Secret anahtarları pod'un başlamasını engeller; hatalı kimlik bilgileri veya kanal bağlamaları ise hazır olma durumunu engeller.
+
+Hazır olduğunda, Slack uygulamasını bağlayın, bir ajan atayın ve [hesabınızı bağlayın](/docs/features/agent_channels#account-linking). Tam kurulumu test etmek için bota yeni bir istek gönderin.
+
+## Sonraki adımlar [#next-steps]
+
+[Bir Slack uygulaması bağlayın ve bir agent atayın](/docs/features/agent_channels#organization-workspaces), ardından gerçek bir Slack mesajı göndererek kurulumu tamamlayın. Zengin mesaj biçimlendirmesi, servis rotaları ve teslimat kurtarma için [gateway referansına](/docs/configuration/channel_gateway_reference) bakın.

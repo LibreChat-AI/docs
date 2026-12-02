@@ -1,0 +1,170 @@
+---
+title: Hintergrund-Agent-Antworten
+description: >-
+  Starte Agentenanfragen im Hintergrund, überprüfe ihren Fortschritt und prüfe
+  oder stoppe deine Anfragen.
+icon: Workflow
+---
+
+Verwenden Sie Hintergrundantworten, wenn Ihre Anwendung eine Agentenanfrage starten und deren Fortschritt später prüfen soll. Senden Sie die Anfrage, speichern Sie die zurückgegebene Antwort-ID und verwenden Sie diese ID, um über die bestehende [Agents API](/docs/features/agents_api) nach Updates zu suchen.
+
+Wenn der Agent eine Genehmigung, eine Antwort oder eine Anmeldung benötigt, enthält die Antwort einen Prüflink für den Eigentümer.
+
+<Callout type="info" title="Optionale Funktion">
+Die Hintergrundausführung ist standardmäßig deaktiviert. Verwende eine LibreChat-Version, die Hintergrund-Responses unterstützt, bevor du sie aktivierst.
+</Callout>
+
+## Hintergrundausführung aktivieren [#enable-background-execution]
+
+Führe diesen Block in deine bestehende Konfiguration ein:
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+```
+
+`enabled` ist standardmäßig auf `false` gesetzt. Bestehende Berechtigungen für Remote Agents, Agentenzugriff, Zustimmung zu den Nutzungsbedingungen, Inhaltsprüfungen sowie Richtlinien für Anbieter und Tools gelten weiterhin.
+
+`acknowledgementTimeoutMs` steuert, wie lange die API auf die Bestätigung des Workers für die Anfrage wartet. Der Standardwert beträgt `10000` Millisekunden, und es werden ganze Zahlen von `100` bis `60000` akzeptiert. Er begrenzt nicht die Gesamtausführungszeit des Agenten.
+
+Gespeicherte Hintergrund-Antworten erfordern ein MongoDB-Replica-Set oder eine andere verifizierte, transaktionsfähige Datenbank. Eigenständiges MongoDB und FerretDB 2.7 unterstützen diese dauerhafte Funktion nicht; das normale LibreChat bleibt weiterhin verfügbar. Siehe das [lokale Replica-Set-Setup](/docs/configuration/channel_gateway#docker-compose).
+
+Die Hintergrundübermittlung erfordert einen **Agent-API-Schlüssel**, auch dann, wenn die reguläre Inferenz zusätzlich OIDC akzeptiert. Ein maschinelles Token der Management-API ist kein Ausführungsnachweis. Konfigurieren Sie die [Berechtigungen für Remote Agents](/docs/features/agents_api#setup) separat.
+
+Wenn dein Agent Genehmigungen für Tools oder Pausen von Ask User benötigt, konfiguriere dauerhaften MongoDB-Checkpoint-Speicher über die vorhandenen Einstellungen [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval), Ask User und [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer).
+
+Ein In-Memory-Checkpointer kann für diese Hintergrundunterbrechungen keine dauerhafte Wiederaufnahme gewährleisten. Das Aktivieren der Hintergrundausführung aktiviert die Genehmigung nicht automatisch und umgeht keine Ablehnungsregel. Anfragen ohne menschliche Unterbrechung behalten ihren normalen Ausführungspfad bei.
+
+Setze `DOMAIN_CLIENT` auf die vertrauenswürdige öffentliche Browser-URL, damit generierte Review-Links auf deine Bereitstellung verweisen. Erstelle Review-Ziele nicht aus eingehenden Host-Headern.
+
+## Absenden und abfragen [#submit-and-poll]
+
+Folge derselben Antwort von der Übermittlung bis zum Abschluss:
+
+1. Sende eine Hintergrundanfrage.
+2. Speichern Sie die von der API zurückgegebene Antwort-ID.
+3. Verwende diese ID, um den Fortschritt zu prüfen und erforderliche Aktionen durchzuführen.
+
+### Eine Anfrage senden [#send-a-request]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+Die API gibt bei Annahme der Hintergrundanfrage HTTP `202` mit einem Antwortobjekt zurück. Speichere dessen ID für den nächsten Schritt.
+
+Anfragen mit `background: true` erfordern Speicherung: Lassen Sie `store` weg oder setzen Sie es auf `true`. Sie lehnen `store: false` und `stream: true` ab. Um gewöhnliche synchrone oder gestreamte Responses zu verwenden, lassen Sie `background` weg oder setzen Sie es auf `false`.
+
+Wenn die Verbindung abbricht, bevor du eine Antwort erhältst, wiederhole dieselbe Anfrage mit demselben `Idempotency-Key`. Wähle für neue Vorgänge einen neuen Schlüssel.
+
+Der Schlüssel ist optional, aber wenn er weggelassen wird, wird jede Übermittlung als neue Anfrage behandelt. Ein erneuter Versuch nach einem unsicheren Netzwerkergebnis kann dann doppelte Arbeit auslösen. Wenn ein Schlüssel angegeben wird, darf er nicht leer sein und höchstens 256 Zeichen lang sein.
+
+### Fortschritt prüfen [#check-progress]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
+```
+
+Halte die gleiche Antwort-ID im Blick und prüfe sie wiederholt, bis sie einen endgültigen Status erreicht:
+
+| Status | Was zu tun ist |
+| --- | --- |
+| `queued`, `in_progress` | Weiter prüfen. Wenn `required_action` vorhanden ist, [überprüfe es](#review-a-required-action). |
+| `completed`, `failed`, `incomplete`, `cancelled` | Lies das endgültige Ergebnis oder den Fehler. Diese Status sind endgültig. |
+
+Der Server überprüft den API-Schlüssel, mit dem die Anfrage gestartet wurde, sowie die aktuellen Zugriffsberechtigungen. Eine Antwort-ID allein gewährt keinen Zugriff, um sie zu lesen oder fortzusetzen.
+
+Um eine unterstützte Unterhaltung fortzusetzen, übergeben Sie die zurückgegebene ID als `previous_response_id`, anstatt die ursprüngliche Eingabe erneut zu senden.
+
+### Speicherung und Wiederherstellung [#storage-and-recovery]
+
+Eine Hintergrundantwort meldet einen endgültigen Status, nachdem der Anbieter die Verarbeitung abgeschlossen hat und der Gesprächsverlauf zusammen mit der Antwort gespeichert wurde. Ist der Speicher vorübergehend nicht verfügbar, bleibt das Ergebnis zur Wiederherstellung als ausstehend markiert, ohne dass der Anbieter erneut ausgeführt wird.
+
+Während eines Rolling Upgrades oder Rollbacks einen kompatiblen Worker verfügbar halten, damit er ausstehende Ergebnisse abschließen kann.
+
+Gewöhnliche synchrone und Streaming-Anfragen haben einen anderen Speichervertrag: Schlägt das optionale Speichern fehl, kann die generierte Antwort dennoch mit `store: false` erfolgreich sein. Prüfe diesen zurückgegebenen Wert, bevor du dich auf Abruf oder Fortsetzung verlässt.
+
+## Eine erforderliche Aktion überprüfen [#review-a-required-action]
+
+Eine öffentliche Antwort kann Folgendes enthalten:
+
+```json
+{
+  "status": "in_progress",
+  "required_action": {
+    "type": "librechat_review",
+    "kind": "tool_approval",
+    "action_id": "ACTION_ID",
+    "expires_at": 1800000000,
+    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
+  }
+}
+```
+
+Eine `in_progress`-Antwort kann auf dich warten, anstatt dass das Modell ausgeführt wird. Prüfe `required_action` auf den nächsten Schritt:
+
+- `kind` ist `tool_approval`, `question` oder `oauth`.
+- `expires_at` ist der Ablaufzeitpunkt in Unix-Sekunden. Die Aktion ist nur solange wirksam, wie sie vorhanden ist und nicht abgelaufen ist.
+- Private Genehmigungsdetails und OAuth-URLs der Anbieter sind über den authentifizierten Prüfablauf verfügbar, nicht über diese öffentliche Antwort.
+
+Öffnen Sie `review_url` in einem Browser und melden Sie sich als Eigentümer der Antwort im richtigen Mandanten an. Von dort aus können Sie den ausstehenden Tool-Aufruf prüfen, eine Frage beantworten oder eine MCP-OAuth-Anmeldung fortsetzen.
+
+Der Zugriff auf denselben Agenten reicht nicht aus, um die Anfrage einer anderen Person zu genehmigen.
+
+Der Browser-Lebenszyklus verwendet eine Sitzungsauthentifizierung und keinen Agent-API-Schlüssel oder Management-Token:
+
+| Methode | Route | Zweck |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Die nur für den Eigentümer sichtbare Überprüfungsansicht abrufen |
+| `POST` | `/api/agents/responses/{id}/review` | Die aktuelle Aktionsentscheidung übermitteln |
+| `POST` | `/api/agents/responses/{id}/cancel` | Das Anhalten („Stop") für eine eigene Antwort anfordern |
+
+Entscheidungsübermittlungen müssen die aktuelle `actionId` und die Felder für diese Aktion enthalten:
+
+- **Fragen:** Verwenden Sie `answer` oder `answers`, indexiert nach den dargestellten Fragenidentitäten.
+- **Tool-Genehmigungen:** Verwende `decisions` mit der exakten `tool_call_id` und einer zulässigen `decision` (`approve`, `reject`, `edit` oder `respond`). Füge bei Bedarf bearbeitete Argumente oder Antworttexte hinzu.
+
+Verwenden Sie die bereitgestellte Überprüfungsoberfläche, um zu sehen, welche Auswahlmöglichkeiten und Berechtigungsbereiche verfügbar sind. Ein Wert, der im API-Schema aufgeführt ist, gewährt keine Berechtigung für einen nicht verfügbaren Genehmigungsbereich.
+
+Nachdem eine Entscheidung akzeptiert wurde, gibt die API HTTP `202` mit `responseId`, `actionId`, `intentId` und `status` (`queued` oder `settled`) zurück. Prüfen Sie die Überprüfungsseite oder die Antwort erneut, um zu sehen, was als Nächstes passiert ist; die Akzeptanz bedeutet nicht, dass die Ausführung abgeschlossen ist.
+
+Wenn das Ergebnis einer Übermittlung unsicher ist, sende sie nicht erneut mit einer anderen Absicht und verwende nach einem Konflikt keine veraltete Aktion wieder. Vor dem Fortsetzen prüft der Server erneut den Zugriff auf den Agenten, das Modell, die Tools, das Projekt und die Dateien sowie den gespeicherten Ausführungskontext.
+
+## OAuth-Wiederherstellungsgrenzen [#oauth-recovery-limits]
+
+Schließen Sie die MCP-OAuth-Anmeldung über den bereitgestellten Anbieterablauf ab. Die Eingabeaufforderung bleibt nur bis zu ihrer Frist für ihren Eigentümer verfügbar. Eine Genehmigungsentscheidung kann den OAuth-Callback des Anbieters nicht ersetzen.
+
+Eine erfolgreiche Anmeldung kann die wartende Anfrage fortsetzen, während der Anmelde-Handler dieser Anfrage noch aktiv ist.
+
+### Wenn der Server während der Anmeldung neu startet [#if-the-server-restarts-during-sign-in]
+
+Eine Anfrage, die auf eine Anmeldung wartet, wird nach einem Server-Neustart möglicherweise nicht fortgesetzt, selbst wenn ihre Eingabeaufforderung noch sichtbar ist. OAuth-Anmeldehandler werden im Arbeitsspeicher gehalten, während dauerhafte Checkpoints für Rückfragen und Werkzeugfreigaben einen anderen Mechanismus verwenden.
+
+Wenn der gespeicherte Ausführungsstatus fehlt oder nicht mehr übereinstimmt, behält die Antwort einen nicht-endgültigen Status bei, enthält `recovery: "execution_state_unavailable"` und entfernt veraltete handlungsrelevante Aufforderungen. Die Anfrage wurde weder als abgeschlossen noch als abgebrochen bestätigt, und die Arbeit wird nicht erneut ausgeführt.
+
+Beim Anmelden werden Ihre Anmeldedaten möglicherweise gespeichert, ohne dass die ursprüngliche Anfrage fortgesetzt wird. Bevor Sie es erneut versuchen:
+
+1. Überprüfe die ursprüngliche Anfrage sowie alle externen Ergebnisse, wie etwa eine Toolaktion, die möglicherweise bereits abgeschlossen wurde.
+2. Wenn der Ausführungsstatus unbekannt bleibt, bitte einen Administrator, den gesperrten Lauf abzugleichen, bevor du ihn freigibst.
+3. Vermeiden Sie die erneute Verwendung einer alten Autorisierungs-URL und die Annahme, dass die Anmeldung das Modell neu gestartet hat.
+
+Siehe [MCP-Authentifizierung](/docs/features/mcp#sign-in-with-oauth) für den Anmeldablauf.
+
+## Stoppen und Wiederherstellung [#stop-and-recovery]
+
+API-Key-Clients können eine Abbruchanforderung mit `POST /api/agents/v1/responses/{id}/cancel` senden. Eigentümer können in der Review-Oberfläche auf **Stop** klicken. Beide Wege arbeiten mit derselben dauerhaften Antwort; keiner startet eine Ersatzausführung.
+
+Nach dem Anfordern von Stop weiterhin prüfen, bis die Antwort `cancelled` oder einen anderen endgültigen Status meldet. Es kann einige Zeit dauern, bis der Anbieter die Verarbeitung beendet, Checkpoints bereinigt und der endgültige Status gespeichert wurde.
+
+Abgeschlossene Tool-Aktionen werden nicht rückgängig gemacht. Überprüfe ihre Ergebnisse, bevor du Arbeiten wiederholst, auch wenn die Antwort abgebrochen wurde.
+
+Widerrufene Quellschlüssel, geänderte Kanal- bzw. Kontobindungen, fehlende Berechtigung, veraltete Checkpoint-Identitäten und geänderte privilegierte Code-Ziele führen zu einem Fail-Closed-Verhalten. Vorübergehende Ausfälle des Temporärspeichers können die endgültige Veröffentlichung und die Bereinigung verzögern; erzwingen Sie das Löschen von Ausführungsnachweisen nicht und spielen Sie Tools nicht manuell erneut ab, um die Statusänderung herbeizuführen.

@@ -1,0 +1,170 @@
+---
+title: Réponses des agents en arrière-plan
+description: >-
+  Lancez des requêtes d'agent en arrière-plan, suivez leur progression, puis
+  consultez ou arrêtez vos requêtes.
+icon: Workflow
+---
+
+Utilisez les réponses en arrière-plan lorsque votre application doit lancer une requête d'agent et en vérifier la progression plus tard. Soumettez la requête, enregistrez l'identifiant de réponse renvoyé, puis utilisez cet identifiant pour vérifier les mises à jour via l'[API des agents](/docs/features/agents_api) existante.
+
+Si l'agent a besoin d'une approbation, d'une réponse ou d'une connexion, la réponse inclut un lien de révision pour le propriétaire.
+
+<Callout type="info" title="Fonctionnalité sur option">
+L'exécution en arrière-plan est désactivée par défaut. Utilisez une version de LibreChat qui prend en charge les réponses en arrière-plan avant de l'activer.
+</Callout>
+
+## Activer l'exécution en arrière-plan [#enable-background-execution]
+
+Fusionnez ce bloc dans votre configuration existante :
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+```
+
+`enabled` vaut `false` par défaut. Les autorisations existantes des Remote Agents, l'accès aux agents, l'acceptation des conditions, les contrôles de contenu et les politiques des fournisseurs et des outils continuent de s'appliquer.
+
+`acknowledgementTimeoutMs` contrôle la durée pendant laquelle l'API attend que le worker confirme la réception de la requête. Sa valeur par défaut est `10000` millisecondes, et elle accepte des entiers compris entre `100` et `60000`. Elle ne limite pas le temps d'exécution total de l'agent.
+
+Les réponses en arrière-plan stockées nécessitent un jeu de réplicas MongoDB ou une autre base de données vérifiée prenant en charge les transactions. MongoDB autonome et FerretDB 2.7 ne prennent pas en charge cette fonctionnalité durable ; LibreChat standard reste disponible. Consultez la [configuration locale du jeu de réplicas](/docs/configuration/channel_gateway#docker-compose).
+
+La soumission en arrière-plan nécessite une **clé API d'agent**, y compris lorsque l'inférence ordinaire accepte également OIDC. Un jeton machine de l'API de gestion n'est pas un identifiant d'exécution. Configurez séparément les [permissions des agents distants](/docs/features/agents_api#setup).
+
+Si votre agent nécessite une approbation d'outil ou des pauses Ask User, configurez un stockage de points de contrôle MongoDB durable via les paramètres existants [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval), Ask User et [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer).
+
+Un checkpointer en mémoire ne peut pas assurer une reprise durable pour ces pauses en arrière-plan. Activer l'exécution en arrière-plan n'active pas automatiquement l'approbation et ne contourne pas une règle de refus. Les requêtes sans pause humaine conservent leur chemin d'exécution normal.
+
+Définissez `DOMAIN_CLIENT` sur l'URL publique de confiance du navigateur afin que les liens de révision générés pointent vers votre déploiement. Ne construisez pas les destinations de révision à partir des en-têtes Host entrants.
+
+## Soumettre et interroger [#submit-and-poll]
+
+Suivez la même réponse de la soumission à l'achèvement :
+
+1. Envoyer une requête en arrière-plan.
+2. Enregistrez l'identifiant de réponse renvoyé par l'API.
+3. Utilisez cet ID pour vérifier la progression et traiter toute action requise.
+
+### Envoyer une requête [#send-a-request]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+L'API renvoie le code HTTP `202` avec un objet de réponse lorsqu'elle accepte la requête en arrière-plan. Conservez son ID pour l'étape suivante.
+
+Les requêtes avec `background: true` nécessitent un stockage : omettez `store` ou définissez-le à `true`. Elles rejettent `store: false` et `stream: true`. Pour utiliser des réponses Responses synchrones ou en streaming classiques, omettez `background` ou définissez-le à `false`.
+
+Si la connexion est interrompue avant que vous ne receviez une réponse, réessayez la même requête avec le même `Idempotency-Key`. Choisissez une nouvelle clé pour un nouveau travail.
+
+La clé est facultative, mais son omission fait de chaque envoi une nouvelle requête. Une nouvelle tentative après un résultat réseau incertain peut alors lancer un travail en double. Lorsqu'elle est fournie, la clé doit être non vide et comporter au maximum 256 caractères.
+
+### Vérifier la progression [#check-progress]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
+```
+
+Continuez à vérifier le même identifiant de réponse jusqu'à ce qu'il atteigne un statut final :
+
+| Statut | Que faire |
+| --- | --- |
+| `queued`, `in_progress` | Continuez à vérifier. Si `required_action` est présent, [examinez-le](#review-a-required-action). |
+| `completed`, `failed`, `incomplete`, `cancelled` | Lisez le résultat final ou l'erreur. Ces statuts sont terminaux. |
+
+Le serveur revérifie la clé API ayant lancé la requête ainsi que les autorisations d'accès actuelles. Un identifiant de réponse seul n'accorde pas l'accès pour la lire ou la reprendre.
+
+Pour poursuivre une conversation prise en charge, transmettez l'identifiant renvoyé en tant que `previous_response_id` au lieu de renvoyer l'entrée d'origine.
+
+### Stockage et récupération [#storage-and-recovery]
+
+Une réponse en arrière-plan signale un statut final une fois que le fournisseur a terminé et que l'historique de la conversation est enregistré avec la réponse. Si le stockage est temporairement indisponible, le résultat reste en attente de récupération sans que le fournisseur ne soit de nouveau sollicité.
+
+Lors d'une mise à niveau ou d'un retour arrière progressif, conservez un worker compatible disponible pour terminer les résultats en attente.
+
+Les requêtes synchrones et en streaming ordinaires ont un contrat de stockage différent : si l'enregistrement facultatif échoue, la réponse générée peut tout de même aboutir avec `store: false`. Vérifiez cette valeur renvoyée avant de vous fier à la récupération ou à la poursuite de la conversation.
+
+## Examiner une action requise [#review-a-required-action]
+
+Une réponse publique peut inclure :
+
+```json
+{
+  "status": "in_progress",
+  "required_action": {
+    "type": "librechat_review",
+    "kind": "tool_approval",
+    "action_id": "ACTION_ID",
+    "expires_at": 1800000000,
+    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
+  }
+}
+```
+
+Une réponse `in_progress` peut être en attente de votre action, au lieu d'exécuter le modèle. Vérifiez `required_action` pour connaître la prochaine étape :
+
+- `kind` vaut `tool_approval`, `question` ou `oauth`.
+- `expires_at` est l'heure d'expiration, exprimée en secondes Unix. N'agissez que tant que l'action est encore présente et non expirée.
+- Les détails d'approbation privés et les URL OAuth des fournisseurs sont disponibles via le flux de révision authentifié, plutôt que dans cette réponse publique.
+
+Ouvrez `review_url` dans un navigateur et connectez-vous en tant que propriétaire de la réponse dans le bon locataire. Vous pourrez ensuite inspecter l'appel d'outil en attente, répondre à une question ou poursuivre une connexion OAuth MCP.
+
+Le fait d'avoir accès au même agent ne suffit pas pour approuver la demande de quelqu'un d'autre.
+
+Le cycle de vie du navigateur utilise une authentification par session, et non une clé API d'agent ni un jeton de gestion.
+
+| Méthode | Route | Objectif |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Consulter la vue de révision réservée au propriétaire |
+| `POST` | `/api/agents/responses/{id}/review` | Soumettre la décision d'action en cours |
+| `POST` | `/api/agents/responses/{id}/cancel` | Demander l'arrêt d'une réponse dont l'utilisateur est propriétaire |
+
+Les soumissions de décisions doivent inclure l'`actionId` actuel ainsi que les champs correspondant à cette action :
+
+- **Questions :** utilisez `answer`, ou `answers` indexé par les identités des questions présentées.
+- **Approbations d'outils :** utilisez `decisions` avec le `tool_call_id` exact et une `decision` autorisée (`approve`, `reject`, `edit` ou `respond`). Incluez les arguments modifiés ou le texte de réponse si nécessaire.
+
+Utilisez l'interface de revue fournie pour voir quels choix et périmètres sont disponibles. Une valeur listée dans le schéma de l'API n'accorde pas la permission d'utiliser un périmètre d'approbation indisponible.
+
+Une fois qu'une décision est acceptée, l'API renvoie le code HTTP `202` avec `responseId`, `actionId`, `intentId` et `status` (`queued` ou `settled`). Consultez la page de révision ou la réponse à nouveau pour voir ce qui s'est passé ensuite ; l'acceptation ne signifie pas que l'exécution est terminée.
+
+Si le résultat de la soumission est incertain, ne la soumettez pas à nouveau avec une intention différente et ne réutilisez pas une action obsolète après un conflit. Avant de reprendre, le serveur vérifie à nouveau l'accès à l'agent, au modèle, aux outils, au projet et aux fichiers, ainsi que le contexte d'exécution enregistré.
+
+## Limites de récupération OAuth [#oauth-recovery-limits]
+
+Terminez la connexion OAuth MCP via le flux du fournisseur fourni. L'invite reste accessible uniquement à son propriétaire jusqu'à sa date limite. Une décision d'approbation ne peut pas remplacer le callback OAuth du fournisseur.
+
+Une connexion réussie peut poursuivre la requête en attente pendant que le gestionnaire de connexion de cette requête est toujours actif.
+
+### Si le serveur redémarre pendant la connexion [#if-the-server-restarts-during-sign-in]
+
+Une requête en attente de connexion peut ne pas reprendre après un redémarrage du serveur, même si son invite est toujours visible. Les gestionnaires de connexion OAuth sont conservés en mémoire ; les points de contrôle durables des questions et des approbations d'outils utilisent un mécanisme différent.
+
+Si l'état d'exécution sauvegardé est absent ou ne correspond plus, la réponse conserve un statut non définitif, inclut `recovery: "execution_state_unavailable"` et supprime les invites d'action obsolètes. La demande n'a pas été confirmée comme terminée ou annulée, et le travail n'est pas rejoué.
+
+La connexion peut enregistrer vos identifiants sans reprendre la demande initiale. Avant de réessayer :
+
+1. Vérifiez la demande d'origine ainsi que tous les résultats externes, comme une action d'outil qui a pu déjà se terminer.
+2. Si l'état d'exécution reste inconnu, demandez à un administrateur de réconcilier l'exécution en attente avant de la supprimer.
+3. Évitez de réutiliser une ancienne URL d'autorisation et ne supposez pas que la connexion a relancé le modèle.
+
+Consultez [Authentification MCP](/docs/features/mcp#sign-in-with-oauth) pour le flux de connexion.
+
+## Arrêt et récupération [#stop-and-recovery]
+
+Les clients utilisant une clé API peuvent demander l'annulation via `POST /api/agents/v1/responses/{id}/cancel`. Les propriétaires peuvent utiliser **Stop** dans l'interface de révision. Les deux méthodes agissent sur la même réponse durable ; aucune ne démarre une exécution de remplacement.
+
+Après avoir demandé l'arrêt, continuez à vérifier jusqu'à ce que la réponse indique `cancelled` ou un autre statut final. Il peut s'écouler un certain temps avant que le fournisseur ne s'arrête, que les points de contrôle soient nettoyés et que le statut final soit enregistré.
+
+Les actions d'outils terminées ne seront pas annulées. Vérifiez leurs résultats avant de répéter un travail, même si la réponse a été annulée.
+
+Les clés source révoquées, les liaisons canal/compte modifiées, l'autorité manquante, les identités de point de contrôle obsolètes et les cibles de code privilégiées modifiées échouent en mode sécurisé (fail closed). Les pannes temporaires de stockage peuvent retarder la publication finale et le nettoyage ; ne supprimez pas de force la preuve d'exécution et ne rejouez pas manuellement les outils pour modifier le statut.

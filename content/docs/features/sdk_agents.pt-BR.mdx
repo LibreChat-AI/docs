@@ -1,0 +1,96 @@
+---
+title: Agentes SDK
+icon: Code
+description: >-
+  Registre runtimes SDK confiáveis para Agents salvos do LibreChat, localmente
+  ou em um worker separado.
+---
+
+Os Agentes com SDK são **experimentais**. Eles mantêm uma identidade salva do LibreChat e as verificações normais de acesso a Agentes, mas direcionam a execução para um runtime de SDK registrado, em vez do grafo nativo. Trata-se de uma integração do operador, separada dos [workspaces de Código BYOM](/docs/features/code_interpreter).
+
+## Registrar um Runtime [#register-a-runtime]
+
+Configure `endpoints.agents.sdkRuntimes` no YAML de implantação. Os IDs de registro devem começar com uma letra ou dígito, conter apenas letras, dígitos, pontos, sublinhados e hífens, e ter no máximo 128 caracteres. Cada entrada seleciona um `module` local confiável ou um worker `remote`, nunca ambos. `roles` assume o padrão `['ADMIN']`; os usuários também precisam de acesso ao Agent salvo.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    sdkRuntimes:
+      local-agent:
+        module: './runtimes/my-agent.cjs'
+        roles: ['ADMIN']
+      remote-agent:
+        remote:
+          url: 'wss://runtime.example.com/agents'
+          secret: '${SDK_RUNTIME_SECRET}'
+        roles: ['ADMIN']
+```
+
+`SDK_RUNTIME_SECRET` é um nome de variável de ambiente de exemplo, não uma configuração integrada. Seu valor resolvido deve ter pelo menos 32 caracteres; referências não resolvidas falham de forma segura (fail closed). Use `wss://`; `ws://` sem criptografia é aceito apenas para loopback. As URLs não podem incluir credenciais, strings de consulta (query strings) ou fragmentos. O worker deve autorizar de forma independente a identidade assinada do runtime, do Agent, da execução, do tenant e do usuário.
+
+Módulos locais são código de servidor confiável carregado em relação ao diretório de trabalho do servidor. Eles devem exportar `protocolVersion: 1` e uma fábrica `createRun` compatível. Reinicie após substituir um módulo. Workers remotos são responsáveis por suas próprias credenciais de provedor e pela configuração de modelos. Consulte o [contrato do SDK](https://github.com/LibreChat-AI/LibreChat/blob/main/docs/sdk/agents.md) mantido e os [exemplos de runtime](https://github.com/LibreChat-AI/LibreChat/tree/main/examples/sdk-runtime) para a implementação da fábrica e do servidor.
+
+Os registros são de propriedade da implantação: perfis armazenados de Base, função, grupo e usuário não podem introduzir nem substituir registros de execução em tempo de execução.
+
+## Vincular um Agente Salvo [#bind-a-saved-agent]
+
+Use a [API de Gerenciamento de Agentes](/docs/features/agents_api#agent-management-api) para definir a vinculação em um Agente que o chamador pode editar:
+
+```json
+{
+  "sdk_runtime": { "id": "remote-agent", "protocolVersion": 1 }
+}
+```
+
+O registro da vinculação deve existir e permitir o papel do chamador. Omitir `sdk_runtime` em uma atualização o preserva; enviar `null` o remove. Um Agent vinculado pode então ser selecionado no chat normal. Cadeias nativas e composições de Subagents configuradas que contenham essas vinculações são rejeitadas.
+
+## Limites Remotos [#remote-limits]
+
+Todos os valores numéricos abaixo são inteiros. Os timeouts são em milissegundos e os limites de tamanho são em bytes, em `endpoints.agents.sdkRuntimes.<id>.remote`.
+
+| Chave | Padrão | Intervalo |
+| --- | --- | --- |
+| `connectTimeoutMs` | 10000 | 100–120000 |
+| `rpcTimeoutMs` | 60000 | 100–600000 |
+| `maxRunMs` | 600000 | 1000–86400000 |
+| `maxFrameBytes` | 1048576 | 1024–16777216 |
+| `maxBufferedBytes` | 4194304 | 1024–67108864 |
+| `recovery.maxDisconnectMs` | 15000 | 100–120000 |
+| `recovery.retryDelayMs` | 250 | 10–10000 |
+| `recovery.maxJournalBytes` | 67108864 | 1024–268435456 |
+
+Chamadas de ferramentas do host usam o orçamento `maxRunMs`; chamadas de controle, checkpoint e notificação usam `rpcTimeoutMs`. Os snapshots finais são transferidos em partes ordenadas, limitadas em total por `maxBufferedBytes`; cada quadro individual continua sujeito a `maxFrameBytes`. Um recibo terminal só é aceito após a chegada completa do snapshot.
+
+## Recuperação de Conexão [#connection-recovery]
+
+A recuperação fica desativada quando `remote.recovery` é omitido. Ative `recovery: {}` no host e configure um worker compatível com `createRemoteSdkServer({ recovery: { journal, maxDisconnectMs } })`. A janela de recuperação deve ser menor que `rpcTimeoutMs`.
+
+A recuperação se reconecta à mesma execução após uma interrupção de transporte. Uma execução ativa requer o mesmo processo de worker; a reinicialização de um worker pode reproduzir um resultado terminal confirmado, mas não reinicia um grafo em andamento. A adoção por processo hospedeiro e a migração ao vivo entre workers não são suportadas.
+
+Tentativas de reconexão que falham não interrompem nem liberam a execução existente. Isso inclui um socket que é fechado antes de a atualização para WebSocket ser concluída; uma reconexão autorizada posteriormente ainda pode recuperar a execução dentro da janela de recuperação configurada. Isso não é permissão para reiniciar o grafo nem para estender o prazo de recuperação.
+
+Para um pool de workers, atribua a cada worker um `ownerId` de recuperação estável e configure `remote.recovery.routes` no host como uma lista de permissões que mapeia IDs de proprietário para URLs `wss://` diretas. O tráfego inicial pode usar uma URL do pool, mas as reconexões são direcionadas ao proprietário da sessão autenticada. Cada rota deve identificar um único worker, e não outro pool balanceado; identidades ausentes ou incompatíveis falham de forma fechada. Implantações com um único worker podem omitir ambas as configurações. O launcher de exemplo lê `SDK_RUNTIME_OWNER_ID`; esta é uma variável de integração de exemplo, e não um requisito interno do LibreChat.
+
+Diários do worker podem reter dados sensíveis após a confirmação. Os operadores devem configurar a retenção e a segurança/durabilidade do Redis e purgar os diários com `journal.purge({ sessionId, scope })` quando apropriado. A exclusão de conta ou de conversa no LibreChat não purga automaticamente o diário de um worker. Os valores de retenção de exemplo não são padrões da biblioteca.
+
+## Ferramentas do Host e Compatibilidade [#host-tools-and-compatibility]
+
+Use versões compatíveis do host e da ponte de worker: toda execução remota exige a capacidade de transporte 2, e as ferramentas do host exigem adicionalmente `hostTools: 2` e suporte compatível do SDK 4.2.4+. Versões incompatíveis são rejeitadas antes de construir um grafo de worker; o `protocolVersion` do Agent salvo permanece 1. A factory deve instalar `input.hostTools.toolDefinitions` e preservar os handlers de execução fornecidos. As chamadas retornam pelo caminho de ferramentas autorizado do host, mantendo credenciais e configurações localmente e preservando os controles de aprovação aplicáveis. Referências de ferramentas não vinculadas, identidades alteradas e sujeitos de execução de Agents filhos são rejeitados. Ferramentas de função executadas pelo chamador não são suportadas remotamente.
+
+O stop é cooperativo. O cancelamento da invocação chega ao host imediatamente, mas a posse da execução permanece retida até que a limpeza assíncrona real do handler seja concluída. Código de ferramenta não cooperativo não pode ser interrompido à força nem relatado de forma verdadeira como concluído. As atualizações de sessão são concluídas antes de uma resposta da ferramenta, desde que a conexão e o prazo ainda permitam a entrega.
+
+As aprovações exigem um checkpointer do host fornecido; checkpoints duráveis no Mongo são necessários para a continuação após reinicializações. As configurações de modelo do construtor, arquivos/artefatos, direcionamento (steering), faturamento e rastreamento não são herdados automaticamente por um runtime personalizado. O despacho remoto de Agente Salvo ainda rejeita a proteção ativa de conteúdo/PII vinculada ao modelo; o adaptador programático de texto do provedor abaixo não remove essa proteção. Revise a matriz de compatibilidade do SDK antes de usar um recurso nativo de Agent com um runtime personalizado.
+
+## Proteção de Texto do Provedor de Host [#host-provider-text-protection]
+
+Integrações programáticas podem passar `hostServices.providerText` para `createRemoteSdkRun`, usando o binding retornado por `createHostProviderTextService` de `@librechat/agents`. Monte-o a partir de uma identidade autenticada e de uma política confiável do host, com um prazo explícito de inspeção e uma cota compartilhada de `ProviderTextAdmission`, mantida entre execuções e reconexões. Trata-se de uma API de integração do host, e não de uma chave no YAML nem de proteção automática para execuções de Agents salvos.
+
+Ambos o host e o worker exigem o SDK 4.2.7 e a capacidade de bridge `providerText: 1`. A fábrica do worker deve preservar o `config.providerTextProtection` fornecido em seu grafo do SDK; workers incompatíveis ou vinculações de política ausentes falham antes da execução do modelo. O worker armazena em buffer cada tentativa completa de chamada ao modelo para inspeção pelo host, e somente o texto canônico aprovado chega aos eventos normais e ao snapshot terminal. Isso não protege chamadas ao modelo feitas fora do SDK, nem fornece filtragem de entrada/modelo, seleção de modelo pelo builder ou credenciais de provedor do host.
+
+As solicitações de inspeção de candidatos são criptografadas antes de entrar nas filas de transporte e nos diários de recuperação; o host mantém uma chave privada por execução apenas na memória. Os diários retêm o texto cifrado e as chaves públicas, não o texto bruto do candidato nem a chave privada do host. A identidade de execução assinada e o TLS continuam obrigatórios. O texto cifrado ainda exige controles de retenção, exclusão e acesso; a retenção de eventos e checkpoints não relacionados permanece inalterada. A recuperação no mesmo host pode reproduzir uma solicitação ou uma resposta aprovada sem repetir a inspeção, mas a adoção de processo de host continua sem suporte.
+
+Os limites existentes de quadro e de buffer também se aplicam a envelopes criptografados; a sobrecarga de codificação reduz o tamanho candidato que cabe. Tentativas acima do limite falham de forma segura (fail closed). Inspeções canceladas ou com tempo esgotado mantêm as cobranças de admissão e de memória até que o trabalho subjacente seja concluído; as cotas são locais ao processo. Não substitua o objeto de cota para contornar trabalho travado. Consulte o [contrato de integração do SDK](https://github.com/LibreChat-AI/LibreChat/blob/dev/docs/sdk/agents.md#host-provider-text-service) para configuração e limitações de implantação.
+
+## Implantação e Reversão [#rollout-and-rollback]
+
+Atualize todas as réplicas da API antes de registrar bindings. Antes de fazer downgrade para servidores sem suporte a bindings, desative os registros em tempo de execução, limpe os bindings afetados com `sdk_runtime: null` e drene as execuções dependentes. Servidores mais antigos podem, caso contrário, tratar um Agent vinculado como um Agent nativo.

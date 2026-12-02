@@ -1,0 +1,362 @@
+---
+title: Slack-Kanal-Gateway (Beta)
+description: >-
+  Stelle das Slack-Gateway für Organisations-Workspaces oder eine manuell
+  konfigurierte Verbindung bereit.
+icon: MessagesSquare
+---
+
+Führe das Slack-Gateway zusammen mit LibreChat aus, um Agenten mit Slack zu verbinden. Dieser Leitfaden behandelt die Bereitstellung. Sobald das Gateway bereit ist, folge [Agent Channels](/docs/features/agent_channels), um eine Slack-App zu verbinden, einen Agenten zuzuweisen und dein Konto zu verknüpfen.
+
+Wählen Sie einen Einrichtungspfad:
+
+- **Organisations-Arbeitsbereiche:** [ein gemeinsames Gateway betreiben](#organization-workspaces) und anschließend Slack-Apps in LibreChat verwalten.
+- **Manuelle Verbindung:** [einen Gateway mit einer Verbindung verknüpfen](#run-the-slack-gateway).
+
+Verwendest du Helm? Gehe zu [Kubernetes und Helm](#kubernetes-and-helm). Baust du von den Quellen? Siehe [Aus dem Quellcode](#from-source).
+
+<Callout type="warning" title="Beta und Opt-in">
+Verwenden Sie zusammenpassende LibreChat- und Gateway-Releases, die Channels enthalten. Ordinary LibreChat does not need the gateway; enabling Channels requires a transaction-capable database and the indexes described below.
+</Callout>
+
+## Konfiguration und Voraussetzungen [#configuration-and-prerequisites]
+
+Beide Einrichtungswege benötigen Folgendes. Im gemeinsamen Modus bedient ein Gateway mehrere Installationen, während jede Person ihr eigenes Konto und ihre eigenen Tool-Zugangsdaten behält:
+
+- Eine verifizierte, transaktionsfähige Datenbank mit den folgenden Indizes.
+- Rollenberechtigungen zur Nutzung von Agenten und zur Abfrage über Remote-Agenten (API) für Teilnehmer, sowie Agent-Freigabe oder Administratorzugriff für die Einrichtung. Für die Freigabe ist keine Berechtigung zur Bearbeitung des Agenten erforderlich.
+- API-Schlüssel-Authentifizierung für die an das Gateway gebundene Ausführungsberechtigung aktiviert.
+- Ein privates `CHANNEL_SERVICE_TOKEN` mit demselben Wert in der API und im Gateway. Halten Sie es serverseitig geheim. Es dient der Authentifizierung des Gateways und darf weder als Browser-Token noch als allgemeiner Agent-API-Schlüssel verwendet werden.
+- Eine vertrauenswürdige `DOMAIN_CLIENT` für Konto-Verknüpfungs- und Eigentümerprüfungs-URLs. Organisationsarbeitsbereiche erfordern außerdem die im Folgenden beschriebenen öffentlichen HTTPS-Adressen.
+
+Das Verknüpfen eines Kontos gewährt dem Agenten keinen Zugriff, keine neuen Werkzeuge und keinen Offline-Zugriff auf verbundene Dienste. Informationen zu Richtlinienlimits und Standardwerten finden Sie in der [Referenz zur Kanalkonfiguration](/docs/configuration/librechat_yaml/object_structure/agents#channels).
+
+### Datenbankanforderung [#database-requirement]
+
+Überprüfen Sie Ihre Datenbank, bevor Sie Channels aktivieren. Durable Channels und gespeicherte Hintergrund-Responses benötigen sowohl **Transaktionen** als auch die erforderlichen Indizes, einschließlich **partieller Indizes**.
+
+| Datenbank | Was das für die Einrichtung bedeutet |
+| --- | --- |
+| MongoDB-Replikatsatz oder eine andere verifizierte, transaktionsfähige Bereitstellung | Prüfen Sie, dass die erforderlichen Indizes ebenfalls unterstützt werden. |
+| Eigenständiges MongoDB oder FerretDB 2.7 | Kann LibreChat ohne dieses dauerhafte Feature ausführen. Für Channels und gespeicherte Hintergrund-Responses ist eine andere Datenbankeinrichtung erforderlich. |
+| Amazon DocumentDB 4.0 | [Partielle Indizes werden nicht unterstützt](https://docs.aws.amazon.com/documentdb/latest/devguide/indexes-single-field.html), daher kann dieses Gateway nicht ausgeführt werden. |
+
+Andere MongoDB-kompatible Engines müssen vor der Verwendung auf Kompatibilität geprüft werden. Nicht unterstützte Kanal-Schreibvorgänge geben `transactions_unavailable` zurück, und der Agent Builder erklärt die Anforderung an die Einrichtung. Transaktionale Lesevorgänge verwenden den Primärknoten, auch wenn Ihre Verbindung normalerweise Sekundärlesevorgänge bevorzugt.
+
+## Organisations-Arbeitsbereiche [#organization-workspaces]
+
+Verwende diesen Modus für organisationseigene Slack-Apps, die in LibreChat verwaltet werden. Ein Betreiber stellt ein einziges gemeinsames Gateway bereit; Organisationsadministratoren registrieren anschließend Apps und installieren Workspaces über [Kontoeinstellungen](/docs/features/agent_channels#organization-workspaces). Jede App unterstützt genau einen aktiven Workspace. Es werden kein separater Gateway-Prozess pro Workspace und kein Bereitstellungsgeheimnis pro Workspace benötigt.
+
+### Einmalige Einrichtung durch den Betreiber [#one-time-operator-setup]
+
+<Steps>
+<Step>
+
+**Datenbank und Dienst-Token vorbereiten.** Erfülle die [Voraussetzungen](#configuration-and-prerequisites), einschließlich einer transaktionsfähigen MongoDB. Generiere ein privates Dienst-Token mit `openssl rand -hex 32` und verwende denselben Wert in der API und im Gateway.
+
+</Step>
+<Step>
+
+**Öffentliche Adressen festlegen.** Konfigurieren Sie in der `.env`-Datei die öffentlichen HTTPS-Werte `DOMAIN_SERVER` und `DOMAIN_CLIENT` und ersetzen Sie dabei die localhost-Standardwerte. Beide Angaben sind erforderlich. Falls vorhanden, fügen Sie den Basispfad der Anwendung hinzu und entfernen Sie alle umgebenden Leerzeichen.
+
+Falls Callbacks einen separaten öffentlichen Ursprung verwenden, setze `SLACK_GATEWAY_URL` auf diesen. Andernfalls verwenden Callbacks `DOMAIN_SERVER`. Die Opt-in-Option für gemeinsame Bereitstellungen lehnt lokale Adressen ab.
+
+</Step>
+<Step>
+
+**Slack-Callbacks an das Gateway weiterleiten.** Leite `/slack/events/` und `/slack/interactions/` einschließlich ihrer Organisations-/App-Suffixe weiter. Wenn Callbacks `DOMAIN_SERVER` verwenden, leite diese Pfade auf dem Anwendungs-Origin ebenfalls an das Gateway weiter.
+
+Der Gateway-Container lauscht auf Port 8080. Das gemeinsame Compose-Overlay veröffentlicht ihn unter `127.0.0.1:3081` für einen HTTPS-Proxy auf Host-Ebene.
+
+Leite die Anwendung und den OAuth-Callback an LibreChat weiter. Halte Gateway-Health und Metriken privat. Dieser Bereitstellungsschritt erfordert keinen Zugriff auf das Slack-Dashboard und keine App-Zugangsdaten.
+
+</Step>
+</Steps>
+
+Für Docker Compose mit einem separaten Gateway-Origin fügen Sie diese Werte in Ihre `.env`-Datei ein. Halten Sie die Datei aus der Versionskontrolle heraus:
+
+```dotenv filename=".env"
+SLACK_GATEWAY_URL=https://slack.example.com
+CHANNEL_SERVICE_TOKEN=<private random token, at least 32 characters>
+DOMAIN_SERVER=https://chat.example.com
+DOMAIN_CLIENT=https://chat.example.com
+LIBRECHAT_IMAGE_TAG=<published release containing organization workspaces>
+```
+
+<Callout type="warning" title="Hast du schon MongoDB-Daten?">
+Der folgende Befehl enthält das Replica-Overlay für eine neue lokale Datenbank. Lies [Vorhandene lokale Daten](#existing-local-data), bevor du eine bestehende Installation umstellst. Für eine verifizierte externe Datenbank lässt du dieses Overlay weg und hinterlegst stattdessen deine übliche Verbindungskonfiguration.
+</Callout>
+
+Mit vorbereiteten `.env` und `librechat.yaml` starten Sie die versionsgleiche Anwendung und das gemeinsame Gateway:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+  -f docker-compose.slack-workspaces.yml -f docker-compose.mongo-replica.yml \
+  --profile channels up -d api meilisearch channel-gateway
+```
+
+Verwenden Sie für die nachfolgenden Befehle dasselbe Compose-Projekt und dieselben Dateien.
+
+Du musst noch deinen HTTPS-Proxy und das vertrauenswürdige Zertifikat konfigurieren. Ein Proxy auf Host-Ebene leitet die beiden Slack-Pfade an `http://127.0.0.1:3081` weiter und behält dabei die Organisations- und App-Suffixe bei. Setze `CHANNEL_GATEWAY_PORT` in `.env`, um diesen Loopback-Port zu ändern. Ein Proxy im selben Compose-Netzwerk kann stattdessen an `http://channel-gateway:8080` weiterleiten.
+
+Das gemeinsame Overlay stellt `SLACK_WORKSPACES_ENABLED=true` bereit, wodurch Webhook-Kanäle, die gemeinsame App-Installation und gespeicherte Hintergrundantworten aktiviert werden, während nicht zugehörige YAML-Richtlinien, Limits und explizite API-Authentifizierungseinstellungen erhalten bleiben. Slack-App-Anmeldedaten werden von Organisationsadministratoren über die Benutzeroberfläche eingegeben und verschlüsselt gespeichert; sie sind weder Umgebungsvariablen der Bereitstellung noch YAML-Felder. Ist das Flag nicht gesetzt oder auf false gesetzt, steuert weiterhin YAML die Funktion. Die Auswahl der gemeinsamen Einrichtung ändert den Kanaltransport der Bereitstellung auf Webhook; bestehende gebundene Verbindungen müssen eine passende Webhook-Konfiguration verwenden. Bei Verwendung der manuellen Einrichtung bleibt Socket Mode im manuellen Modus verfügbar.
+
+Im gemeinsamen Modus sind kein `CHANNEL_ID`, kein `CHANNEL_TENANT_ID` und kein app-weites `SLACK_APP_TOKEN` erforderlich. Das Gateway erhält sein Dienst-Token und seine private Laufzeitrichtlinie; die Client-Zugangsdaten der App verbleiben in LibreChat, und installierte Bot-Token werden in der Datenbank verschlüsselt gespeichert. Für einen noch nicht veröffentlichten Quellcode-Checkout fügen Sie bei jedem Befehl `docker-compose.channels-build.yml` nach `docker-compose.channels.yml` hinzu und verwenden `up -d --build` anstelle eines Release-Images, das noch nicht veröffentlicht wurde.
+
+Bevor Sie Slack verbinden, [prüfen Sie die Gateway-Bereitschaft](#verify-the-gateway). Fahren Sie anschließend mit der [App-Registrierung](/docs/features/agent_channels#organization-workspaces) fort.
+
+## Den Slack-Gateway ausführen [#run-the-slack-gateway]
+
+Verwenden Sie diese manuelle Einrichtung für einen Mandanten und eine Verbindung. Aktivieren Sie zuerst Channels und Background Responses in `librechat.yaml`; beide sind standardmäßig auf `false` gesetzt:
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+    channels:
+      enabled: true
+      transport: socket_mode
+```
+
+Die Option `transport` akzeptiert `socket_mode` (Standard) oder `webhook`. Manuelle Verbindungen erzeugen ein passendes Slack-Manifest; Organisations-Workspaces verwenden das [oben beschriebene Webhook-Setup](#organization-workspaces). Die Auswahl eines Transports stellt keinen Empfänger bereit. Webhook-Manifeste erfordern eine HTTPS-`gatewayUrl` ohne Zugangsdaten, ohne Query und ohne Fragment. Das Gateway lädt diese Richtlinie von LibreChat, bevor es den Eingangskanal auswählt. `SLACK_TRANSPORT` ist eine optionale Bereitstellungsbehauptung; wenn angegeben, muss sie mit dem vom Server ausgewählten Modus übereinstimmen. Fehlende oder nicht unterstützte Gateway-Richtlinien verhindern den Start.
+
+Erstellen und aktivieren Sie die [manuelle Slack-Verbindung](/docs/features/agent_channels#set-up-a-manual-slack-app-connection), bevor Sie das zugehörige Gateway starten. Die Verbindungs-ID wird unten benötigt. Für eine Container-Bereitstellung springen Sie zu [Docker Compose](#docker-compose); ein Quellprozess erfordert Node.js 24+.
+
+### Aus dem Quellcode [#from-source]
+
+Das Gateway verwendet die offiziellen Node-SDKs von Slack und ruft LibreChat über HTTP auf. Es stellt keine direkte Verbindung zu MongoDB her. Im Shared-Modus funktioniert derselbe Quellcode-Einstiegspunkt auch ohne die gebundenen Tenant- bzw. Verbindungs-IDs oder das App-Level-Token; stattdessen geben Sie die interne API-URL und das Service-Token an.
+
+Aus einem LibreChat-Quellcode-Checkout, der `packages/channel-gateway` enthält:
+
+```sh
+npm ci
+npm run build:packages
+npm run build --workspace @librechat/channel-gateway
+node --env-file=/secure/channel-gateway.env packages/channel-gateway/dist/main.cjs
+```
+
+`npm run backend:dev` startet nur LibreChat; das Gateway wird dadurch nicht gestartet. Baue die Anwendung mit dem üblichen Entwicklungs-Setup von LibreChat und starte das Gateway separat. Wenn du die `.env` der Anwendung wiederverwendest, setze den Gateway-Port explizit: `PORT=8080 node --env-file=.env packages/channel-gateway/dist/main.cjs`. So wird verhindert, dass das Gateway an den Port der Anwendung gebunden wird.
+
+Stelle die Umgebungsdatei über deinen üblichen Prozess zur Verwaltung von Geheimnissen bereit. Committe sie nicht. Eine Socket-Mode-Konfiguration sieht so aus:
+
+```dotenv filename="channel-gateway.env"
+LIBRECHAT_INTERNAL_URL=http://127.0.0.1:3080
+CHANNEL_SERVICE_TOKEN=<same server-side token configured in LibreChat>
+CHANNEL_TENANT_ID=_
+CHANNEL_ID=<connection ID from the Agent builder>
+SLACK_TRANSPORT=socket_mode
+SLACK_APP_TOKEN=<app-level token with connections:write>
+```
+
+`LIBRECHAT_INTERNAL_URL` muss vom Gateway-Prozess erreichbar sein. Zum Beispiel bezieht sich `127.0.0.1` auf den eigenen Container des Gateways, wenn dieser innerhalb eines Containers läuft. Verwenden Sie für eine Multi-Tenant-Bereitstellung die exakte Tenant-ID; verwenden Sie `_` nur für eine Single-Tenant-Bereitstellung ohne Tenant-ID. Das Gateway bezieht das Bot-Token und das Signing-Secret aus dem authentifizierten Verbindungspaket von LibreChat, sodass diese Werte keine separaten Umgebungsvariablen des Gateways benötigen.
+
+Für den Socket Mode aktivieren Sie den Socket Mode für dieselbe Slack-App und erstellen ein App-Level-Token mit `connections:write`. Bewahren Sie dieses Token ausschließlich in der geheimen Konfiguration des Gateways auf. Eine öffentliche Callback-URL ist nicht erforderlich, das Gateway benötigt jedoch ausgehenden Zugriff auf Slack und LibreChat.
+
+Für Webhooks setzen Sie stattdessen `SLACK_TRANSPORT=webhook` und lassen `SLACK_APP_TOKEN` weg. Stellen Sie das Gateway hinter HTTPS und setzen Sie diese Slack-Request-URLs, wobei Sie die Platzhalter durch die konfigurierten, URL-kodierten IDs ersetzen:
+
+```text
+Events:       https://gateway.example.com/slack/events/<tenantId>/<channelId>
+Interactivity: https://gateway.example.com/slack/interactions/<tenantId>/<channelId>
+```
+
+Der Webhook-Empfänger überprüft Slack-Signaturen anhand des Signing Secret der Verbindung. Halte die Channel-Service-Routen von LibreChat nur für vertrauenswürdige Integrationen zugänglich. Stelle ausschließlich die erforderlichen Slack-Callback-Pfade öffentlich bereit; Health- und Metrics-Endpunkte bleiben in einem internen Netzwerk.
+
+### Docker Compose [#docker-compose]
+
+Das optionale Overlay `docker-compose.channels.yml` lädt versionsabgestimmte LibreChat- und Gateway-Images. Setzen Sie `LIBRECHAT_IMAGE_TAG` in `.env` auf den Release-Tag, den Sie installieren (einschließlich `-rcN` für einen Release-Kandidaten); beide Images verwenden denselben Tag. Wenn der Wert fehlt, verwenden beide das neueste stabile Release. Images werden für Linux AMD64 und ARM64 veröffentlicht, sobald das entsprechende LibreChat-Release veröffentlicht wird. Ein Tag, der älter ist als Agent Channels, enthält kein Gateway-Image. Das separate Overlay `docker-compose.mongo-replica.yml` initialisiert einen einzelnen lokalen MongoDB-Replica-Set-Member und wartet auf einen beschreibbaren Primary, bevor die Anwendung startet. Das Gateway wartet auf den Health-Status der Anwendung und authentifiziert anschließend seine Channel-Bindung sowie den ausgewählten Slack-Transport. Keiner der beiden Dienste wird automatisch zum Standard-Stack hinzugefügt.
+
+Für eine **neue lokale Datenbank** führen Sie diese Befehle im Stammverzeichnis des LibreChat-Repositorys aus:
+
+1. Bereite `.env` und `librechat.yaml` mit dem normalen LibreChat-Setup und der oben genannten Kanal-Richtlinie vor. Setze `LIBRECHAT_IMAGE_TAG` auf die veröffentlichte LibreChat-Version, die Channels enthält. Erzeuge ein privates Service-Token mit `openssl rand -hex 32` und setze `CHANNEL_SERVICE_TOKEN` in `.env`. Verwende bei den nachfolgenden Befehlen dieselben Compose-Dateien und denselben Projektnamen.
+2. Ziehe die Anwendung und ihre Abhängigkeiten und starte sie:
+
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml up -d --pull always api meilisearch
+   ```
+
+3. Melde dich an, speichere einen Agenten und [richte seinen Slack-Kanal ein](/docs/features/agent_channels#set-up-a-manual-slack-app-connection). Gib den Bot-Token im Agent-Builder ein. Setze `CHANNEL_ID` in `.env` auf die daraus resultierende Verbindungs-ID. `CHANNEL_TENANT_ID` hat für eine gewöhnliche OSS-Installation den Standardwert `_`; für eine mandantenbezogene Installation gib die tatsächliche Mandanten-ID an. Für den Socket Mode setze außerdem `SLACK_APP_TOKEN` auf das passende App-Level-Token mit `connections:write`.
+4. Starte das Gateway:
+
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml --profile channels up -d --pull always channel-gateway
+   ```
+
+5. Bereitschaft prüfen und Startfehler:
+
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml --profile channels ps -a
+   docker compose -f docker-compose.yml -f docker-compose.channels.yml \
+     -f docker-compose.mongo-replica.yml --profile channels logs --tail=100 api mongodb-init channel-gateway
+   ```
+
+`mongodb-init` mit dem Status 0 zu beenden ist erwartet. Prüfe, ob die Anwendung und das Gateway laufen und fehlerfrei sind. Fehlende Service-/App-Bindungen verhindern den Start des Gateways.
+
+Die Aktivierung überprüft Ihre Slack-Anmeldedaten. Prüfen Sie außerdem die Bereitschaft des Gateways, [verknüpfen Sie dann Ihr Konto](/docs/features/agent_channels#account-linking) und senden Sie dem Bot eine neue Anfrage, um die Verbindung zu testen.
+
+Das Overlay setzt `LIBRECHAT_INTERNAL_URL` auf `http://api:${PORT:-3080}` im Compose-Netzwerk. Das Gateway lauscht auf dem Container-Port `8080`, ohne veröffentlichte Host-Ports. Socket Mode benötigt keinen eingehenden Port; Webhooks benötigen einen HTTPS-Reverse-Proxy, der die erforderlichen Callback-Pfade an `channel-gateway:8080` weiterleitet. Das Gateway läuft als Nicht-Root-Benutzer mit einem schreibgeschützten Dateisystem und ohne Linux-Capabilities.
+
+Für eine bestehende externe Datenbank mit Transaktionsunterstützung lassen Sie das lokale MongoDB-Replica-Overlay weg und stellen die Anwendungsverbindung über Ihr übliches Compose-Override bereit. Die Basis-Compose-Datei setzt die Variable `MONGO_URI` des API-Dienstes, daher reicht es nicht aus, nur die `.env`-Datei zu ändern, um diesen Eintrag der Dienstumgebung zu ersetzen. Führen Sie den lokalen Initialisierer niemals gegen eine externe Datenbank aus.
+
+Eine separate Gateway-Umgebungsdatei kann über `--env-file .env --env-file /secure/channel-gateway.env` bereitgestellt werden. Halte `CHANNEL_SERVICE_TOKEN` in der eigenen `.env` von LibreChat identisch; die Compose-Substitution aktualisiert die in die Anwendung eingebundene Datei nicht.
+
+Für Entwicklungszwecke oder einen nicht veröffentlichten Checkout füge `-f docker-compose.channels-build.yml` unmittelbar nach `-f docker-compose.channels.yml` bei **jedem** Compose-Befehl hinzu. Dadurch werden beide Dienste explizit aus dem Checkout gebaut, anstatt Release-Images zu verwenden. Verwende auf diesem Pfad `up -d --build` anstelle von `up -d --pull always`. Der normale Release-Pfad erfordert keine lokale Node.js-Installation und keinen Image-Build.
+
+Um nur das Gateway-Image zu erstellen, verwende das Repository-Stammverzeichnis als Build-Kontext:
+
+```sh
+docker build -f packages/channel-gateway/Dockerfile \
+  -t librechat-channel-gateway:local .
+```
+
+#### Vorhandene lokale Daten [#existing-local-data]
+
+Sichern Sie die Datenbank, stoppen Sie LibreChat sowie alle Gateways und Worker, die in sie schreiben, und stoppen Sie dann die Datenbank, bevor Sie das Replica-Overlay anwenden. Behalten Sie das bestehende Verzeichnis `data-node` bei; löschen Sie es nicht und entfernen Sie auch nicht dessen Volume. Starten Sie mit demselben Datenverzeichnis und den oben genannten Overlays. Die Initialisierung erhält vorhandene Dokumente und initialisiert lediglich ein nicht konfiguriertes lokales `rs0`-Mitglied unter `mongodb:27017`. Eine abweichende Replica-Konfiguration wird abgelehnt, statt sie stillschweigend neu zu konfigurieren. Prüfen Sie vorhandene Benutzer und Verläufe, bevor Sie das Gateway aktivieren, und behalten Sie das Overlay bei künftigen Neustarts bei.
+
+Ein einzelner lokaler Replica-Set-Member ermöglicht Transaktionen, bietet jedoch keine Hochverfügbarkeit. Das Overlay übernimmt die Authentifizierungs- und Netzwerkeinstellungen der Basis-Entwicklungs-Compose-Konfiguration; es ist kein Produktionsrezept für ein Replica-Set. Für authentifizierte, Multi-Member- oder Produktionsbereitstellungen verwenden Sie die [MongoDB-Umwandlungsanleitung](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/) sowie die Backup- und Sicherheitspraktiken Ihrer Bereitstellung.
+
+### Gateway-Einstellungen [#gateway-settings]
+
+| Umgebungsvariable | Standardwert | Zweck |
+| --- | --- | --- |
+| `PORT` | `8080` | HTTP-Port des Gateways |
+| `LISTEN_HOST` | `0.0.0.0` | Listen-Adresse; für einen rein lokalen Prozess auf Loopback setzen |
+| `LIBRECHAT_INTERNAL_URL` | `http://localhost:3080` | Ursprung (Origin) des LibreChat-Dienstes |
+| `CHANNEL_SERVICE_TOKEN` | Erforderlich | Gemeinsames serverseitiges Token für die Dienstgrenze |
+| `CHANNEL_TENANT_ID` | Im manuellen Modus erforderlich | Exakter Tenant der Verbindung; `_` für Single-Tenant-Deployments |
+| `CHANNEL_ID` | Im manuellen Modus erforderlich | Verbindungs-ID, nicht die Slack-Kanal-ID oder die Agent-ID |
+| `SLACK_TRANSPORT` | Serverrichtlinie | Optionale Zusicherung: `webhook` oder `socket_mode`; muss mit der Serverrichtlinie übereinstimmen |
+| `SLACK_APP_TOKEN` | Erforderlich für Socket Mode | App-Level-Token für dieselbe Slack-App |
+| `APP_TITLE` | `LibreChat` | Anwendungsname in den Beschriftungen der Browser-Review-Schaltflächen, z. B. „In LibreChat öffnen“ |
+| `API_CALL_TIMEOUT_MS` | `10000` | Timeout für einzelne Dienst- und Slack-API-Aufrufe |
+| `AGENT_INVOKE_TIMEOUT_MS` | `120000` | Timeout für die initiale Übermittlung der Hintergrund-Response, nicht für den gesamten Agent-Lauf |
+
+`SLACK_API_BASE_URL` ist standardmäßig auf `https://slack.com/api/` gesetzt; belassen Sie den Wert außerhalb kontrollierter Tests unverändert. Ingress-Modus, native Sitzungen, Lebenszyklus-Reaktionen, Signaturtoleranz und Verbindungswiederholungs-Takt werden aus `endpoints.agents.channels` in `librechat.yaml` bezogen, nicht aus Prozess-Feature-Flags. Die akteursgebundene dauerhafte Ausführung kann nicht deaktiviert werden.
+
+## Gateway überprüfen [#verify-the-gateway]
+
+Prüfen Sie die Bereitschaft, bevor Sie mit der Slack-Einrichtung fortfahren. Das Gateway stellt diese internen Endpoints bereit:
+
+| Endpoint | Was geprüft wird |
+| --- | --- |
+| `/livez` | Der HTTP-Prozess läuft. |
+| `/readyz`, `/healthz` | Bereitschaft für Start und Transport. |
+| `/metrics` | Prometheus-Metriken. |
+
+Halten Sie diese Routen privat. Verwenden Sie für Bereitschaftsprüfungen (Readiness Checks) und Logs dieselbe Deployment-Konfiguration, die Sie zum Starten des Gateways verwendet haben. Für gemeinsames Compose binden Sie `docker-compose.slack-workspaces.yml` sowie alle Datenbank- und Build-Overlays ebenfalls ein.
+
+Wenn der Ingress-Modus oder die Socket-App-Bindung nicht übereinstimmt, meldet das Gateway den Status „nicht bereit“. Starten Sie die Gateway-Replikate neu, nachdem Sie den Ingress-Modus oder die Socket-App-Identität geändert haben.
+
+Die Aktivierung überprüft Ihre Slack-Zugangsdaten. Um die vollständige Verbindung zu testen, [verknüpfen Sie Ihr Konto](/docs/features/agent_channels#account-linking) und senden Sie anschließend dem Bot eine neue Anfrage.
+
+Wenn Gateway-Anfragen an LibreChat mit `401` antworten, prüfen Sie, ob beide Prozesse denselben `CHANNEL_SERVICE_TOKEN` verwenden und ob `LIBRECHAT_INTERNAL_URL` die vorgesehene Instanz erreicht. Dies ist getrennt von der Verifizierung der Slack-Callback-Signatur.
+
+Um das optionale Gateway zu stoppen, verwenden Sie dasselbe Compose-Projekt und dieselbe Dateiliste mit `stop channel-gateway`, oder deaktivieren Sie `channelGateway.enabled` in Helm und entfernen Sie die gemeinsame API-Freigabe. Behalten Sie die Datenbankkonfiguration bei: Zum Stoppen des Gateways ist es nicht erforderlich, dessen Daten zu konvertieren oder zu entfernen.
+
+### Native Agent UI und endgültige Antworten [#native-agent-ui-and-final-replies]
+
+Standardmäßig zeigt Slack während der Ausführung des Agenten eine Statusnachricht mit den Schaltflächen **Stop** und bei Bedarf **Review** an. Die endgültige Antwort wird nach der Generierung gepostet.
+
+Antworten können Code, Tabellen, Links, Dateianhänge sowie Zeit- und Kostendetails enthalten, sofern verfügbar. Fehlende Kosten werden nicht geschätzt.
+
+Um Slacks native Agent-Sitzungen zu aktivieren, aktiviere den Agent-Modus in der Slack-App, füge den Bot-Scope `assistant:write` hinzu und prüfe, ob `agent_session_stopped` abonniert ist. Füge dieses Ereignis hinzu, falls es fehlt; das generierte manuelle Manifest enthält es bereits, während das [grundlegende Organisations-Setup](/docs/features/agent_channels#register-an-organizations-slack-app) es nicht enthält. Installiere die App anschließend neu und setze dann `endpoints.agents.channels.nativeSessions: true` in `librechat.yaml`. Ohne die erforderlichen Berechtigungen oder das Stop-Abonnement greift das Gateway auf dauerhafte Fortschrittssteuerungen zurück. Für die App-Konfiguration siehe [Slack Agent-Sitzungen](https://docs.slack.dev/ai/agent-sessions/).
+
+Native-Sitzungen zeigen den Status „wird verarbeitet“ oder „wartet auf Eingabe“ an und kehren zu „aktiv“ zurück, sobald der Durchlauf abgeschlossen ist. Abgeschlossene Antworten können Schaltflächen für „Hilfreich“/„Nicht hilfreich“ enthalten. Optionale Lebenszyklus-Reaktionen werden über `endpoints.agents.channels.lifecycleReactions: true` aktiviert, sind getrennt von Native-Sitzungen und erfordern die Reaktionsberechtigungen, die bereits in den grundlegenden Bot-Scopes aufgeführt sind. Weder eine Bestätigung noch eine Reaktion belegt, dass ein Tool abgeschlossen wurde. Mit „Stop“ wird die Abbrechung der autorisierten Arbeit des Absenders angefordert, nicht die Abbrechung des Durchlaufs eines anderen Teilnehmers.
+
+## Kubernetes und Helm [#kubernetes-and-helm]
+
+Das LibreChat-Helm-Chart unterstützt gemeinsam genutzte Arbeitsbereiche und manuelle Verbindungen. Beide erfordern eine transaktionsfähige Datenbank; die standardmäßige eigenständige Datenbank kann keine Channels ausführen. Informationen zur Umgebung, zu Zugangsdaten und zur Datenbankeinrichtung der Anwendung finden Sie unter [Helm-Konfiguration](/docs/local/helm_chart).
+
+Die Aktivierung des Gateways erfordert einen expliziten `image.tag`, der eine veröffentlichte LibreChat-Version mit Channels auswählt; das Chart verweigert, stillschweigend den älteren Standardwert der Anwendungsversion zu verwenden. Der Gateway-Image-Tag entspricht standardmäßig derselben ausgewählten Version. Frühere Versionen besitzen kein Gateway-Image. Für bewusste Image-Überschreibungen steht ein benutzerdefinierter `channelGateway.image.tag` zur Verfügung.
+
+### Bereitstellung eines gemeinsam genutzten Arbeitsbereichs [#shared-workspace-deployment]
+
+Wählen Sie ein Release aus, das Organisations-Workspaces enthält, und stellen Sie ein vorhandenes Secret mit `CHANNEL_SERVICE_TOKEN` bereit. Das Service-Token wird mit LibreChat geteilt. In diesem Secret gehören keine Slack-App-Anmeldedaten: Organisationsadministratoren registrieren ihre Apps nach der Bereitstellung in der Benutzeroberfläche. Vorhandene explizite API-Umgebungseinträge haben Vorrang vor der generierten Service-Token-Referenz.
+
+Das folgende Beispiel wählt ein Replica-Set für eine **neu bereitgestellte, mitgelieferte MongoDB** aus. Bei einer bestehenden eigenständigen Datenbank müssen Sie die Datenmigration vor einer Änderung der Topologie planen und abschließen; ein Helm-Wert migriert keine vorhandenen Daten. Bei einer externen, transaktionsfähigen Datenbank stellen Sie die Verbindung über Ihre übliche Anwendungskonfiguration bereit und deaktivieren die ungenutzte mitgelieferte Datenbank mit `mongodb.enabled: false`. Der Shared-Modus verweigert das Rendern, wenn LibreChat eine mitgelieferte eigenständige MongoDB verwenden würde; bestehende externe Verbindungsüberschreibungen werden weiterhin unterstützt.
+
+```yaml filename="shared-workspace-values.yaml"
+image:
+  tag: <published-release-containing-organization-workspaces>
+mongodb:
+  architecture: replicaset
+channelGateway:
+  enabled: true
+  mode: shared
+  replicaCount: 2
+  existingSecretName: gateway-service-credentials
+  ingress:
+    enabled: true
+    host: slack.example.com
+    tls:
+      - hosts: [slack.example.com]
+        secretName: slack-gateway-tls
+```
+
+Setzen Sie `DOMAIN_SERVER` und `DOMAIN_CLIENT` über die üblichen Umgebungseinstellungen der Anwendung auf öffentliche HTTPS-Adressen. Der Shared-Modus aktiviert das Flag für die App und leitet `SLACK_GATEWAY_URL` aus seinem Ingress-Host ab, sofern diese Variable nicht explizit in `librechat.configEnv` konfiguriert ist. Er enthält keine Verbindungs-IDs, Tenant-IDs oder den Socket-Mode-Token. Shared-Replikate verwenden Rolling Updates und die bestehenden dauerhaften Claims; `mode: single` erfordert genau eine Replik und verwendet Ersetzungs-Updates. Nach der Bereitstellung registrieren Organisationsadministratoren ihre Apps und konfigurieren die angezeigten Slack-URLs über die Kontoeinstellungen und verwenden anschließend den Agent Builder; pro Workspace sind keine Helm-Werte oder Pods erforderlich.
+
+### Manuelle Verbindungsbereitstellung [#manual-connection-deployment]
+
+Führen Sie zuerst ein Upgrade der Anwendung auf eine veröffentlichte Version durch, die Channels mit deaktiviertem Gateway enthält. Konfigurieren Sie die [manuelle Channel-Richtlinie](#run-the-slack-gateway), erstellen und aktivieren Sie anschließend die Verbindung im Agent-Builder. Aktivieren Sie das Gateway, nachdem Sie dessen Verbindungs-ID erhalten haben:
+
+```yaml filename="channel-values.yaml"
+image:
+  tag: <published-release-containing-channels>
+channelGateway:
+  enabled: true
+  channelId: <connection-ID-from-Agent-builder>
+  tenantId: "_"
+  # Defaults to global.librechat.existingSecretName.
+  existingSecretName: librechat-credentials-env
+```
+
+Um den Namen festzulegen, der in Gateway-Nachrichten verwendet wird, konfigurieren Sie `channelGateway.appTitle`. Standardmäßig wird `librechat.configEnv.APP_TITLE` verwendet, andernfalls `LibreChat`. Legen Sie diesen Wert explizit fest, wenn die API `APP_TITLE` über ein Secret oder `global.librechat.env` bezieht.
+
+Der Gateway-Titel muss:
+
+- Muss nach dem Kürzen von Leerzeichen einen Inhalt haben.
+- Mindestens 40 UTF-16-Zeichen... wait, correction: the requested text is: "Have at most 40 UTF-16 characters."
+
+Translation:
+Maximal 40 UTF-16-Zeichen haben.
+- Enthalten keine `<`, `>`, `|` oder Steuerzeichen.
+
+Wenn der Anwendungsname nicht passt, wähle einen kürzeren Gateway-Titel. Helm lehnt inkompatible übernommene Titel vor der Bereitstellung ab; die Anwendung kann ihren bestehenden, längeren Namen behalten.
+
+Für manuelles Socket Mode muss das bestehende Secret die Variable `CHANNEL_SERVICE_TOKEN` enthalten, die mit der Serverkonfiguration von LibreChat übereinstimmt, sowie `SLACK_APP_TOKEN` für die entsprechende App. Standardmäßig stellt das bestehende Secret der Anwendung denselben Service-Token auch LibreChat bereit. Das Gateway referenziert nur diese einzelnen Schlüssel, nicht alle Anbieter- oder Datenbank-Zugangsdaten. Wenn Sie ein separates Gateway-Secret verwenden, muss dessen Service-Token mit dem der API identisch sein. Rotieren Sie die Werte über Ihren üblichen Prozess für Secret-Management und starten Sie die API und das Gateway nach der Rotation neu, da das Ändern eines bestehenden Secrets die Pods nicht automatisch neu startet.
+
+Das Gateway leitet die API-URL vom internen Service und Port des Charts ab. Überschreiben Sie `channelGateway.internalUrl` für eine bewusst abweichende Service-Grenze. Konfigurieren Sie Ressourcen und Annotationen des Gateways über `channelGateway`. Pod-Identität, `enableServiceLinks`, DNS, Host-Aliase, Image-Pull-Secrets, Node-Selectors, Tolerations und Affinity folgen den gemeinsamen Plattformeinstellungen des Charts. Das konfigurierte ServiceAccount wird wiederverwendet, während das Gateway das automatische Einbinden des Kubernetes-API-Tokens deaktiviert hält. Die manuelle Einzelmodus-Installation betreibt genau ein Gateway mit Ersetzungsupdates, daher kann ein Upgrade die Slack-Verbindung kurzzeitig unterbrechen; dabei wird kein weiterer Kanal und keine weitere Slack-App erstellt.
+
+Für den Webhook-Transport setzen Sie die Server-Richtlinie auf `webhook`, konfigurieren deren öffentliche HTTPS-Gateway-URL und leeren `channelGateway.slackAppTokenKey`. Aktivieren Sie den dedizierten Gateway-Ingress mithilfe Ihres installierten Ingress-Controllers und eines vertrauenswürdigen TLS-Zertifikats:
+
+```yaml filename="channel-values.yaml"
+channelGateway:
+  slackAppTokenKey: ""
+  ingress:
+    enabled: true
+    host: gateway.example.com
+    # Empty inherits ingress.className; set this for a different controller.
+    className: nginx
+    annotations: {}
+    tls:
+      - hosts: [gateway.example.com]
+        secretName: gateway-tls
+```
+
+Kombinieren Sie diese Einstellungen mit dem aktivierten Gateway und der expliziten Anwendungsfreigabe oben. Setzen Sie die `gatewayUrl` des Servers auf `https://gateway.example.com` ohne Pfadpräfix. Das neue Ingress leitet nur `/slack/events` und `/slack/interactions` an den Gateway-Service auf Port 8080 weiter; seine Health- und Metrics-Routen bleiben privat. Es kann den Hostnamen der Anwendung gemeinsam nutzen: Die spezifischeren Slack-Pfade werden an das Gateway weitergeleitet, während das bestehende Anwendungs-Ingress sein eigenes Backend beibehält. Die Gateway-Annotationen sind getrennt, damit Rewrite-Regeln der Anwendung die Callback-Pfade nicht unbemerkt verändern können. Das Gateway-Ingress erfordert Kubernetes 1.19+.
+
+Das Chart installiert weder einen Ingress-Controller noch stellt es ein TLS-Zertifikat aus. Konfigurieren Sie TLS über das Beispiel-Secret, Ihren üblichen Zertifikatscontroller bzw. Ihre Annotationen oder über eine bestehende HTTPS-Terminierungsschicht. Slack benötigt einen öffentlich vertrauenswürdigen HTTPS-Endpunkt. Wenn Sie einen separaten externen Ingress verwalten oder ein benutzerdefiniertes Rewriting des Base-Pfads benötigen, lassen Sie `channelGateway.ingress.enabled: false` und leiten Sie die Callback-Pfade selbst an den gerenderten Gateway-Service weiter; fügen Sie sie nicht als Pfade zum Haupt-Ingress der Anwendung hinzu, dessen Backend LibreChat ist. Der Socket Mode benötigt keinen öffentlichen Ingress.
+
+Standardmäßig läuft das Gateway ohne automatisch eingebundenes Kubernetes-API-Token, als Nicht-Root-Benutzer mit einem schreibgeschützten Dateisystem und ohne Linux-Capabilities. Die globalen Pod- und Container-Sicherheitskontexte des Charts werden für plattformspezifische Überschreibungen berücksichtigt. Die Versionslabels des Gateways folgen dem ausgewählten Image-Tag. `/livez` steuert die Liveness, `/readyz` steuert die Readiness. Ein Start, bevor die API oder der Channel verfügbar ist, schlägt geschlossen fehl; Kubernetes startet den Prozess erneut, und er wird erst bereit, nachdem die gemeinsame App-Richtlinie oder die gebundene aktive Verbindung und das Transportprotokoll validiert wurden.
+
+Nach dem Helm-Upgrade die gateway-Deployment, Pod-Ereignisse, Logs und Bereitschaft prüfen. Fehlende Secret-Schlüssel blockieren den Pod-Start; falsche Zugangsdaten oder Kanalbindungen verhindern die Bereitschaft.
+
+Sobald alles bereit ist, verbinde die Slack-App, weise einen Agenten zu und [verknüpfe dein Konto](/docs/features/agent_channels#account-linking). Sende dem Bot eine neue Anfrage, um die vollständige Einrichtung zu testen.
+
+## Nächste Schritte [#next-steps]
+
+[Verbinden Sie eine Slack-App und weisen Sie einen Agenten zu](/docs/features/agent_channels#organization-workspaces), und schließen Sie dann die Einrichtung mit einer echten Slack-Nachricht ab. Siehe die [Gateway-Referenz](/docs/configuration/channel_gateway_reference) für die Formatierung von Rich-Nachrichten, Service-Routen und die Wiederherstellung der Zustellung.

@@ -1,0 +1,96 @@
+---
+title: SDK-agenten
+icon: Code
+description: >-
+  Registreer vertrouwde SDK-runtimes voor opgeslagen LibreChat Agents, lokaal of
+  op een afzonderlijke worker.
+---
+
+SDK-backed Agents zijn **experimenteel**. Ze behouden een opgeslagen LibreChat-identiteit en de normale toegangscontroles voor Agents, maar sturen de uitvoering door naar een geregistreerde SDK-runtime in plaats van de native graph. Dit is een integratie voor beheerders, los van [BYOM Code-werkruimten](/docs/features/code_interpreter).
+
+## Een runtime registreren [#register-a-runtime]
+
+Configureer `endpoints.agents.sdkRuntimes` in de deployment-YAML. Registratie-ID's moeten beginnen met een letter of cijfer, mogen alleen letters, cijfers, punten, underscores en koppeltekens bevatten, en mogen maximaal 128 tekens lang zijn. Elk item selecteert ofwel een vertrouwde lokale `module` ofwel een `remote`-worker, nooit beide. `roles` heeft standaard `['ADMIN']`; gebruikers hebben ook toegang nodig tot de opgeslagen Agent.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    sdkRuntimes:
+      local-agent:
+        module: './runtimes/my-agent.cjs'
+        roles: ['ADMIN']
+      remote-agent:
+        remote:
+          url: 'wss://runtime.example.com/agents'
+          secret: '${SDK_RUNTIME_SECRET}'
+        roles: ['ADMIN']
+```
+
+`SDK_RUNTIME_SECRET` is een voorbeeld van een omgevingsvariabelenaam, geen ingebouwde instelling. De opgeloste waarde moet minimaal 32 tekens lang zijn; niet-opgeloste verwijzingen leiden tot een fail-closed gedrag. Gebruik `wss://`; onversleuteld `ws://` wordt alleen geaccepteerd voor loopback. URL's mogen geen inloggegevens, querystrings of fragmenten bevatten. De worker moet de ondertekende runtime-, Agent-, run-, tenant- en gebruikersidentiteit onafhankelijk autoriseren.
+
+Lokale modules zijn vertrouwde server�code die wordt geladen ten opzichte van de werkmap van de server. Ze moeten `protocolVersion: 1` en een compatibele `createRun`-factory exporteren. Herstart de server na het vervangen van een module. Externe workers beheren hun eigen providercredentials en modelconfiguratie. Zie het onderhouden [SDK-contract](https://github.com/LibreChat-AI/LibreChat/blob/main/docs/sdk/agents.md) en de [runtime-voorbeelden](https://github.com/LibreChat-AI/LibreChat/tree/main/examples/sdk-runtime) voor de implementatie van de factory en de server.
+
+Registraties worden beheerd door de implementatie zelf: opgeslagen basis-, rol-, groeps- en gebruikersprofielen kunnen geen uitvoerbare runtime-registraties introduceren of vervangen.
+
+## Een opgeslagen agent koppelen [#bind-a-saved-agent]
+
+Gebruik de [Agent Management API](/docs/features/agents_api#agent-management-api) om de koppeling in te stellen op een Agent die de aanroeper mag bewerken:
+
+```json
+{
+  "sdk_runtime": { "id": "remote-agent", "protocolVersion": 1 }
+}
+```
+
+De registratie van de binding moet bestaan en de rol van de aanroeper toestaan. Het weglaten van `sdk_runtime` in een update behoudt de waarde; het versturen van `null` verwijdert deze. Een gebonden Agent kan vervolgens worden geselecteerd in de normale chat. Native chains en geconfigureerde Subagent-composities die deze bindings bevatten, worden geweigerd.
+
+## Externe limieten [#remote-limits]
+
+Alle numerieke waarden hieronder zijn gehele getallen. Timeouts zijn in milliseconden en groottelimieten zijn in bytes, onder `endpoints.agents.sdkRuntimes.<id>.remote`.
+
+| Sleutel | Standaard | Bereik |
+| --- | --- | --- |
+| `connectTimeoutMs` | 10000 | 100–120000 |
+| `rpcTimeoutMs` | 60000 | 100–600000 |
+| `maxRunMs` | 600000 | 1000–86400000 |
+| `maxFrameBytes` | 1048576 | 1024–16777216 |
+| `maxBufferedBytes` | 4194304 | 1024–67108864 |
+| `recovery.maxDisconnectMs` | 15000 | 100–120000 |
+| `recovery.retryDelayMs` | 250 | 10–10000 |
+| `recovery.maxJournalBytes` | 67108864 | 1024–268435456 |
+
+Host-tool calls gebruiken het `maxRunMs`-budget; control-, checkpoint- en notificatie-aanroepen gebruiken `rpcTimeoutMs`. Definitieve snapshots worden overgedragen in geordende chunks die in totaal worden begrensd door `maxBufferedBytes`; individuele frames moeten nog steeds voldoen aan `maxFrameBytes`. Een terminal receipt wordt pas geaccepteerd nadat de volledige snapshot is aangekomen.
+
+## Herstel van verbinding [#connection-recovery]
+
+Herstel is uitgeschakeld wanneer `remote.recovery` wordt weggelaten. Schakel `recovery: {}` in op de host en configureer een compatibele worker met `createRemoteSdkServer({ recovery: { journal, maxDisconnectMs } })`. Het herstelvenster moet korter zijn dan `rpcTimeoutMs`.
+
+Herstel koppelt zich opnieuw aan dezelfde uitvoering na een onderbreking van de transportlaag. Een actieve run vereist hetzelfde workerproces; een herstart van de worker kan een vastgelegd eindresultaat opnieuw afspelen, maar herstart geen grafiek die nog wordt uitgevoerd. Overname door het hostproces en live migratie tussen workers worden niet ondersteund.
+
+Mislukte pogingen om opnieuw te verbinden breken de bestaande uitvoering niet af en geven deze niet vrij. Dit geldt ook voor een socket die sluit voordat de WebSocket-upgrade is voltooid; een latere, geautoriseerde herverbinding kan nog steeds herstellen binnen het geconfigureerde herstelvenster. Dit is geen toestemming om de graph opnieuw te starten of de herstel-deadline te verlengen.
+
+Voor een workerpool geeft u elke worker een stabiele herstel-`ownerId` en configureert u op de host `remote.recovery.routes` als allowlist die owner-ID's koppelt aan directe `wss://`-URL's. Initieel verkeer mag een pool-URL gebruiken, maar herverbindingen gaan naar de geauthenticeerde sessie-eigenaar. Elke route moet één worker identificeren in plaats van een andere gebalanceerde pool; ontbrekende of niet-overeenkomende identiteiten worden afgewezen (fail closed). Deployments met één worker kunnen beide instellingen weglaten. De voorbeeldlauncher leest `SDK_RUNTIME_OWNER_ID`; dit is een voorbeeldintegratievariabele en geen ingebouwde LibreChat-vereiste.
+
+Werkjournalen kunnen gevoelige gegevens bewaren nadat ze zijn bevestigd. Beheerders moeten de bewaring en de beveiliging en duurzaamheid van Redis configureren, en journalen zo nodig opschonen met `journal.purge({ sessionId, scope })`. Het verwijderen van een LibreChat-account of -gesprek ruimt het journaal van een werker niet automatisch op. Voorbeeldwaarden voor bewaring zijn geen standaardinstellingen van de bibliotheek.
+
+## Host Tools en Compatibiliteit [#host-tools-and-compatibility]
+
+Gebruik overeenkomende versies van host en worker-bridge: elke externe run vereist transportcapaciteit 2, en host-tools vereisen daarnaast `hostTools: 2` en een compatibele SDK-ondersteuning van 4.2.4 of hoger. Onverenigbare versies worden afgewezen voordat een worker-graph wordt opgebouwd; de `protocolVersion` van de opgeslagen Agent blijft 1. De factory moet `input.hostTools.toolDefinitions` installeren en de meegeleverde uitvoeringshandlers behouden. Aanroepen gaan terug via het geautoriseerde toolpad van de host, waarbij credentials en configuratie lokaal blijven en toepasselijke goedkeuringsregelingen behouden blijven. Niet-gebonden toolverwijzingen, gewijzigde identiteiten en uitvoeringssubjecten van child-Agents worden geweigerd. Door de aanroeper uitgevoerde function tools worden op afstand niet ondersteund.
+
+Stoppen is coöperatief. Annulering van een aanroep bereikt de host onmiddellijk, maar het eigendom van de uitvoering blijft behouden totdat de daadwerkelijke asynchrone opschoning van de handler is afgerond. Niet-coöperatieve toolcode kan niet geforceerd worden gestopt of waarheidsgetrouw als afgerond worden gerapporteerd. Sessievernieuwingen worden voltooid voordat een toolantwoord wordt verstuurd, zolang de verbinding en de deadline de levering nog toelaten.
+
+Goedkeuringen vereisen een door de host aangeleverde checkpointer; duurzame MongoDB-checkpoints zijn nodig om een voortzetting na herstarts mogelijk te maken. Instellingen van het model in de builder, bestanden/artefacten, sturing, facturering en tracing worden niet automatisch overgenomen door een aangepaste runtime. Externe dispatch van een opgeslagen Agent blijft actieve, aan het model gekoppelde content-/PII-bescherming weigeren; de hieronder vermelde programmatische adapter voor providertekst heft deze beveiliging niet op. Bekijk de SDK-compatibiliteitsmatrix voordat u een native Agent-functie met een aangepaste runtime gebruikt.
+
+## Host Provider-Text Protection [#host-provider-text-protection]
+
+Programmatische integraties kunnen `hostServices.providerText` doorgeven aan `createRemoteSdkRun`, met behulp van de binding die wordt geretourneerd door `createHostProviderTextService` uit `@librechat/agents`. Bouw deze op vanuit geauthenticeerde identiteit en een vertrouwd hostbeleid, met een expliciete inspectiedeadline en een gedeelde `ProviderTextAdmission`-quota die behouden blijft over runs en herverbindingen heen. Dit is een host-integratie-API, geen YAML-schakelaar en geen automatische bescherming voor opgeslagen Agent-runtimes.
+
+Zowel host als worker vereisen SDK 4.2.7 en bridge-capaciteit `providerText: 1`. De worker-factory moet de meegeleverde `config.providerTextProtection` behouden in de SDK-graaf; incompatibele workers of ontbrekende beleidskoppelingen leiden tot een fout vóór de modeluitvoering. De worker buffert elke volledige modelpoging voor inspectie door de host, en alleen goedgekeurde canonieke tekst bereikt de normale gebeurtenissen en de terminale snapshot. Dit beschermt niet tegen modelaanroepen die buiten de SDK worden gedaan, en biedt geen invoer- of modelfiltering, geen modelselectie door de builder en geen bescherming van de provider-credentials van de host.
+
+Verzoeken om kandidaatinspectie worden versleuteld voordat ze in transportwachtrijen en herstelјournalen terechtkomen; de host bewaart een per-uitvoering privésleutel uitsluitend in het geheugen. Journalen bewaren ciphertext en publieke sleutels, niet de ruwe kandidaattekst of de privésleutel van de host. Ondertekende uitvoeringsidentiteit en TLS blijven vereist. Ciphertext vereist nog steeds bewaar-, verwijder- en toegangscontroles; de bewaring van niet-gerelateerde gebeurtenis- en controlepuntgegevens blijft ongewijzigd. Herstel op dezelfde host kan een verzoek of een goedgekeurd antwoord opnieuw afspelen zonder de inspectie te herhalen, maar overname door een hostproces wordt nog steeds niet ondersteund.
+
+Bestaande frame- en bufferlimieten gelden ook voor versleutelde envelops; de overhead van de codering verkleint de kandidaatgrootte die past. Pogingen die te groot zijn, falen gesloten. Geannuleerde of verlopen inspecties behouden toelating- en geheugenlasten totdat het onderliggende werk is afgerond; quota's zijn procesgebonden. Vervang het quota-object niet om vastgelopen werk te omzeilen. Zie de [SDK-integratiecontract](https://github.com/LibreChat-AI/LibreChat/blob/dev/docs/sdk/agents.md#host-provider-text-service) voor installatie- en uitrolbeperkingen.
+
+## Uitrol en terugdraaien [#rollout-and-rollback]
+
+Werk elke API-replica bij voordat u bindingen registreert. Voordat u terugkeert naar servers zonder ondersteuning voor bindingen, schakelt u runtime-registraties uit, wist u de betreffende bindingen met `sdk_runtime: null` en laat u afhankelijke runs uitdraaien. Oudere servers kunnen anders een gebonden Agent als een native Agent behandelen.

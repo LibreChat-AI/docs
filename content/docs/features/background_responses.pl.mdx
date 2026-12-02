@@ -1,0 +1,170 @@
+---
+title: Odpowiedzi agenta działającego w tle
+description: >-
+  Rozpoczynaj żądania agentów w tle, sprawdzaj ich postęp oraz przeglądaj lub
+  zatrzymuj swoje żądania.
+icon: Workflow
+---
+
+Użyj odpowiedzi w tle, gdy Twoja aplikacja musi uruchomić żądanie agenta i sprawdzić jego postęp później. Prześlij żądanie, zapisz zwrócony identyfikator odpowiedzi i użyj tego identyfikatora, aby sprawdzać aktualizacje za pomocą istniejącego [Agents API](/docs/features/agents_api).
+
+Jeśli agent potrzebuje zatwierdzenia, odpowiedzi lub logowania, odpowiedź zawiera link do przeglądu dla właściciela.
+
+<Callout type="info" title="Funkcja dostępna po włączeniu">
+Wykonywanie w tle jest domyślnie wyłączone. Przed jego włączeniem użyj wersji LibreChat obsługującej odpowiedzi w tle.
+</Callout>
+
+## Włącz wykonywanie w tle [#enable-background-execution]
+
+Połącz ten blok z istniejącą konfiguracją:
+
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+```
+
+`enabled` domyślnie ma wartość `false`. Istniejące uprawnienia Remote Agents, dostęp do Agentów, akceptacja warunków, kontrole treści oraz zasady dotyczące dostawców i narzędzi nadal obowiązują.
+
+`acknowledgementTimeoutMs` określa, jak długo API czeka na potwierdzenie odbioru żądania przez worker. Domyślnie wynosi `10000` milisekund i akceptuje liczby całkowite od `100` do `60000`. Nie ogranicza ona całkowitego czasu wykonywania agenta.
+
+Zapisane w tle odpowiedzi wymagają zestawu replik MongoDB lub innej, zweryfikowanej bazy danych obsługującej transakcje. Samodzielne MongoDB oraz FerretDB 2.7 nie obsługują tej trwałej funkcji; zwykły LibreChat pozostaje dostępny. Zobacz [lokalną konfigurację zestawu replik](/docs/configuration/channel_gateway#docker-compose).
+
+Przesyłanie w tle wymaga **klucza API agenta**, również wtedy, gdy zwykłe wnioskowanie akceptuje także OIDC. Token maszynowy API zarządzania nie jest poświadczeniem wykonawczym. Skonfiguruj [uprawnienia zdalnych agentów](/docs/features/agents_api#setup) osobno.
+
+Jeśli twój agent wymaga zatwierdzania narzędzi lub wstrzymań Ask User, skonfiguruj trwałe przechowywanie punktów kontrolnych w MongoDB za pomocą istniejących ustawień [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval), Ask User oraz [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer).
+
+Checkpointer działający w pamięci nie zapewni trwałego wznowienia dla tych wstrzymań w tle. Włączenie wykonywania w tle nie włącza automatycznie zatwierdzania ani nie omija reguły odmowy. Żądania bez wstrzymania przez człowieka zachowują swoją normalną ścieżkę wykonania.
+
+Ustaw `DOMAIN_CLIENT` na zaufany publiczny adres URL przeglądarki, aby wygenerowane linki do recenzji wskazywały na Twoje wdrożenie. Nie twórz miejsc docelowych recenzji na podstawie nagłówków Host przychodzących żądań.
+
+## Wysyłanie i odpytywanie [#submit-and-poll]
+
+Postępuj zgodnie z tą samą odpowiedzią od przesłania do zakończenia:
+
+1. Wyślij żądanie w tle.
+2. Zapisz identyfikator odpowiedzi zwrócony przez API.
+3. Użyj tego ID, aby sprawdzić postęp i obsłużyć wymagane działania.
+
+### Wyślij żądanie [#send-a-request]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+API zwraca kod HTTP `202` wraz z obiektem odpowiedzi, gdy zaakceptuje żądanie w tle. Zapisz jego ID, aby użyć go w następnym kroku.
+
+Żądania z `background: true` wymagają przechowywania: pomiń `store` lub ustaw je na `true`. Są odrzucane, jeśli `store: false` lub `stream: true`. Aby używać zwykłych synchronicznych lub strumieniowych odpowiedzi Responses, pomiń `background` lub ustaw je na `false`.
+
+Jeśli połączenie zostanie przerwane przed otrzymaniem odpowiedzi, ponów to samo żądanie z tym samym `Idempotency-Key`. Dla nowej pracy wybierz nowy klucz.
+
+Klucz jest opcjonalny, ale jego pominięcie powoduje, że każde zgłoszenie staje się nowym żądaniem. Ponowienie próby po niepewnym wyniku sieciowym może wtedy uruchomić zduplikowaną pracę. Jeśli klucz zostanie podany, musi być niepusty i mieć nie więcej niż 256 znaków.
+
+### Sprawdź postęp [#check-progress]
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
+```
+
+Nadal sprawdzaj ten sam identyfikator odpowiedzi, aż osiągnie ostateczny status:
+
+| Status | Co robić |
+| --- | --- |
+| `queued`, `in_progress` | Kontynuuj sprawdzanie. Jeśli obecne jest `required_action`, [przejrzyj je](#review-a-required-action). |
+| `completed`, `failed`, `incomplete`, `cancelled` | Odczytaj końcowy wynik lub błąd. Te statusy są końcowe. |
+
+Serwer ponownie sprawdza klucz API, który zainicjował żądanie, oraz aktualne uprawnienia dostępu. Sam identyfikator odpowiedzi nie przyznaje dostępu do jej odczytu ani wznowienia.
+
+Aby kontynuować obsługiwaną rozmowę, przekaż zwrócony identyfikator jako `previous_response_id` zamiast ponownie wysyłać oryginalne dane wejściowe.
+
+### Przechowywanie i odzyskiwanie [#storage-and-recovery]
+
+Odpowiedź w tle zgłasza końcowy status po zakończeniu pracy dostawcy i zapisaniu historii rozmowy wraz z odpowiedzią. Jeśli magazyn danych jest tymczasowo niedostępny, wynik pozostaje oczekujący na odzyskanie, bez ponownego uruchamiania dostawcy.
+
+Podczas aktualizacji sukcesywnej (rolling upgrade) lub wycofywania zmian (rollback) utrzymuj dostępnego kompatybilnego workera, aby mógł dokończyć oczekujące wyniki.
+
+Zwykłe żądania synchroniczne i strumieniowe mają inny kontrakt przechowywania: jeśli opcjonalny zapis się nie powiedzie, wygenerowana odpowiedź może nadal zakończyć się sukcesem z `store: false`. Przed poleganiem na pobieraniu lub kontynuacji sprawdź zwróconą wartość.
+
+## Przejrzyj wymagane działanie [#review-a-required-action]
+
+Publiczna odpowiedź może zawierać:
+
+```json
+{
+  "status": "in_progress",
+  "required_action": {
+    "type": "librechat_review",
+    "kind": "tool_approval",
+    "action_id": "ACTION_ID",
+    "expires_at": 1800000000,
+    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
+  }
+}
+```
+
+Odpowiedź o statusie `in_progress` może oczekiwać na Twoje działanie, zamiast trwać wykonywanie modelu. Sprawdź `required_action`, aby poznać kolejny krok:
+
+- `kind` ma wartość `tool_approval`, `question` lub `oauth`.
+- `expires_at` to czas wygaśnięcia, podany w sekundach Unix. Działanie jest wykonywane tylko wtedy, gdy nadal istnieje i nie wygasło.
+- Szczegóły prywatnego zatwierdzenia oraz adresy URL OAuth dostawców są dostępne w ramach uwierzytelnionego procesu przeglądu, a nie w tej publicznej odpowiedzi.
+
+Otwórz `review_url` w przeglądarce i zaloguj się jako właściciel odpowiedzi w odpowiednim najemcy. Stamtąd możesz sprawdzić oczekujące wywołanie narzędzia, odpowiedzieć na pytanie lub kontynuować logowanie OAuth MCP.
+
+Dostęp do tego samego agenta nie wystarcza, aby zatwierdzić żądanie kogoś innego.
+
+Cykl życia przeglądarki korzysta z uwierzytelniania sesji, a nie z klucza API Agenta ani tokenu zarządzania:
+
+| Metoda | Ścieżka | Cel |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Odczyt widoku recenzji dostępnego wyłącznie dla właściciela |
+| `POST` | `/api/agents/responses/{id}/review` | Przesłanie bieżącej decyzji dotyczącej akcji |
+| `POST` | `/api/agents/responses/{id}/cancel` | Żądanie zatrzymania dla posiadanej odpowiedzi |
+
+Zgłoszenia decyzji muszą zawierać bieżący `actionId` oraz pola przypisane do tej akcji:
+
+- **Pytania:** użyj `answer` lub `answers` z kluczami odpowiadającymi identyfikatorom prezentowanych pytań.
+- **Zatwierdzanie narzędzi:** użyj `decisions` z dokładnym `tool_call_id` oraz dozwoloną wartością `decision` (`approve`, `reject`, `edit` lub `respond`). W razie potrzeby dołącz zmodyfikowane argumenty lub tekst odpowiedzi.
+
+Użyj dostarczonego interfejsu przeglądu, aby sprawdzić, jakie wybory i zakresy są dostępne. Wartość wymieniona w schemacie API nie daje uprawnienia do korzystania z niedostępnego zakresu zatwierdzenia.
+
+Po zaakceptowaniu decyzji API zwraca kod HTTP `202` z wartościami `responseId`, `actionId`, `intentId` oraz `status` (`queued` lub `settled`). Sprawdź stronę przeglądu lub ponów odpowiedź, aby zobaczyć, co wydarzyło się dalej; zaakceptowanie decyzji nie oznacza, że wykonanie zostało zakończone.
+
+Jeśli wynik przesłania jest niepewny, nie wysyłaj go ponownie z innym zamiarem ani nie używaj ponownie nieaktualnej akcji po konflikcie. Przed wznowieniem serwer ponownie sprawdza dostęp do agenta, modelu, narzędzi, projektu i plików, wraz z zapisanym kontekstem wykonania.
+
+## Limity odzyskiwania OAuth [#oauth-recovery-limits]
+
+Ukończ logowanie OAuth MCP za pośrednictwem dostarczonego przepływu dostawcy. Monit pozostaje dostępny wyłącznie dla jego właściciela do upływu terminu. Decyzja o zatwierdzeniu nie może zastąpić wywołania zwrotnego OAuth dostawcy.
+
+Pomyślne zalogowanie może wznowić oczekujące żądanie, podczas gdy handler logowania tego żądania jest nadal aktywny.
+
+### Jeśli serwer zostanie ponownie uruchomiony podczas logowania [#if-the-server-restarts-during-sign-in]
+
+Żądanie oczekujące na logowanie może nie wznowić się po ponownym uruchomieniu serwera, nawet jeśli jego monit jest nadal widoczny. Procedury obsługi logowania OAuth są przechowywane w pamięci, natomiast trwałe punkty kontrolne pytań i zatwierdzeń narzędzi działają w oparciu o inny mechanizm.
+
+Jeśli zapisany stan wykonania jest niedostępny lub nie zgadza się już z bieżącym stanem, odpowiedź zachowuje status niezakończony, zawiera `recovery: "execution_state_unavailable"` i usuwa nieaktualne podpowiedzi wymagające działania. Żądanie nie zostaje potwierdzone jako zakończone ani anulowane, a wykonanie pracy nie jest powtarzane.
+
+Logowanie może zapisać Twoje dane uwierzytelniające bez wznawiania pierwotnego żądania. Zanim spróbujesz ponownie:
+
+1. Sprawdź oryginalne żądanie oraz wszelkie wyniki zewnętrzne, na przykład działanie narzędzia, które mogło już zostać ukończone.
+2. Jeśli stan wykonania pozostaje nieznany, poproś administratora o uzgodnienie wstrzymanego uruchomienia przed jego wyczyszczeniem.
+3. Unikaj ponownego używania starego adresu URL autoryzacji oraz zakładania, że ponowne logowanie zrestartowało model.
+
+Zobacz [uwierzytelnianie MCP](/docs/features/mcp#sign-in-with-oauth), aby poznać przebieg logowania.
+
+## Zatrzymywanie i odzyskiwanie [#stop-and-recovery]
+
+Klienci korzystający z klucza API mogą zażądać anulowania za pomocą `POST /api/agents/v1/responses/{id}/cancel`. Właściciele mogą użyć przycisku **Stop** w interfejsie przeglądu. Obie ścieżki działają na tej samej trwałej odpowiedzi i żadna z nich nie uruchamia zastępczego wykonania.
+
+Po wysłaniu żądania Stop sprawdzaj dalej, aż odpowiedź zgłosi `cancelled` lub inny końcowy status. Zatrzymanie przez dostawcę, wyczyszczenie punktów kontrolnych oraz zapisanie końcowego statusu mogą zająć trochę czasu.
+
+Zakończonych działań narzędzi nie da się cofnąć. Przed ponownym wykonaniem pracy sprawdź ich wyniki, nawet jeśli odpowiedź została anulowana.
+
+Unieważnione klucze źródłowe, zmienione powiązania kanałów lub kont, brak uprawnień, nieaktualne tożsamości punktów kontrolnych oraz zmienione cele kodu uprzywilejowanego powodują zamknięcie w trybie bezpiecznym (fail closed). Tymczasowe awarie pamięci masowej mogą opóźnić publikację stanu końcowego i czyszczenie; nie należy wymuszać usuwania dowodów wykonania ani ręcznie ponawiać narzędzi w celu zmiany statusu.

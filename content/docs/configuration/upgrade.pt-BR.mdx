@@ -6,9 +6,9 @@ description: >-
   para operadores do LibreChat.
 ---
 
-## Preparando para a v0.8.9-rc1 [#preparing-for-v089-rc1]
+## Preparando para a v0.8.9 [#preparing-for-v089]
 
-Use o Node.js **24.22.1** para instalações locais. Faça backup do MongoDB, do `librechat.yaml` e das credenciais de criptografia antes de alterar versões. Mantenha `CREDS_KEY` e `CREDS_IV`; substituí-las não é uma migração. A configuração `1.3.18` descreve este candidato; consulte o [changelog de configuração](/changelog/config_v1.3.18) para ver as configurações adicionadas.
+Use o Node.js **24.22.3** para instalações locais. Faça backup do MongoDB, do `librechat.yaml` e das credenciais de criptografia antes de alterar versões. Mantenha `CREDS_KEY` e `CREDS_IV`; substituí-las não é uma migração. Revise a [Config v1.3.19](/changelog/config_v1.3.19) para as mudanças desde a linha de base [Config v1.3.18](/changelog/config_v1.3.18) do candidato.
 
 Atualize todas as réplicas da API do LibreChat antes de habilitar um recurso que as réplicas antigas não conseguem aplicar. Atualize separadamente os clientes compatíveis, os serviços da Code API e os workers conectados. A imagem do LibreChat não atualiza uma Code API implantada de forma independente nem os pacotes de linguagem instalados nela.
 
@@ -37,7 +37,7 @@ As atribuições de concessão de sistema e as alterações que ampliam o compar
 
 ### Configuração de administrador e segredos [#admin-configuration-and-secrets]
 
-O perfil Base ativo no banco de dados sobrescreve o YAML de implantação antes dos perfis de função, grupo e usuário, independentemente da prioridade numérica do Base. Os demais perfis ativos são mesclados em ordem crescente de prioridade, com empates resolvidos de forma determinística. Remover uma sobrescrita restaura a herança; um marcador de remoção (tombstone) suprime um valor herdado. Arrays comuns são suprimidos como um todo; coleções com chave suportadas também permitem ocultar uma entrada nomeada individual. Remover esse marcador de remoção restaura a herança.
+O perfil Base ativo no banco de dados sobrescreve os campos de implantação do YAML que podem ser sobrescritos, antes dos perfis de função, grupo e usuário, independentemente da prioridade numérica do Base. Campos exclusivos da implantação continuam vindo do YAML; um valor armazenado no Base não pode sobrescrevê-los. Os demais perfis ativos são mesclados em ordem crescente de prioridade, com desempates determinísticos. Remover uma sobrescrita restaura a herança; um tombstone suprime um valor herdado. Arrays comuns são suprimidos como um todo; coleções com chave suportadas também permitem ocultar uma entrada individual nomeada. Remover esse tombstone restaura a herança.
 
 O endpoint `changes` de configuração de administrador aplica um lote a um perfil de forma atômica. Use `dryRun` para validar e `expectedRevision` para controle de concorrência otimista; uma revisão desatualizada retorna `409`. Inspecione os resultados ignorados, pois configurações protegidas podem permanecer não aplicadas sem rejeitar o lote inteiro. Essa garantia não torna atômicas as renomeações de funções nem outras operações administrativas que envolvem múltiplos documentos.
 
@@ -55,6 +55,30 @@ Com `TENANT_ISOLATION_STRICT=true`, as rotas de autenticação e de conta precis
 
 As verificações de inicialização em toda a implantação, a sincronização de índices e as migrações de permissões são executadas em escopo explícito de sistema. Quando uma migração grava um recurso, ela preserva a partição de tenant desse recurso. Essas verificações não concedem às requisições de autenticação normais um fallback para o tenant do sistema.
 
+### Índices de polling de entrega de gatilhos [#trigger-delivery-polling-indexes]
+
+A inicialização agora usa o nome curto `trigger_delivery_background_poll` para novos índices de polling de entrega em segundo plano, evitando que o nome gerado anteriormente excedesse o limite de 128 caracteres do Cosmos DB. Índices existentes equivalentes mantêm seus nomes, chaves e collation efetiva; nenhum índice precisa ser removido ou renomeado. Definições de índice incompatíveis e falhas de metadados ou permissões continuam sendo exibidas como erros. Esta correção de compatibilidade na inicialização é independente da migração de reserva do MCP abaixo.
+
+### Migração de reserva de nomes do MCP [#mcp-name-reservation-migration]
+
+Os nomes de MCP agora são reservados por tenant, com um índice único em `{ name, tenantId }`. As reservas existentes sem identidade de tenant permanecem como tombstones globais: o proprietário original não pode ser recuperado com segurança, portanto não as exclua nem as reatribua.
+
+Para migrar apenas `mcpnames` mantendo o chat disponível:
+
+1. Faça um backup do banco de dados e ensaie a migração no mecanismo/versão do seu banco de dados. Testes com MongoDB e uma simulação (dry run) não garantem a compatibilidade com o DocumentDB.
+2. Bloqueie temporariamente a criação e a exclusão de MCP e a exclusão de conta na borda de implantação, incluindo os aliases de caminho base. Cubra `POST /api/mcp/servers`, `DELETE /api/mcp/servers/:serverName` e `DELETE /api/user/delete`; pause também os escritores de reserva de CLI, admin, segundo plano e específicos de fork. Drene as operações já admitidas. Este bloqueio é operacional, não um recurso nativo de ativação/desativação; o chat e as leituras podem continuar disponíveis.
+3. Atualize cada réplica e cada processo de escrita da API antes de reabrir as gravações. Verifique os digests das imagens e encerre (drene) os processos, jobs e scripts antigos; impeça rollback ou autoscaling para imagens antigas.
+4. Execute um único contêiner de manutenção a partir da imagem atualizada, com o `MONGO_URI` de escrita da implantação, as credenciais e as configurações de TLS. A partir de `/app`, execute os comandos abaixo. `--writers-upgraded` confirma que todos os escritores foram atualizados; o comando não consegue descobrir nem isolar réplicas antigas.
+
+```bash
+npm run migrate:mcp-reservations:dry-run
+npm run migrate:mcp-reservations -- --writers-upgraded
+```
+
+5. Exigir código de saída zero. Verifique `db.mcpnames.getIndexes()`: o índice único completo `name_1_tenantId_1` deve existir e o índice legado `name_1` deve estar ausente. Ensaie a criação de nomes iguais entre tenants diferentes e a exclusão individual e em massa antes de remover o gate temporário.
+
+O comando verifica a restrição de substituição antes de remover a antiga, preserva documentos e índices personalizados e desabilita a criação automática de índices em seu processo de manutenção. A execução de teste (dry run) informa apenas a presença de índices; ela não constrói índices nem valida permissões. Em caso de falha, mantenha o portão fechado, inspecione os índices restantes e execute novamente após a correção. Uma migração concluída é idempotente. A construção de índices ainda pode consumir recursos ou afetar a latência. O procedimento mais amplo `migrate:tenant-indexes` exige que todos os processos de escrita estejam interrompidos; não o execute em uma implantação ativa. Consulte [instruções de atualização upstream](https://github.com/LibreChat-AI/LibreChat/blob/dev/UPGRADING.md#mcp-name-reservations).
+
 ### Compatibilidade de pacotes compartilhados [#shared-package-compatibility]
 
 Os pacotes compartilhados atualizados utilizam o Zod 4. Integrações personalizadas que importam e combinam esquemas do LibreChat devem atualizar seu uso do Zod e recompilar com as versões correspondentes dos pacotes; não force esses pacotes a voltarem para o Zod 3. A versão preserva os campos opcionais de configuração omitidos e os diagnósticos de validação; não é necessário incrementar a versão do YAML nem reescrever a configuração de forma generalizada para a migração da biblioteca.
@@ -69,6 +93,8 @@ RUM, logs do cliente e replay de sessão são opt-ins independentes. As configur
 - `RUM_SESSION_REPLAY_ENABLED=true` ativa o replay quando o RUM está habilitado. Ele substitui o fallback inverso obsoleto `RUM_DISABLE_REPLAY`.
 - `RUM_PROXY_BODY_LIMIT` tem como padrão `3mb`. Traces e logs compartilham o limite de requisições do usuário autenticado: `RUM_PROXY_USER_MAX=240` por `RUM_PROXY_USER_WINDOW=1` minuto. Requisições excedentes retornam `429`.
 - O Replay mascara o texto e os valores de campos de entrada e exclui telas de autenticação, mas **não é um DLP de uso geral**. Valide com dados sintéticos antes de gravar usuários reais. A ingestão direta de tokens públicos ignora a filtragem de replay do servidor e precisa de sua própria política de coletor.
+
+O export de rastreamentos (trace) remove os cabeçalhos de autorização, cookie, chave de API, token e assinatura, incluindo os nomes de cabeçalhos personalizados correspondentes. Ele também omite os corpos de requisição e resposta em endpoints de autenticação e de credenciais; corpos comuns continuam disponíveis com a captura avançada. Se a captura avançada tiver sido habilitada, revise a telemetria retida e o acesso ao coletor, revogue as credenciais expostas e remova os dados afetados de acordo com a sua política de retenção.
 
 `LOG_REDACTION_MAX_NODES=5000` limita o trabalho de redação por registro de log do servidor. Objetos e strings, ponderados pelo comprimento, consomem o orçamento; os campos excedentes são substituídos em vez de exportados sem redação. Esta configuração em nível de processo é lida quando o logger é inicializado.
 
