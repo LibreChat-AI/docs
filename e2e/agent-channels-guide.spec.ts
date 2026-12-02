@@ -104,7 +104,8 @@ test.describe('Agent Channels guide', () => {
   }) => {
     await page.goto('/docs/configuration/channel_gateway')
     await expect(page).toHaveURL(new RegExp(`${ROOT}/deployment$`))
-    await page.goto('/docs/configuration/channel_gateway_reference')
-    await expect(page).toHaveURL(new RegExp(`${ROOT}/deployment/reference$`))
+    await page.goto('/docs/configuration/channel_gateway_reference#rich-agent-messages')
+    await expect(page).toHaveURL(new RegExp(`${ROOT}/deployment/reference#rich-agent-messages$`))
+    await expect(page.locator('#rich-agent-messages')).toHaveCount(1)
   })
 })
