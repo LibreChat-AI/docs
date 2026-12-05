@@ -175,6 +175,8 @@ const markdownNegotiatedVaryHeaders = MARKDOWN_NEGOTIATED_PATHS.map((source) => 
   headers: [{ key: 'Vary', value: 'Accept' }],
 }))
 
+const LLMS_PATHS = ['/llms.txt', '/llms-full.txt', '/llms.mdx/:path*']
+
 // The narrower live-data rules come last so their Cache-Control overrides the
 // shared value on the paths they match.
 const cdnCacheHeaders = [
@@ -186,6 +188,12 @@ const cdnCacheHeaders = [
     '/(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/:path*',
     '/(blog|changelog|authors|privacy|tos|cookie)(.*)',
   ].flatMap((source) => cdnRulesFor(source, SHARED_CDN_CACHE)),
+  // Dedicated Markdown routes always serve one representation regardless of
+  // Accept or RSC headers, so they can be edge-cached unconditionally.
+  ...LLMS_PATHS.map((source) => ({
+    source,
+    headers: [{ key: 'Cache-Control', value: SHARED_CDN_CACHE }],
+  })),
   ...LIVE_DATA_PATHS.flatMap((source) => cdnRulesFor(source, LIVE_DATA_CDN_CACHE)),
 ]
 
