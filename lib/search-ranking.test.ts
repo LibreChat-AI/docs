@@ -112,6 +112,12 @@ describe('searchRanked', () => {
     expect(overviewFragments).toHaveLength(2)
   })
 
+  it('retries with one edit of typo tolerance only when the exact query finds nothing', async () => {
+    const db = await createDB()
+    expect(pageUrls(await searchRanked(db, 'dockr'))).toContain('/docs/local/docker')
+    expect(await searchRanked(db, 'dkr')).toEqual([])
+  })
+
   it('returns nothing for a blank query', async () => {
     expect(await searchRanked(await createDB(), '   ')).toEqual([])
   })

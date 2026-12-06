@@ -1,6 +1,7 @@
 import { defineDocs, defineCollections, defineConfig } from 'fumadocs-mdx/config'
 import { rehypeCodeDefaultOptions } from 'fumadocs-core/mdx-plugins'
 import { z } from 'zod'
+import { remarkOptionTableStructure } from './lib/option-table-structure'
 
 export const docs = defineDocs({
   dir: 'content/docs',
@@ -61,6 +62,8 @@ export const changelog = defineCollections({
 
 export default defineConfig({
   mdxOptions: {
+    // Index <OptionTable> rows (env vars, YAML keys) for search; see lib/option-table-structure.ts.
+    remarkPlugins: [remarkOptionTableStructure],
     remarkCodeTabOptions: false,
     remarkNpmOptions: false,
     // fumadocs-core 16's remark-image fetches dimensions for external images at
