@@ -138,11 +138,11 @@ export async function searchRanked(
 ): Promise<SortedResult[]> {
   if (!query.trim()) return []
 
-  const result = await search(db, {
-    term: query,
-    limit: CANDIDATE_LIMIT,
-    properties: ['content'],
-  })
+  const run = (tolerance: number) =>
+    search(db, { term: query, limit: CANDIDATE_LIMIT, properties: ['content'], tolerance })
+  let result = await run(0)
+  // Typos only: retry with one edit of tolerance when the exact query finds nothing.
+  if (result.hits.length === 0) result = await run(1)
   const pages = rankPages(
     result.hits as unknown as { score: number; document: IndexedDoc }[],
     query,
