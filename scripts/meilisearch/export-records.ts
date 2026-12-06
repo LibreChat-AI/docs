@@ -4,7 +4,8 @@
  * Usage:
  *   pnpm search:records [out-file]
  *
- * Writes a JSON array (default scripts/meilisearch/out/records.json). Pure file
+ * Writes a JSON array to the given file, else $RECORDS, else
+ * $SNAPSHOT_OUT/records.json (default scripts/meilisearch/out/records.json). Pure file
  * reading and remark parsing: no Next build and no network.
  */
 import { existsSync } from 'node:fs'
@@ -15,7 +16,13 @@ import { i18n } from '../../lib/i18n'
 import { buildSectionRecords, type SectionRecord } from '../../lib/search-records'
 
 const DOCS_DIRECTORY = join(process.cwd(), 'content', 'docs')
-const DEFAULT_OUT = join(process.cwd(), 'scripts', 'meilisearch', 'out', 'records.json')
+// Same defaults as build-snapshot.ts so the two commands agree on where records live.
+const DEFAULT_OUT =
+  process.env.RECORDS ??
+  join(
+    process.env.SNAPSHOT_OUT ?? join(process.cwd(), 'scripts', 'meilisearch', 'out'),
+    'records.json',
+  )
 const LOCALIZED_SUFFIXES = i18n.languages
   .filter((language) => language !== i18n.defaultLanguage)
   .map((language) => `.${language}.mdx`)
