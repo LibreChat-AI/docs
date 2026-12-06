@@ -22,7 +22,7 @@ type EstreeNode = {
   right?: EstreeNode
 }
 
-type JsxAttribute = {
+export type JsxAttribute = {
   type: string
   name?: string
   value?:
@@ -31,7 +31,7 @@ type JsxAttribute = {
     | null
 }
 
-type MdastNode = {
+export type MdastNode = {
   type: string
   name?: string | null
   attributes?: JsxAttribute[]
@@ -81,12 +81,30 @@ export function extractOptionRows(attribute: JsxAttribute | undefined): OptionTa
   return contents
 }
 
+/** The key column (first cell) of every row, e.g. env var names or YAML keys. */
+export function extractOptionKeys(attribute: JsxAttribute | undefined): string[] {
+  const value = attribute?.value
+  if (!value || typeof value === 'string') return []
+  const expression = value.data?.estree?.body?.[0]?.expression
+  if (expression?.type !== 'ArrayExpression') return []
+  const keys: string[] = []
+  for (const row of expression.elements ?? []) {
+    if (row?.type !== 'ArrayExpression') continue
+    const key = squash(cellText(row.elements?.[0]))
+    if (key) keys.push(key)
+  }
+  return keys
+}
+
+/** The `options` attribute of an <OptionTable> element, or undefined for any other node. */
+export function optionTableAttribute(node: MdastNode): JsxAttribute | undefined {
+  if (node.type !== 'mdxJsxFlowElement' || node.name !== 'OptionTable') return undefined
+  return node.attributes?.find((a) => a.type === 'mdxJsxAttribute' && a.name === 'options')
+}
+
 function visit(node: MdastNode) {
   if (node.type === 'mdxJsxFlowElement' && node.name === 'OptionTable') {
-    const attribute = node.attributes?.find(
-      (a) => a.type === 'mdxJsxAttribute' && a.name === 'options',
-    )
-    const contents = extractOptionRows(attribute)
+    const contents = extractOptionRows(optionTableAttribute(node))
     if (contents.length > 0)
       node.data = { ...node.data, structuredData: { headings: [], contents } }
     return
