@@ -52,6 +52,7 @@ import {
   VLLMIcon,
   VultrIcon,
   WolframIcon,
+  WorldRouterIcon,
   XAIIcon,
 } from '../components/icons/providers'
 import {
@@ -311,6 +312,7 @@ const icons: Record<string, ReactElement> = {
   VLLM: <VLLMIcon />,
   Vultr: <VultrIcon />,
   Wolfram: <WolframIcon />,
+  WorldRouter: <WorldRouterIcon />,
   XAI: <XAIIcon />,
 }
 
