@@ -37,9 +37,10 @@ stringData:
 
 모든 LibreChat 자격 증명이 다른 방식으로 제공되는 경우에만 `global.librechat.existingSecretName: ""`를 설정하십시오. `librechat.configEnv`는 ConfigMap 데이터를 위한 문자열 값을 허용하며, `global.librechat.env`는 `valueFrom.secretKeyRef`와 같은 Kubernetes 환경 항목을 허용합니다. 프로덕션 환경에서는 Secret 참조를 사용하는 것을 권장합니다.
 
-번들로 제공되는 Meilisearch는 `meilisearch.auth.existingMasterKeySecret`에 대한 별도의 의존성을 가지며, 기본값은 `librechat-credentials-env`입니다. 이 값은 LibreChat에 제공된 `MEILI_MASTER_KEY`와 동일해야 합니다. LibreChat Secret 참조를 삭제해도 이 Meilisearch 참조는 삭제되지 않습니다. 번들로 제공되는 Meilisearch를 비활성화한 경우, 외부 검색 서비스와 해당 자격 증명을 별도로 구성하십시오.
+번들로 제공되는 Meilisearch에는 `meilisearch.auth.existingMasterKeySecret`에 대한 별도의 의존성이 있습니다. 이 값의 기본값은 `librechat-credentials-env`이며, LibreChat에 제공되는 것과 동일한 `MEILI_MASTER_KEY`를 포함해야 합니다. LibreChat Secret 참조를 지워도 이 Meilisearch 참조는 지워지지 않습니다. 번들로 제공되는 Meilisearch를 비활성화한 경우에는 외부 검색 서비스와 해당 자격 증명을 별도로 구성하십시오.
 
-2. 동일한 Secret에 LLM 공급자에 필요한 API 키를 추가하십시오:
+번들 Meilisearch가 활성화되면 차트는 `SEARCH=true`도 함께 설정하므로 검색과 인덱스 동기화가 별도 설정 없이 바로 동작합니다. `librechat.configEnv` 또는 `global.librechat.env`에서 직접 설정한 `SEARCH` 값이 있으면 그 값이 우선 적용됩니다.
+2. 이 동일한 시크릿에 필요한 LLM 공급자의 API 키를 추가합니다:
 
 ```yaml
 apiVersion: v1
@@ -64,7 +65,7 @@ stringData:
 kubectl apply -f librechat-credentials.yaml
 ```
 
-4. 프로브가 전용 엔드포인트를 가리키도록 설정하세요. 차트의 기본 프로브는 `/health`를 사용하는데, 이 엔드포인트는 Redis가 다운된 상태에서도 `200`을 반환합니다. 따라서 사용자를 인증할 수 없는 파드도 계속 트래픽을 받게 됩니다. 준비 상태(readiness)는 Redis를 따르고 활성 상태(liveness)는 그렇지 않도록, values 파일에서 프로브를 재정의하세요:
+4. 프로브를 확인하십시오. 차트의 readiness 프로브는 `/readyz`를 사용하며, 이 경로는 시작이 완료되기 전, Redis가 활성화되어 있으나 연결되지 않은 동안, 그리고 파드가 종료되는 중에는 `503`을 응답합니다. 따라서 트래픽은 서비스를 제공할 수 있는 파드에만 전달됩니다. liveness 프로브는 `/health`를 사용하며, 이 경로는 Redis에 의존하지 않습니다. 3.2.4 이전 버전의 차트는 readiness에도 `/health`를 사용했습니다. 이전 차트를 사용하거나 프로브를 직접 재정의하는 경우에는 다음과 같이 설정하십시오:
 
 ```yaml
 livenessProbe:
@@ -78,6 +79,27 @@ readinessProbe:
 ```
 
 [Redis 상태 확인](/docs/configuration/redis#health-checks)에서 각 엔드포인트가 보고하는 내용을 확인하세요.
+
+5. 정상 종료(graceful shutdown)를 위한 시간을 확보하세요. SIGTERM을 받으면 LibreChat은 스스로를 준비되지 않은(not ready) 상태로 표시하고, 새 채팅 수락을 중단합니다(종료 중인 파드에서 새 채팅을 시작하면 재시도 가능한 `503`이 반환되며, Stop 기능은 계속 동작합니다). 그런 다음 진행 중인 제공자(provider) 스트림이 모두 완료되기를 기다린 후, 남은 실행(run)을 점유(claim)하여 마무리하고 대기열에 있던 steer를 승격(promote)합니다. 60초가 지나면 강제로 종료합니다. `terminationGracePeriodSeconds`의 기본값은 이 60초 제한보다 여유를 두기 위해 `75`입니다. Kubernetes가 먼저 파드를 종료시키면 해당 파드의 실행은 종료 시점에 점유되지 않습니다. Redis를 사용하는 경우 다른 레플리카가 오래된 실행을 정리하는 과정(약 20분 후)에서만 이 실행을 복구하며, Redis를 사용하지 않는 경우 대기 중인 steer는 유실됩니다. `lifecycle`에 설정된 preStop 훅은 SIGTERM보다 먼저 실행되며 동일한 grace period에 포함되므로, 그 소요 시간만큼 값을 추가로 늘려야 합니다. 값을 `null`로 설정하면 Kubernetes 기본값인 30초가 적용됩니다.
+
+### 서비스 및 RAG API 옵션 [#service-and-rag-api-options]
+
+Ingress는 기본적으로 활성화되어 있습니다. 대신 `LoadBalancer` 타입의 Service를 통해 LibreChat을 노출하려면 `service.type: LoadBalancer`를 설정하세요. 이후 `service.loadBalancerClass`로 특정 로드 밸런서 컨트롤러를 지정할 수 있습니다(예: `tailscale` 또는 `io.cilium/l2-announcer`). 이 필드는 타입이 `LoadBalancer`이고 클래스 값이 비어 있지 않은 경우에만 Service에 포함됩니다.
+
+`librechat-rag-api` 서브차트는 기본적으로 RAG API 파드의 ServiceAccount를 설정하지 않은 상태로 둡니다. 워크로드 ID(EKS Pod Identity, IRSA, GKE Workload Identity 등)를 연결하려면 `librechat-rag-api` 아래에 `serviceAccount`를 설정하거나, `helm/librechat-rag-api`를 단독으로 배포하는 경우 루트에 설정하십시오:
+
+```yaml
+librechat-rag-api:
+  enabled: true
+  serviceAccount:
+    create: true
+    automount: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/rag-api
+    # Optional: override the generated name, or set create: false with
+    # name: <existing-sa> to bind an existing ServiceAccount.
+    name: ""
+```
 
 ## Helm Chart 설치 [#install-helm-chart]
 
