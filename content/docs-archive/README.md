@@ -6,7 +6,7 @@ Archives contain English-only content and are created with `pnpm docs:archive <v
 
 ## When a release ships
 
-The `Sync docs archive` workflow (`pnpm docs:archive:sync`) checks LibreChat's releases daily and opens a PR when there is something to do:
+The `Sync docs archive` workflow (`pnpm docs:archive:sync`) checks LibreChat's releases daily. When there is something to do, it opens a PR and squash-merges it in the same run, so the snapshot goes live without a manual merge:
 
 1. Each new release candidate is archived (`v0.8.9-rc1`, `v0.8.9-rc2`, ...) and stays archived while that release is in testing.
 2. When the final release is published, it is archived and that release's candidate snapshots (`v0.8.9-rc*`) are removed. Only final releases stay archived: every snapshot is bundled into the build, and keeping each candidate as well pushes the bundle past what webpack can emit.
