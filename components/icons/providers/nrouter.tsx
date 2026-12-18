@@ -1,0 +1,36 @@
+import React from 'react'
+
+export default function NRouterIcon({ className, ...props }: React.SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 160 160"
+      fill="none"
+      className={className}
+      {...props}
+    >
+      <g transform="translate(13.252,13.669) scale(0.83436)">
+        <path
+          d="M32 140V50C32 28.46 49.46 12 71 12H89C110.54 12 128 28.46 128 50V140H32Z"
+          fill="currentColor"
+          opacity=".12"
+          stroke="currentColor"
+          strokeWidth="6"
+        />
+        <path d="M54 40V112" stroke="currentColor" strokeWidth="13" strokeLinecap="round" />
+        <path
+          d="M54 68C54 50 64 40 80 40C96 40 106 50 106 68V112"
+          stroke="currentColor"
+          strokeWidth="13"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="50" cy="6" r="5" fill="currentColor" />
+        <circle cx="80" cy="3" r="5" fill="currentColor" />
+        <circle cx="110" cy="6" r="5" fill="currentColor" />
+        <line x1="80" y1="144" x2="80" y2="154" stroke="currentColor" strokeWidth="6" strokeLinecap="round" />
+        <circle cx="80" cy="157" r="4" fill="currentColor" opacity=".85" />
+      </g>
+    </svg>
+  )
+}
