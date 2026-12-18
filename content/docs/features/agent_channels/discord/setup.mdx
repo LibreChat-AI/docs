@@ -55,6 +55,28 @@ Check that `DOMAIN_SERVER` and `DOMAIN_CLIENT` are set to your public addresses.
 
 The gateway exposes `/livez`, `/healthz`, `/readyz` and `/metrics`. `/readyz` returns `200` once it has contacted the API and the listener is up.
 
+## Verify interactions at the edge
+
+Edge verification lets the gateway verify signed Discord `PING` challenges locally and advertise direct replies for eligible commands without relaying every request first.
+
+- On the LibreChat API, set `DISCORD_EDGE_SIGNING_KEY` to a base64-encoded Ed25519 PKCS#8 DER private key. Keep the private key on the API only.
+- On the gateway, set `DISCORD_EDGE_VERIFY_KEY` to the matching base64-encoded Ed25519 SPKI DER public key.
+
+Upgrade every API replica before setting `DISCORD_EDGE_VERIFY_KEY` on the gateway. Without `DISCORD_EDGE_VERIFY_KEY`, the gateway uses the standard API relay. Before downgrading the API, remove `DISCORD_EDGE_VERIFY_KEY` from the gateway and allow up to 15 minutes for active direct interactions to expire. Tune manifest lifetime, unknown-ID caching, and re-read bounds under [`discord.edge`](/docs/configuration/librechat_yaml/object_structure/agents#discordedge).
+
+## Run external Discord workers
+
+By default, API processes run Discord inbox workers (`discord.worker.placement: api`), which works on Mongo-only deployments. Each process handles up to `discord.worker.concurrency` interactions at once (default `4`), and a command whose processing fails `discord.worker.maxAttempts` times (default `5`) returns a failure reply instead of retrying until its interaction token expires.
+
+To offload Discord inbox processing to dedicated worker processes:
+
+1. Set `endpoints.agents.channels.discord.worker.placement: external` in `librechat.yaml`.
+2. Enable shared Redis generation streams on both the API and the worker (`USE_REDIS=true` and `USE_REDIS_STREAMS=true`, pointed at the same Redis store and prefix). Worker startup fails if external placement uses process-local generation streams.
+3. Run `npm run discord:worker` with the API's MongoDB, Redis, encryption settings (`CREDS_KEY`, `CREDS_IV`, and `CREDS_KEY_PREVIOUS` during rotation), and `librechat.yaml`. It processes Discord inbox jobs without binding an HTTP port; general Agent Event deliveries remain on API hosts.
+4. Set `AGENT_TRIGGERS_SELF_URL` to the reachable API origin when the worker runs on a different host or when the API runs with `PORT=0`; startup fails without it when `PORT=0`.
+
+`SIGTERM` drains the worker and closes its database connection. MongoDB polling recovers any missed Redis wakeup signals. See [`discord.worker`](/docs/configuration/librechat_yaml/object_structure/agents#discordworker) and [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) for all tuning options.
+
 ## Administrator: register and install the application
 
 <Steps>
@@ -65,7 +87,7 @@ In the [Discord Developer Portal](https://discord.com/developers/applications), 
 </Step>
 <Step>
 
-In LibreChat, open **Settings → Account → Discord applications**. The section appears only when Discord is enabled and you hold the administrator capabilities. It shows an **OAuth redirect URL**; copy it and add it under **OAuth2 → Redirects** in the Developer Portal.
+In LibreChat, open **Settings → Integrations**, then select **Manage** on **Discord**. The row appears only when Discord is enabled (or an application already exists) and you hold the administrator capabilities. Copy the **OAuth redirect URL** shown there and add it under **OAuth2 → Redirects** in the Developer Portal.
 
 </Step>
 <Step>
@@ -75,7 +97,7 @@ In the Developer Portal, under **Bot**, turn on **Requires OAuth2 Code Grant**. 
 </Step>
 <Step>
 
-Back in LibreChat, select **Add Discord application** and enter the application ID, a name, the bot token and the client secret. Credentials are encrypted. When you later select **Update credentials**, leave a field blank to keep its saved value.
+Back in LibreChat, select **Add Discord app** and enter the application ID, an optional name, the bot token and the client secret. Credentials are encrypted. To update them later, select **Manage** on the application, then **Manage** next to **Credentials**; leave a field blank to keep its saved value. Another administrator can take over an existing application by entering its bot token.
 
 </Step>
 <Step>
@@ -85,12 +107,12 @@ In the Developer Portal, set **Interactions Endpoint URL** to `https://<your pub
 </Step>
 <Step>
 
-Back in LibreChat, select **Slash commands** on the application, then **Register commands**. LibreChat registers `/link`, `/status` and `/ask`. If the panel reports a conflict, delete or rename the command it names in the Developer Portal, or use a dedicated application, and register again.
+Back in LibreChat, open **Slash commands** on the application and select **Register commands**. LibreChat registers `/link`, `/status` and `/ask`. If the panel reports a conflict, delete or rename the command it names in the Developer Portal, or use a dedicated application, and register again.
 
 </Step>
 <Step>
 
-Select **Install Discord**, then **Continue**. Discord asks you to choose a server; you need to own it or have the Manage Server or Administrator permission there. If you cancel on Discord, select **Retry** to start a fresh authorization. When the flow finishes, the result page confirms the server, and it is listed under the application in Settings. To remove it, select **Disconnect server**, which stops its channel bindings.
+Select **Connect a server**, then **Open in Discord**. Discord asks you to choose a server; you need to own it or have the Manage Server or Administrator permission there. If you cancel on Discord, select **Retry** to start a fresh authorization. When the flow finishes, the result page confirms the server, and it is listed under **Servers** for the application. Select **Disconnect** on a server to stop its channel bindings, or **Remove app** to delete the application's saved credentials and stop agents in all of its servers.
 
 </Step>
 </Steps>
@@ -114,14 +136,14 @@ Pick the **Discord server**, then paste a **Discord channel link or ID**. In Dis
 </Step>
 <Step>
 
-LibreChat checks the channel. When the bot can see it, the dialog says **The bot can view this channel. You can assign this agent.** Select **Assign**.
+LibreChat checks the channel. When the bot can view it and no other agent holds it, the status shows **Available**. Select **Assign**.
 
 </Step>
 </Steps>
 
-A channel has one agent. If another agent already holds it, you must be able to share both agents to replace it, and the first press of the button turns into **Confirm**. Select a bound channel in the list and **Remove assignment** to unbind it. You need **Share** access to the agent to bind or unbind.
+A channel has one agent. If another agent already holds it, you must be able to share both agents to replace it; select **Replace assignment** and confirm the prompt. Select a bound channel in the list and **Remove assignment** to unbind it. You need **Share** access to the agent to bind or unbind.
 
-If no server is connected yet, the dialog links to **Settings → Account** so an administrator can install one.
+If no server is connected yet, the dialog offers **Open Discord settings** so an administrator can connect one in **Settings → Integrations**.
 
 ## Choose how members link
 
@@ -148,7 +170,7 @@ The code button and form are answered by the API right away, before the gateway'
 
 ## Limit management requests
 
-Settings reads that reach Discord, management writes and Discord metadata lookups are unlimited and uncached by default. To limit them per user and cache Discord metadata briefly, set `discord.management`:
+Each manager may make `300` settings reads and `30` management writes per minute by default, while Discord metadata caching stays off (`metadataCacheMs: 0`). Each process also remembers lookups Discord refused for `10000` ms (up to `4096` entries), so a bad token is not retried on every read. To change these bounds or cache Discord metadata briefly, set `discord.management`:
 
 ```yaml filename="librechat.yaml"
 endpoints:
@@ -159,15 +181,21 @@ endpoints:
           readsPerMinute: 15
           writesPerMinute: 30
           metadataCacheMs: 45000
+          refusalMemoryMs: 10000
+          refusalMemorySize: 4096
 ```
 
-`0` turns a limit off. The counters use Redis when `USE_REDIS` is set. If the counter store is unavailable, requests are allowed rather than refused. A limited user sees **Too many requests. Try again in a moment.**
+`0` turns off a rate limit, `metadataCacheMs`, or `refusalMemoryMs`. When `metadataCacheMs` is set, a refused lookup is remembered for `metadataCacheMs` instead, up to `60000` ms. The counters use Redis when `USE_REDIS` is set. If the counter store is unavailable, requests are allowed rather than refused. A limited user sees **Too many requests. Try again in a moment.**
+
+To cap concurrent bot REST reads per credential across workers, set `discord.pacer.readConcurrency` (`1` to `3`, default `3`; set to `1` to serialize). See [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) for the full REST pacer and circuit-breaker reference.
 
 ## Monitor Discord
 
-LibreChat logs one `info` line per Discord decision: `discord.ingress.decision`, `discord.worker.decision` and `discord.delivery.outcome`. The lines carry the interaction ID as `correlationId`, the application ID and a fixed `reason` code such as `bad_signature`, `timestamp_skew` or `rate_limited`, but no prompts, tokens, message content or user, server and channel IDs. The gateway logs `discord_ingress_relayed` with a `traceId` that matches the API line.
+LibreChat logs one `info` line per Discord decision: `discord.ingress.decision` (with `path` set to `ping`, `fast`, `durable`, or `refused`), `discord.worker.decision` and `discord.delivery.outcome`. The lines carry the interaction ID as `correlationId`, the application ID and a fixed `reason` code such as `bad_signature`, `timestamp_skew` or `rate_limited`, but no prompts, tokens, message content or user, server and channel IDs. The gateway logs `discord_ingress_relayed` with a `traceId` that matches the API line.
 
-With `METRICS_SECRET` set, LibreChat's `/metrics` endpoint adds `discord_ingress_requests_total`, `discord_ingress_latency_seconds`, `discord_worker_queue_lag_seconds`, `discord_worker_active_leases`, `discord_delivery_outcomes_total`, `discord_pacer_ratelimit_waits_total` and `discord_pacer_invalid_requests_total`. The gateway's `/metrics` adds `channel_gateway_discord_interactions_total` and `channel_gateway_discord_relay_seconds`.
+With `METRICS_SECRET` set, LibreChat's `/metrics` endpoint adds `discord_ingress_requests_total`, `discord_ingress_latency_seconds`, `discord_worker_queue_lag_seconds`, `discord_worker_active_leases`, `discord_delivery_outcomes_total`, `discord_pacer_ratelimit_waits_total` and `discord_pacer_invalid_requests_total`. The gateway's `/metrics` adds `channel_gateway_discord_interactions_total` and `channel_gateway_discord_relay_seconds`, and requires `Authorization: Bearer <METRICS_SECRET>` (returning `401` if `METRICS_SECRET` is unset on the gateway; the Docker Compose overlay passes `METRICS_SECRET` through).
+
+The gateway reads each request body before taking a dispatch slot. Set `INGRESS_SOURCE_READERS` and `INGRESS_READERS` on the gateway to bound concurrent body reads per source address and overall (defaulting to twice and four times `ingress.ingressConcurrency`), and `INGRESS_READ_TIMEOUT_MS` to bound body read time (defaulting to half of `ingress.interactionTimeoutMs`). Behind a reverse proxy where requests share one source address, raise `INGRESS_SOURCE_READERS`.
 
 ## Upgrade and rotate keys
 
@@ -192,7 +220,7 @@ Set `CREDS_KEY_PREVIOUS` to the current `CREDS_KEY`, set `CREDS_KEY` to a new 64
 </Step>
 <Step>
 
-In **Settings → Account → Discord applications**, select **Update credentials** on each application and save with the credential fields blank. The credentials are sealed again with the new key; registered commands and linked accounts keep working.
+In **Settings → Integrations → Discord**, open each application, select **Manage** next to **Credentials**, and save with the credential fields blank. The credentials are sealed again with the new key; registered commands and linked accounts keep working.
 
 </Step>
 <Step>
