@@ -1,0 +1,246 @@
+---
+title: Connetti Discord
+description: >-
+  Distribuire il gateway Discord, registrare un'applicazione Discord in
+  LibreChat, installare il bot su un server e associare un agente a un canale.
+icon: Settings
+---
+
+La configurazione coinvolge quattro ruoli. In una piccola distribuzione una sola persona può ricoprirli tutti. Usa un'applicazione Discord dedicata a LibreChat: LibreChat deve essere l'unica cosa che scrive i suoi comandi slash.
+
+## Operatore: distribuire il gateway [#operator-deploy-the-gateway]
+
+<Steps>
+<Step>
+
+Abilita Discord in `librechat.yaml`. Entrambi gli interruttori devono essere impostati su `true`. Questo blocco può essere impostato solo nel `librechat.yaml` del deployment. Consulta il [riferimento di `channels`](/docs/configuration/librechat_yaml/object_structure/agents#discord) per tutte le opzioni.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      enabled: true
+      discord:
+        enabled: true
+```
+
+</Step>
+<Step>
+
+Imposta `DISCORD_SERVICE_TOKEN` sia sull'API di LibreChat sia sul gateway. Deve contenere almeno 32 caratteri ed essere diverso da `CHANNEL_SERVICE_TOKEN`. Non esporlo nei browser.
+
+</Step>
+<Step>
+
+Esegui il gateway in modalità Discord con `CHANNEL_PROVIDER=discord`. L'overlay di Docker Compose presente nel repository di LibreChat lo fa per te:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.discord.yml --profile discord up -d
+```
+
+Imposta `LIBRECHAT_IMAGE_TAG` su una release che includa Discord. Per creare immagini corrispondenti partendo da un checkout, aggiungi `-f docker-compose.discord-build.yml` prima di `--profile`.
+
+Il gateway è in ascolto sulla porta `8080` all'interno del suo container, e l'overlay la pubblica su `127.0.0.1:3082` (puoi modificare la porta dell'host con `DISCORD_GATEWAY_PORT`). Si collega all'API tramite `LIBRECHAT_INTERNAL_URL`.
+
+</Step>
+<Step>
+
+Metti un proxy TLS davanti. Instrada `POST /discord/<application-id>/interactions` via HTTPS al gateway, preservando il corpo grezzo della richiesta e gli header di firma. Instrada `/api/channels/discord/oauth/callback` all'API. Mantieni `/api/channels/discord/control/*`, gli health check e le metriche interni.
+
+</Step>
+<Step>
+
+Verifica che `DOMAIN_SERVER` e `DOMAIN_CLIENT` siano impostati sui tuoi indirizzi pubblici. Questi costruiscono l'URL di reindirizzamento OAuth e i link nelle risposte di Discord, e devono usare `https` (o `http` su localhost) senza credenziali, query o frammento. Anche la crittografia richiede `CREDS_KEY` e `CREDS_IV`, mentre il flusso di installazione richiede `JWT_SECRET`.
+
+</Step>
+</Steps>
+
+Il gateway espone `/livez`, `/healthz`, `/readyz` e `/metrics`. `/readyz` restituisce `200` una volta che ha contattato l'API e il listener è attivo.
+
+## Verifica le interazioni al limite [#verify-interactions-at-the-edge]
+
+La verifica edge consente al gateway di verificare localmente le sfide `PING` firmate di Discord e di annunciare risposte dirette per i comandi idonei senza dover prima inoltrare ogni richiesta.
+
+- Sull'API di LibreChat, imposta `DISCORD_EDGE_SIGNING_KEY` su una chiave privata Ed25519 in formato PKCS#8 DER, codificata in base64. Mantieni la chiave privata solo sull'API.
+- Sul gateway, imposta `DISCORD_EDGE_VERIFY_KEY` sulla corrispondente chiave pubblica Ed25519 in formato SPKI DER codificata in base64.
+
+Aggiorna ogni replica dell'API prima di impostare `DISCORD_EDGE_VERIFY_KEY` sul gateway. Senza `DISCORD_EDGE_VERIFY_KEY`, il gateway utilizza il relay API standard. Prima di effettuare il downgrade dell'API, rimuovi `DISCORD_EDGE_VERIFY_KEY` dal gateway e attendi fino a 15 minuti affinché le interazioni dirette attive scadano. Regola la durata del manifest, la cache degli ID sconosciuti e i limiti di rilettura in [`discord.edge`](/docs/configuration/librechat_yaml/object_structure/agents#discordedge).
+
+## Esegui worker Discord esterni [#run-external-discord-workers]
+
+Per impostazione predefinita, i processi API eseguono i worker della casella di posta Discord (`discord.worker.placement: api`), che funzionano anche con deployment basati solo su Mongo. Ogni processo gestisce fino a `discord.worker.concurrency` interazioni contemporaneamente (valore predefinito `4`) e un comando il cui elaborazione fallisce `discord.worker.maxAttempts` volte (valore predefinito `5`) restituisce una risposta di errore invece di riprovare fino alla scadenza del token dell'interazione.
+
+Per scaricare l'elaborazione della casella di posta di Discord su processi worker dedicati:
+
+1. Imposta `endpoints.agents.channels.discord.worker.placement: external` in `librechat.yaml`.
+2. Abilita i flussi di generazione Redis condivisi sia sull'API sia sul worker (`USE_REDIS=true` e `USE_REDIS_STREAMS=true`, puntati allo stesso store Redis e allo stesso prefisso). L'avvio del worker non riesce se il posizionamento esterno utilizza flussi di generazione locali al processo.
+3. Esegui `npm run discord:worker` con le impostazioni di MongoDB, Redis e crittografia dell'API (`CREDS_KEY`, `CREDS_IV` e `CREDS_KEY_PREVIOUS` durante la rotazione), e `librechat.yaml`. Elabora i job della inbox di Discord senza associare una porta HTTP; le consegne generali degli Agent Event restano sugli host API.
+4. Imposta `AGENT_TRIGGERS_SELF_URL` sull'origine API raggiungibile quando il worker viene eseguito su un host diverso o quando l'API viene eseguita con `PORT=0`; senza di essa, con `PORT=0` l'avvio non riesce.
+
+`SIGTERM` svuota la coda del worker e chiude la sua connessione al database. Il polling di MongoDB recupera eventuali segnali di risveglio Redis andati persi. Consulta [`discord.worker`](/docs/configuration/librechat_yaml/object_structure/agents#discordworker) e [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) per tutte le opzioni di configurazione.
+
+## Amministratore: registrare e installare l'applicazione [#administrator-register-and-install-the-application]
+
+<Steps>
+<Step>
+
+Nel [Discord Developer Portal](https://discord.com/developers/applications), crea un'applicazione oppure sceglierne una dedicata a LibreChat. In **Bot**, crea il bot e copia il suo token. In **General Information**, copia l'ID dell'applicazione e, in **OAuth2**, copia il client secret.
+
+</Step>
+<Step>
+
+In LibreChat, apri **Impostazioni → Integrazioni**, quindi seleziona **Gestisci** su **Discord**. La riga appare solo quando Discord è abilitato (o esiste già un'applicazione) e possiedi le capacità di amministratore. Copia l'**URL di reindirizzamento OAuth** mostrato lì e aggiungilo in **OAuth2 → Redirects** nel Developer Portal.
+
+</Step>
+<Step>
+
+Nel Developer Portal, sotto **Bot**, attiva **Requires OAuth2 Code Grant**. LibreChat rifiuta un'applicazione che non lo ha attivato.
+
+</Step>
+<Step>
+
+Tornando in LibreChat, seleziona **Aggiungi app Discord** e inserisci l'ID dell'applicazione, un nome facoltativo, il token del bot e il client secret. Le credenziali vengono crittografate. Per aggiornarle in seguito, seleziona **Gestisci** sull'applicazione, quindi **Gestisci** accanto a **Credenziali**; lascia vuoto un campo per mantenere il valore salvato. Un altro amministratore può subentrare in un'applicazione esistente inserendo il suo token del bot.
+
+</Step>
+<Step>
+
+Nel Developer Portal, imposta **Interactions Endpoint URL** su `https://<your public host>/discord/<application-id>/interactions`. Fallo dopo aver aggiunto l'applicazione in LibreChat: Discord invia una verifica firmata al salvataggio, e il gateway può rispondere solo per un'applicazione che LibreChat conosce.
+
+</Step>
+<Step>
+
+Tornando in LibreChat, apri **Comandi slash** sull'applicazione e seleziona **Registra comandi**. LibreChat registra `/link`, `/status` e `/ask`. Se il pannello segnala un conflitto, elimina o rinomina il comando indicato nel Developer Portal, oppure usa un'applicazione dedicata, e registra di nuovo.
+
+</Step>
+<Step>
+
+Seleziona **Connect a server**, quindi **Open in Discord**. Discord ti chiede di scegliere un server; devi esserne il proprietario oppure avere l'autorizzazione Manage Server o Administrator su di esso. Se annulli su Discord, seleziona **Retry** per avviare una nuova autorizzazione. Al termine del processo, la pagina dei risultati conferma il server, che viene elencato in **Servers** per l'applicazione. Seleziona **Disconnect** su un server per interrompere i suoi binding ai canali, oppure **Remove app** per eliminare le credenziali salvate dell'applicazione e interrompere gli agenti in tutti i suoi server.
+
+</Step>
+</Steps>
+
+Se il tuo accesso utilizza OpenID e la sessione è scaduta, LibreChat ti chiede di accedere di nuovo e poi riprende l'installazione.
+
+## Proprietario dell'agente: associare un canale [#agent-owner-bind-a-channel]
+
+In Discord, dai al bot **View Channel** in ogni canale che vuoi associare, incluse eventuali sovrascritture di canale. L'installazione non richiede altri permessi per impostazione predefinita.
+
+<Steps>
+<Step>
+
+Apri l'agente nell'Agent Builder, che deve essere salvato. Apri la libreria dei canali e seleziona **Discord**. La voce è nascosta quando Discord è disabilitato o non puoi gestire le applicazioni Discord.
+
+</Step>
+<Step>
+
+Seleziona il **server Discord**, quindi incolla un **link o ID del canale Discord**. In Discord, fai clic con il pulsante destro del mouse sul canale testuale e scegli **Copia link canale**.
+
+</Step>
+<Step>
+
+LibreChat verifica il canale. Quando il bot può visualizzarlo e nessun altro agente lo detiene, lo stato mostra **Disponibile**. Seleziona **Assegna**.
+
+</Step>
+</Steps>
+
+Un canale ha un solo agente. Se un altro agente è già associato al canale, devi poter condividere entrambi gli agenti per sostituirlo; seleziona **Replace assignment** e conferma la richiesta. Seleziona un canale associato nell'elenco e **Remove assignment** per rimuovere l'associazione. Per associare o rimuovere un'associazione è necessario l'accesso **Share** all'agente.
+
+Se nessun server è ancora connesso, la finestra di dialogo offre **Apri le impostazioni di Discord** così che un amministratore possa collegarne uno da **Impostazioni → Integrazioni**.
+
+## Scegli come i membri si collegano [#choose-how-members-link]
+
+`/link` dimostra che il membro di Discord che lo ha eseguito e l'utente di LibreChat che approva nel browser sono la stessa persona. Imposta la verifica con `discord.linking.mode`. Vedi [Usare gli agenti in Discord](/docs/features/agent_channels/discord/using_discord#link-your-account) per ciò che vedono i membri.
+
+- **`oauth`** (predefinito). Dopo che il membro approva in LibreChat, Discord gli chiede di autorizzare lo scope `identify`, e il collegamento si attiva solo quando quell'account Discord ha eseguito `/link`. Qualsiasi altro account annulla la richiesta. Discord reindirizza a `/api/channels/discord/oauth/callback`, lo stesso URL di reindirizzamento aggiunto per l'installazione, quindi non è necessario nient'altro nel Developer Portal.
+- **`modal_pin`**. Per i membri che non possono completare l'accesso a Discord da un browser, ad esempio su dispositivi condivisi o con restrizioni. Dopo l'approvazione, LibreChat mostra all'utente un codice di sei caratteri e il membro lo inserisce in un modulo di Discord che solo lui può aprire. `pinAttempts` limita i codici errati per richiesta e un codice errato al tentativo finale annulla la richiesta.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        linking:
+          mode: modal_pin
+          pinAttempts: 5
+```
+
+<Callout type="warning" title="I codici possono essere condivisi">
+In modalità `modal_pin`, una persona può comunque essere convinta a leggere il proprio codice a qualcun altro, collegando così il proprio account LibreChat all'account Discord di quella persona. Ricorda agli utenti di non condividere mai il codice e preferisci `oauth` ogni volta che i membri possono accedere a Discord tramite browser.
+</Callout>
+
+La risposta al pulsante e al modulo del codice viene fornita subito dall'API, prima della coda del gateway. Aggiorna il gateway prima dell'API quando distribuisci questa release; un gateway più vecchio rifiuta queste risposte.
+
+## Richieste di gestione dei limiti [#limit-management-requests]
+
+Ogni manager può eseguire per impostazione predefinita `300` letture delle impostazioni e `30` scritture di gestione al minuto, mentre la cache dei metadati Discord rimane disattivata (`metadataCacheMs: 0`). Ogni processo ricorda inoltre per `10000` ms (fino a `4096` voci) le ricerche rifiutate da Discord, così un token non valido non viene ritentato a ogni lettura. Per modificare questi limiti o memorizzare brevemente nella cache i metadati Discord, imposta `discord.management`:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        management:
+          readsPerMinute: 15
+          writesPerMinute: 30
+          metadataCacheMs: 45000
+          refusalMemoryMs: 10000
+          refusalMemorySize: 4096
+```
+
+`0` disattiva un limite di frequenza, `metadataCacheMs` oppure `refusalMemoryMs`. Quando `metadataCacheMs` è impostato, una ricerca rifiutata viene ricordata per `metadataCacheMs` invece, fino a `60000` ms. I contatori usano Redis quando `USE_REDIS` è impostato. Se l'archivio dei contatori non è disponibile, le richieste vengono consentite anziché rifiutate. Un utente limitato vede **Too many requests. Try again in a moment.**
+
+Per limitare le letture REST concorrenti del bot per credenziale tra i diversi worker, imposta `discord.pacer.readConcurrency` (da `1` a `3`, valore predefinito `3`; impostalo a `1` per serializzare). Consulta [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) per il riferimento completo del pacer REST e del circuit breaker.
+
+## Monitora Discord [#monitor-discord]
+
+LibreChat registra una riga `info` per ogni decisione di Discord: `discord.ingress.decision` (con `path` impostato su `ping`, `fast`, `durable` o `refused`), `discord.worker.decision` e `discord.delivery.outcome`. Le righe riportano l'ID dell'interazione come `correlationId`, l'ID dell'applicazione e un codice `reason` fisso, come `bad_signature`, `timestamp_skew` o `rate_limited`, ma non contengono prompt, token, contenuto dei messaggi né ID di utente, server e canale. Il gateway registra `discord_ingress_relayed` con un `traceId` che corrisponde a quello della riga dell'API.
+
+Con `METRICS_SECRET` impostato, l'endpoint `/metrics` di LibreChat aggiunge `discord_ingress_requests_total`, `discord_ingress_latency_seconds`, `discord_worker_queue_lag_seconds`, `discord_worker_active_leases`, `discord_delivery_outcomes_total`, `discord_pacer_ratelimit_waits_total` e `discord_pacer_invalid_requests_total`. L'endpoint `/metrics` del gateway aggiunge `channel_gateway_discord_interactions_total` e `channel_gateway_discord_relay_seconds`, e richiede `Authorization: Bearer <METRICS_SECRET>` (restituendo `401` se `METRICS_SECRET` non è impostato sul gateway; l'overlay di Docker Compose passa `METRICS_SECRET` attraverso).
+
+Il gateway legge il corpo di ogni richiesta prima di occupare uno slot di invio. Imposta `INGRESS_SOURCE_READERS` e `INGRESS_READERS` sul gateway per limitare le letture concorrenti del corpo per indirizzo di origine e in totale (con valori predefiniti pari al doppio e al quadruplo di `ingress.ingressConcurrency`), e `INGRESS_READ_TIMEOUT_MS` per limitare il tempo di lettura del corpo (con valore predefinito pari alla metà di `ingress.interactionTimeoutMs`). Dietro un reverse proxy, dove le richieste condividono un unico indirizzo di origine, aumenta `INGRESS_SOURCE_READERS`.
+
+## Aggiornare e ruotare le chiavi [#upgrade-and-rotate-keys]
+
+I token bot, i segreti dei client e le interazioni in coda sono protetti con chiavi derivate da `CREDS_KEY` e vincolati al record a cui appartengono. Questa release modifica il modo in cui le interazioni in coda vengono memorizzate, quindi un processo API più vecchio non può leggerle. Durante l'aggiornamento, arresta il gateway e lascia che la coda si svuoti prima di sostituire l'API, e non ruotare `CREDS_KEY` nello stesso riavvio.
+
+<Callout type="warning" title="CREDS_KEY protegge più di Discord">
+`CREDS_KEY` cifra anche le chiavi API degli utenti, le credenziali di plugin e MCP e i token Slack, e per questi non esiste un lettore della chiave precedente. Modificarla li rende illeggibili. Effettua la rotazione solo su un'installazione che non memorizza tali credenziali, oppure inserisci nuovamente le credenziali dopo la modifica.
+</Callout>
+
+Per ruotare `CREDS_KEY` per Discord:
+
+<Steps>
+<Step>
+
+Interrompi il gateway e attendi che le interazioni in coda siano state smaltite. Scadono dopo al massimo 15 minuti.
+
+</Step>
+<Step>
+
+Imposta `CREDS_KEY_PREVIOUS` sul valore attuale di `CREDS_KEY`, imposta `CREDS_KEY` su una nuova chiave esadecimale di 64 caratteri, quindi riavvia LibreChat e avvia il gateway. Discord legge i valori cifrati con una delle due chiavi e cifra i nuovi valori con `CREDS_KEY`.
+
+</Step>
+<Step>
+
+In **Impostazioni → Integrazioni → Discord**, apri ciascuna applicazione, seleziona **Gestisci** accanto a **Credenziali** e salva con i campi delle credenziali vuoti. Le credenziali vengono nuovamente sigillate con la nuova chiave; i comandi registrati e gli account collegati continuano a funzionare.
+
+</Step>
+<Step>
+
+Dopo che ogni applicazione è stata salvata e che sia trascorso `discord.inbox.retentionMs` (24 ore per impostazione predefinita), rimuovi `CREDS_KEY_PREVIOUS` e riavvia.
+
+</Step>
+</Steps>
+
+`CREDS_KEY_PREVIOUS` deve essere una chiave esadecimale di 64 caratteri quando impostata. Qualsiasi altro valore impedisce a Discord di leggere i dati memorizzati finché non lo correggi.
+
+## Prossimi passaggi [#next-steps]
+
+<Cards num={2}>
+  <Card title="Usa gli agenti in Discord" href="/docs/features/agent_channels/discord/using_discord" arrow>
+    Collega un account e poni domande all'agente.
+  </Card>
+  <Card title="Sicurezza e permessi" href="/docs/features/agent_channels/security" arrow>
+    Cosa concede e cosa non concede il collegamento.
+  </Card>
+</Cards>
