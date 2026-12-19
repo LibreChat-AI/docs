@@ -3,6 +3,7 @@ import OpenAIIcon from '@/components/icons/providers/openai'
 import AnthropicIcon from '@/components/icons/providers/anthropic'
 import GoogleIcon from '@/components/icons/providers/google'
 import AzureIcon from '@/components/icons/providers/azure'
+import BullModelIcon from '@/components/icons/providers/bullmodel'
 import AWSIcon from '@/components/icons/providers/aws'
 import MistralIcon from '@/components/icons/providers/mistral'
 import XAIIcon from '@/components/icons/providers/xai'
@@ -47,6 +48,7 @@ const providers = [
   { id: 'groq', name: 'Groq', icon: GroqIcon },
   { id: 'anyscale', name: 'Anyscale', icon: AnyscaleIcon },
   { id: 'apipie', name: 'APIpie', icon: ApipieIcon },
+  { id: 'bullmodel', name: 'BullModel', icon: BullModelIcon },
   { id: 'cloudflare', name: 'Cloudflare Workers AI', icon: CloudflareIcon },
   { id: 'cohere', name: 'Cohere', icon: CohereIcon },
   { id: 'databricks', name: 'Databricks', icon: DatabricksIcon },
