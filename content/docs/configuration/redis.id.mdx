@@ -6,7 +6,7 @@ description: >-
   LibreChat
 ---
 
-Panduan ini membahas cara mengonfigurasi Redis untuk caching dan penyimpanan sesi di LibreChat. Redis memberikan peningkatan performa yang signifikan dan **diperlukan untuk penskalaan horizontal**—jika Anda menjalankan beberapa instance LibreChat di belakang load balancer, Redis memastikan status yang konsisten di semua instance.
+Panduan ini membahas cara mengonfigurasi Redis untuk caching dan penyimpanan sesi di LibreChat. Redis memberikan peningkatan performa yang signifikan dan **wajib digunakan untuk horizontal scaling**: jika Anda menjalankan beberapa instance LibreChat di belakang load balancer, Redis memastikan state yang konsisten di seluruh instance.
 
 ## Daftar Isi [#table-of-contents]
 
@@ -14,9 +14,15 @@ Panduan ini membahas cara mengonfigurasi Redis untuk caching dan penyimpanan ses
 - [Tipe Koneksi](#connection-types)
 - [Konfigurasi Keamanan](#security-configuration)
 - [Opsi Lanjutan](#advanced-options)
+- [Pemulihan Failover Replika](#replica-failover-recovery)
+- [Pemeriksaan Kesehatan](#health-checks)
 - [Penyesuaian Performa](#performance-tuning)
+- [Pengaturan Lanjutan Koneksi](#advanced-connection-tuning)
 - [Contoh Konfigurasi](#configuration-examples)
 - [Resumable Streams](#resumable-streams)
+- [Kompatibilitas Protokol Generasi](#generation-protocol-compatibility)
+- [Stream Delta Coalescing](#stream-delta-coalescing)
+- [Koordinasi Katalog MCP](#mcp-catalog-coordination)
 
 ## Pengaturan Dasar [#basic-setup]
 
@@ -108,7 +114,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**Catatan**: Variabel username/password terpisah akan mengesampingkan kredensial di dalam URI jika keduanya disediakan.
+**Catatan**: Kredensial yang disematkan di `REDIS_URI` lebih diutamakan. `REDIS_USERNAME` dan `REDIS_PASSWORD` hanya digunakan sebagai cadangan ketika URI tidak memiliki username atau password.
 
 ### Konfigurasi TLS [#tls-configuration]
 
@@ -192,7 +198,7 @@ REDIS_MAX_LISTENERS=40
 
 ### Connection Keep-Alive [#connection-keep-alive]
 
-Konfigurasikan interval ping Redis untuk menjaga koneksi:
+Konfigurasikan heartbeat Redis yang dibatasi tenggat waktu dan TCP keepalive:
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -200,14 +206,69 @@ Konfigurasikan interval ping Redis untuk menjaga koneksi:
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **Penting**:
 
 - Mengatur `REDIS_PING_INTERVAL=0` atau menghilangkannya akan menonaktifkan ping sepenuhnya
 - Hanya tetapkan nilai positif (dalam detik) jika Anda mengalami masalah waktu tunggu koneksi (connection timeout)
-- Interval ditentukan dalam detik dan berlaku untuk klien IoRedis maupun Keyv Redis.
+- `REDIS_PING_INTERVAL` ditentukan dalam detik dan mengontrol heartbeat ioredis utama opsional
+- Pelanggan pub/sub khusus menggunakan interval default-on mereka sendiri karena soket mati yang tidak aktif mungkin tidak terdeteksi; atur `REDIS_SUBSCRIBER_PING_INTERVAL=0` untuk menonaktifkan heartbeat tersebut.
+- Setiap heartbeat yang diaktifkan menggunakan `REDIS_PING_TIMEOUT` sebagai tenggat waktu responsnya dan akan menyambungkan kembali soket saat PING tidak mendapatkan jawaban.
+- `REDIS_KEEP_ALIVE` mengonfigurasi soket TCP ioredis secara independen dari PING tingkat aplikasi
 - Nilai contoh: `300` (5 menit), `600` (10 menit), `60` (1 menit)
+
+### Pemulihan Failover Replikasi [#replica-failover-recovery]
+
+Klien Redis sekarang terus mencoba menghubungkan ulang setelah gangguan berkepanjangan secara default: `REDIS_RETRY_MAX_ATTEMPTS=0` berarti percobaan tanpa batas, menggantikan default sebelumnya yaitu `10`. Nilai positif eksplisit tetap membatasi jumlah percobaan ulang; `REDIS_RETRY_MAX_DELAY` membatasi penundaan koneksi ulang (default `3000` ms). Pendaftaran subscriber tetap bertahan setelah koneksi ulang, tetapi penulisan aplikasi yang statusnya tidak pasti tidak diputar ulang secara otomatis. Koneksi ulang tidak mencoba ulang permintaan pengguna yang gagal dan tidak memulai ulang proses Agent.
+
+Selama failover Sentinel, replika Redis yang diturunkan statusnya dapat tetap membuka soket yang ada sambil menolak penulisan dengan `READONLY`. LibreChat mendeteksi respons ini pada klien Keyv non-cluster, memutus koneksi yang sudah kedaluwarsa, dan melakukan koneksi ulang sehingga primary saat ini dapat diselesaikan tanpa perlu memulai ulang aplikasi.
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+Interval ini melakukan debounce pada upaya penyambungan kembali selama lonjakan penulisan yang gagal. Klien Redis Cluster dikecualikan karena mereka menggunakan topologi klaster asli dan penanganan pengalihan.
+
+### Pemeriksaan Kesehatan [#health-checks]
+
+LibreChat menyediakan tiga endpoint probe. Hanya `/readyz` yang mencerminkan status Redis:
+
+| Endpoint | Mengembalikan `200 OK` | Mengembalikan `503 NOT_READY` |
+| --- | --- | --- |
+| `/livez` | Kapan pun proses sedang melayani permintaan | Tidak pernah |
+| `/health` | Kapan pun proses sedang melayani permintaan | Tidak pernah |
+| `/readyz` | Setelah startup selesai dan, dengan `USE_REDIS=true`, selama Redis terhubung | Sebelum startup selesai, selama Redis diaktifkan tetapi tidak terhubung, atau selama proses sedang dimatikan |
+
+Ketika Redis dimulai ulang, mengalami failover, atau tidak dapat dijangkau lebih lama dari jendela retry klien, permintaan yang bergantung padanya (masuk, sesi, batas laju) akan gagal hingga koneksi kembali. Selama itu, `/readyz` merespons `503`, sehingga load balancer atau probe kesiapan Kubernetes berhenti merutekan lalu lintas ke instance tersebut. Respons kembali menjadi `200` segera setelah Redis terhubung kembali, tanpa perlu restart. Saat Redis diaktifkan, setiap klien Redis harus terhubung; untuk Redis Cluster, ini mencakup setiap node primary.
+
+Arahkan pemeriksaan kesiapan (readiness) ke `/readyz` dan pemeriksaan keaktifan (liveness) ke `/livez`. Jangan sertakan Redis dalam pemeriksaan liveness: probe liveness yang gagal saat Redis mengalami gangguan akan me-restart setiap pod sekaligus dan tidak dapat memulihkan Redis.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` tidak menunggu koneksi yang terputus sebentar secara otomatis, jadi gunakan `failureThreshold` untuk menentukan berapa lama gangguan harus berlangsung sebelum lalu lintas dihentikan.
 
 ### Selective In-Memory Caching [#selective-in-memory-caching]
 
@@ -215,35 +276,46 @@ Paksa namespace cache tertentu untuk menggunakan penyimpanan in-memory meskipun 
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+Ketika tidak diatur, nilai defaultnya adalah `CONFIG_STORE,APP_CONFIG`, sehingga konfigurasi yang berasal dari `librechat.yaml` tetap berada di setiap container. Mengatur variabel ini **menggantikan** nilai default, bukan menambahkannya, jadi sertakan `CONFIG_STORE,APP_CONFIG` dalam daftar Anda kecuali Anda ingin namespace tersebut disimpan di Redis. Atur variabel ini ke string kosong untuk mengarahkan semua namespace melalui Redis.
 
 Kunci cache yang valid (dari enum `CacheKeys` di `librechat-data-provider`):
 
-| Key                       | Description               |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | Penyimpanan konfigurasi   |
-| `ROLES`                   | Peran pengguna            |
-| `PLUGINS`                 | Data plugin               |
-| `GEN_TITLE`               | Judul yang dihasilkan     |
-| `TOOLS`                   | Data alat                 |
-| `MODELS_CONFIG`           | Konfigurasi model         |
-| `MODEL_QUERIES`           | Kueri model               |
-| `STARTUP_CONFIG`          | Konfigurasi awal          |
-| `ENDPOINT_CONFIG`         | Konfigurasi endpoint      |
-| `TOKEN_CONFIG`            | Konfigurasi token         |
-| `APP_CONFIG`              | Konfigurasi aplikasi      |
-| `ABORT_KEYS`              | Kunci pembatalan          |
-| `BANS`                    | Data pemblokiran          |
-| `ENCODED_DOMAINS`         | Domain terenkripsi        |
-| `AUDIO_RUNS`              | Proses pemrosesan audio   |
-| `MESSAGES`                | Pesan                     |
-| `FLOWS`                   | Data alur                 |
-| `PENDING_REQ`             | Permintaan tertunda       |
-| `S3_EXPIRY_INTERVAL`      | Interval kedaluwarsa S3   |
-| `OPENID_EXCHANGED_TOKENS` | Token yang ditukar OpenID |
-| `OPENID_SESSION`          | Sesi OpenID               |
-| `SAML_SESSION`            | Sesi SAML                 |
+| Key | Description |
+| --- | --- |
+| `CONFIG_STORE` | Penyimpanan konfigurasi |
+| `TOOL_CACHE` | Cache alat (plugin, alat MCP, definisi alat) |
+| `ROLES` | Peran pengguna |
+| `USER_PRINCIPALS` | Keanggotaan grup yang digunakan untuk menyelesaikan principal ACL |
+| `PROMPT_GROUPS_ACCESS` | Kumpulan ID akses grup prompt |
+| `AGENT_LINKED_INSTRUCTIONS` | Instruksi yang telah diselesaikan dari grup prompt yang ditautkan ke agen |
+| `SANDBOX_PREWARM` | Status pemanasan awal sandbox kode per percakapan |
+| `GEN_TITLE` | Judul yang dihasilkan |
+| `TOOLS` | Data alat |
+| `MODELS_CONFIG` | Konfigurasi model |
+| `MODEL_QUERIES` | Kueri model |
+| `STARTUP_CONFIG` | Konfigurasi startup |
+| `ENDPOINT_CONFIG` | Konfigurasi endpoint |
+| `TOKEN_CONFIG` | Konfigurasi token |
+| `REASONING_CAPABILITIES` | Tingkat upaya penalaran per model untuk endpoint OpenRouter |
+| `PULL_REQUESTS` | Pencarian pull request dan masa tunggu batas laju GitHub |
+| `APP_CONFIG` | Konfigurasi aplikasi |
+| `ABORT_KEYS` | Kunci pembatalan |
+| `BANS` | Data pemblokiran |
+| `ENCODED_DOMAINS` | Domain yang dienkode |
+| `AUDIO_RUNS` | Proses pemrosesan audio |
+| `MESSAGES` | Pesan yang sedang diproses |
+| `FLOWS` | Status alur yang sedang berjalan |
+| `PENDING_REQ` | Permintaan yang tertunda |
+| `S3_EXPIRY_INTERVAL` | Interval kedaluwarsa S3 |
+| `OPENID_EXCHANGED_TOKENS` | Token OpenID yang ditukar |
+| `AUTH_USER_DOC` | Dokumen pengguna terautentikasi yang di-cache |
+| `OPENID_SESSION` | Sesi OpenID |
+| `SAML_SESSION` | Sesi SAML |
+| `ADMIN_OAUTH_EXCHANGE` | Kode pertukaran OAuth panel admin |
+| `PASSKEY_CHALLENGE` | Tantangan seremoni passkey yang tertunda |
 
 <Callout type="warn" title="Kunci tidak valid">
   Menggunakan kunci yang tidak valid (contohnya, `STATIC_CONFIG` yang sudah tidak digunakan lagi) akan menyebabkan kesalahan saat memulai. Hanya gunakan kunci dari tabel di atas.
@@ -255,10 +327,11 @@ Kunci cache yang valid (dari enum `CacheKeys` di `librechat-data-provider`):
 
 Aplikasi ini mengimplementasikan keep-alive koneksi yang dapat dikonfigurasi:
 
-- Interval ping dikontrol oleh variabel lingkungan `REDIS_PING_INTERVAL`
-- Perilaku default: Tidak ada ping (direkomendasikan untuk sebagian besar deployment)
-- Saat diaktifkan, melakukan ping ke klien IoRedis dan Keyv Redis pada interval yang ditentukan
-- Secara otomatis menghapus interval ping pada peristiwa pemutusan/penutupan
+- PING main-client dikendalikan oleh `REDIS_PING_INTERVAL` dan dinonaktifkan secara default
+- PING pelanggan khusus dikontrol oleh `REDIS_SUBSCRIBER_PING_INTERVAL` dan secara default diatur ke 15 detik
+- Heartbeats menggunakan `REDIS_PING_TIMEOUT` untuk mendeteksi soket yang mati secara diam-diam dan memaksa penyambungan kembali
+- TCP keepalive menggunakan `REDIS_KEEP_ALIVE`, secara independen dari heartbeat tingkat aplikasi
+- Timer heartbeat dibersihkan pada peristiwa disconnect atau close
 
 ### Strategi Cache [#cache-strategy]
 
@@ -266,6 +339,20 @@ Aplikasi ini menggunakan pendekatan klien ganda:
 
 - **Klien IoRedis**: Operasi Redis utama dengan pemberian awalan otomatis
 - **Klien Keyv Redis**: Operasi lapisan penyimpanan dengan penanganan awalan di `cacheFactory.js`
+
+### Pengaturan Lanjutan Koneksi [#advanced-connection-tuning]
+
+Variabel opsional ini mengatur perilaku koneksi dan operasi cache massal. Nilai default sudah sesuai untuk sebagian besar deployment.
+
+| Variabel | Default | Deskripsi |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | Batas waktu koneksi dalam milidetik. |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | Jumlah maksimum percobaan koneksi ulang sebelum menyerah. `0` berarti mencoba ulang tanpa batas. |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | Jeda maksimum antara percobaan koneksi ulang, dalam milidetik. |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | Antrikan perintah saat tidak terhubung. Atur ke `false` untuk langsung menggagalkannya. |
+| `REDIS_SCAN_COUNT` | `1000` | Petunjuk `COUNT` untuk operasi `SCAN` saat mencari kunci berdasarkan pola. |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | Jumlah kunci yang dihapus per batch dalam penghapusan massal. |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | Lama waktu dalam milidetik cache registri MCP disimpan. Ketidaksinkronan antar-instans dapat mencapai dua kali nilai ini. `0` menonaktifkan snapshot lokal, sehingga setiap pembacaan dikirim ke Redis. |
 
 ### Optimalisasi Memori [#memory-optimization]
 
@@ -292,7 +379,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### Pengaturan Klaster [#cluster-setup]
@@ -307,33 +394,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## Resumable Streams [#resumable-streams]
 
-Redis mengaktifkan [Resumable Streams](/docs/features/resumable_streams) untuk deployment yang diskalakan secara horizontal. Saat diaktifkan, respons AI dapat terhubung kembali dan dilanjutkan dengan mulus di seluruh instance server.
+[Resumable Streams](/docs/features/resumable_streams) menyimpan setiap respons yang sedang berlangsung di dalam job store sehingga klien dapat terhubung kembali dan mengejar ketertinggalan. Satu instance LibreChat menyimpan store tersebut di memori dan tidak memerlukan konfigurasi apa pun. Dengan beberapa instance di belakang load balancer, koneksi ulang dapat mengarah ke instance yang berbeda dari instance yang sedang menghasilkan respons, sehingga store harus dibagikan melalui Redis.
 
-**Penting:** Saat `USE_REDIS=true`, aliran yang dapat dilanjutkan (resumable streams) secara otomatis menggunakan Redis untuk koordinasi lintas instans. Ini adalah pengaturan yang direkomendasikan untuk penyebaran berskala horizontal di mana pengguna mungkin terhubung ke instans server yang berbeda.
+Stream menggunakan Redis secara otomatis saat `USE_REDIS=true`. `USE_REDIS_STREAMS` menimpa perilaku tersebut: setel ke `false` untuk menyimpan stream di memori sementara Redis melayani cache, atau ke `true` untuk menyatakannya secara eksplisit.
 
-**Catatan:** Jika Anda menjalankan satu instans LibreChat, Redis untuk *resumable streams* biasanya berlebihan—mode *in-memory* bawaan sudah berfungsi dengan baik. Redis menjadi penting ketika Anda memiliki beberapa instans LibreChat di belakang *load balancer*, di mana penyambungan kembali pengguna mungkin diarahkan ke server yang berbeda dari tempat *stream* mereka dimulai.
-
-### Konfigurasi [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### Manfaat Utama (untuk Penskalaan Horizontal) [#key-benefits-for-horizontal-scaling]
+Dengan Redis, potongan (chunk) stream ditulis ke Redis Streams, metadata job ke hashes, dan event langsung diteruskan melalui Pub/Sub, sehingga instance mana pun dapat melayani koneksi ulang.
 
-- **Cross-instance continuity**: Pengguna dapat memulai pembuatan di satu server dan melanjutkannya di server lain
-- **Rolling deployments**: Stream aktif tetap bertahan saat server dimulai ulang
-- **Sinkronisasi multi-tab**: Percakapan yang sama tersinkronisasi di berbagai tab browser dalam lingkungan *load-balanced*
-- **Ketahanan koneksi**: Penyambungan kembali otomatis terlepas dari server mana yang menangani permintaan tersebut
+Proses agen terjadwal yang dapat dijeda untuk persetujuan alat atau pertanyaan kepada pengguna memerlukan Redis streams; tanpanya, proses tersebut akan gagal dengan error yang meminta Anda mengatur `USE_REDIS_STREAMS=true`.
+
+### Kompatibilitas Protokol Generasi [#generation-protocol-compatibility]
+
+Klien LibreChat saat ini menegosiasikan protokol generasi v2 secara otomatis dengan setiap penyimpanan generasi bawaan. Tidak diperlukan pengaturan deployment. Generasi yang sudah ada dengan penanda protokol-v1 yang eksplisit atau tersimpan akan tetap mempertahankan perilaku v1 yang tidak dapat diubah melalui steering, pause/resume, retry, dan recovery hingga selesai.
+
+Untuk pembaruan bergulir (rolling upgrade), setiap image API dan worker yang berjalan harus menyertakan jembatan kompatibilitas v2:
+
+- Setiap image API dan worker menjalankan LibreChat `v0.8.8-rc1` atau yang lebih baru.
+- Helm chart `2.0.8` atau yang lebih baru memilih image default yang kompatibel; penggantian image kustom tetap harus memenuhi persyaratan image di atas.
+
+Saat melakukan peningkatan dari rilis yang lebih lama, lakukan *cold handoff*: hentikan setiap replika API dan worker yang lama sebelum memulai image yang baru. Hal ini mencegah biner pra-v2 dan v2 otomatis berbagi status generasi di Redis.
+
+<Callout type="warning" title="Keamanan deployment bergulir">
+  Jangan menjalankan rilis yang lebih lama dari `v0.8.8-rc1` terhadap status generasi Redis yang sama dengan replika saat ini. Sebelum melakukan rollback di bawah batas kompatibilitas tersebut, pastikan terlebih dahulu bahwa replika saat ini dan generasi protocol-v2 telah dikosongkan (drained).
+</Callout>
+
+Aliran pembuatan dalam memori (in-memory generation streams) juga menegosiasikan protokol v2 secara otomatis dan tidak membagikan status pembuatan di seluruh proses.
+
+### Penggabungan Delta Stream [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS` mengelompokkan delta streaming ke dalam penulisan Redis berbasis jendela waktu untuk mengurangi round trip pada laju token yang tinggi. Nilai defaultnya adalah `25` (milidetik), `0` mempublikasikan setiap delta secara terpisah, dan nilainya dibatasi maksimal `1000`. Jendela yang lebih besar menambah latensi pengiriman hingga satu jendela penuh, dan delta yang masih tertahan di buffer saat sebuah instance mengalami crash akan hilang. Pertahankan nilainya pada atau di bawah kecepatan penghalusan stream (`streamRate`, 25 ms secara default). Frame chunk individual tetap dipublikasikan bersama batch, sehingga subscriber yang tidak memahami batch tetap berfungsi. Stream in-memory tidak terpengaruh.
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### Konfigurasi Klaster [#cluster-configuration]
 
-Untuk penyebaran Redis Cluster, LibreChat secara otomatis menggunakan kunci dengan hash-tag untuk memastikan operasi stream tetap berada dalam slot cluster yang sama:
+Untuk deployment Redis Cluster, LibreChat menggunakan kunci ber-hash-tag sehingga kunci-kunci sebuah stream tetap berada di slot cluster yang sama:
 
 ```bash
 USE_REDIS=true
@@ -342,4 +446,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-Lihat [Resumable Streams](/docs/features/resumable_streams) untuk detail lebih lanjut mengenai fitur ini.
+### Pemecahan Masalah [#troubleshooting]
+
+Jika respons tidak dilanjutkan setelah koneksi ulang dalam deployment multi-instance, periksa bahwa setiap instance memiliki nilai `USE_REDIS` dan `USE_REDIS_STREAMS` yang sama serta dapat terhubung ke Redis, misalnya dengan `redis-cli ping` dari host LibreChat.
+
+## Koordinasi Katalog MCP [#mcp-catalog-coordination]
+
+Saat Redis diaktifkan, LibreChat mengoordinasikan katalog alat MCP tingkat aplikasi di seluruh replika. Publikasi saat startup, sinkronisasi penyambungan kembali, dan pembaruan `notifications/tools/list_changed` menggunakan penanda generasi dan revisi sehingga replika yang kedaluwarsa tidak dapat menimpa katalog yang lebih baru.
+
+Deployment Redis Cluster menggunakan kunci katalog yang aman untuk slot serta operasi pembaruan; tidak ada pengaturan Redis MCP terpisah yang diperlukan. Lihat [Konfigurasi server MCP](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information) untuk perilaku katalog dinamis dan kesiapan OAuth.

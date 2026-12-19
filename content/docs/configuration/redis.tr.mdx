@@ -6,7 +6,7 @@ description: >-
   kurulumu
 ---
 
-Bu kılavuz, LibreChat içinde önbelleğe alma ve oturum depolama için Redis'in nasıl yapılandırılacağını kapsar. Redis, önemli performans iyileştirmeleri sağlar ve **yatay ölçeklendirme için gereklidir**; eğer bir yük dengeleyicinin arkasında birden fazla LibreChat örneği çalıştırıyorsanız, Redis tüm örnekler arasında tutarlı bir durum sağlar.
+Bu kılavuz, LibreChat'te önbellekleme ve oturum depolama için Redis'in nasıl yapılandırılacağını kapsar. Redis önemli performans iyileştirmeleri sağlar ve **yatay ölçekleme için gereklidir**: birden fazla LibreChat örneğini bir yük dengeleyicinin arkasında çalıştırıyorsanız, Redis tüm örnekler genelinde tutarlı durumu güvence altına alır.
 
 ## İçindekiler [#table-of-contents]
 
@@ -14,9 +14,15 @@ Bu kılavuz, LibreChat içinde önbelleğe alma ve oturum depolama için Redis'i
 - [Bağlantı Türleri](#connection-types)
 - [Güvenlik Yapılandırması](#security-configuration)
 - [Gelişmiş Seçenekler](#advanced-options)
+- [Replica Failover Recovery](#replica-failover-recovery)
+- [Sağlık Kontrolleri](#health-checks)
 - [Performans Ayarı](#performance-tuning)
+- [Gelişmiş Bağlantı Ayarları](#advanced-connection-tuning)
 - [Yapılandırma Örnekleri](#configuration-examples)
 - [Devam Ettirilebilir Akışlar](#resumable-streams)
+- [Nesil Protokolü Uyumluluğu](#generation-protocol-compatibility)
+- [Stream Delta Coalescing](#stream-delta-coalescing)
+- [MCP Katalog Koordinasyonu](#mcp-catalog-coordination)
 
 ## Temel Kurulum [#basic-setup]
 
@@ -108,7 +114,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**Not**: Her ikisi de sağlandığında, ayrı kullanıcı adı/parola değişkenleri URI içindeki kimlik bilgilerini geçersiz kılar.
+**Not**: `REDIS_URI` içinde gömülü kimlik bilgileri öncelikli olur. `REDIS_USERNAME` ve `REDIS_PASSWORD` yalnızca URI'de kullanıcı adı veya parola bulunmadığında yedek olarak kullanılır.
 
 ### TLS Yapılandırması [#tls-configuration]
 
@@ -192,7 +198,7 @@ REDIS_MAX_LISTENERS=40
 
 ### Connection Keep-Alive [#connection-keep-alive]
 
-Bağlantıları sürdürmek için Redis ping aralıklarını yapılandırın:
+Süre sınırı olan Redis sinyallerini (heartbeats) ve TCP keepalive ayarlarını yapılandırın:
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -200,14 +206,69 @@ Bağlantıları sürdürmek için Redis ping aralıklarını yapılandırın:
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **Önemli**:
 
 - `REDIS_PING_INTERVAL=0` değerini ayarlamak veya bu değişkeni atlamak, ping işlemini tamamen devre dışı bırakır.
 - Yalnızca bağlantı zaman aşımı sorunları yaşıyorsanız pozitif bir değer (saniye cinsinden) ayarlayın
-- Aralık saniye cinsinden belirtilir ve hem IoRedis hem de Keyv Redis istemcileri için geçerlidir
+- `REDIS_PING_INTERVAL` saniye cinsinden belirtilir ve isteğe bağlı ana ioredis sinyalini (heartbeat) kontrol eder
+- Özel pub/sub aboneleri, boşta kalan bir ölü soketin aksi takdirde tespit edilememesi nedeniyle kendi varsayılan açık aralıklarını kullanırlar; bu sinyali (heartbeat) devre dışı bırakmak için `REDIS_SUBSCRIBER_PING_INTERVAL=0` olarak ayarlayın.
+- Etkinleştirilen her heartbeat, yanıt son tarihi olarak `REDIS_PING_TIMEOUT` değerini kullanır ve bir PING yanıtsız kaldığında soketi yeniden bağlar.
+- `REDIS_KEEP_ALIVE`, ioredis TCP soketini uygulama düzeyindeki PING'lerden bağımsız olarak yapılandırır
 - Örnek değerler: `300` (5 dakika), `600` (10 dakika), `60` (1 dakika)
+
+### Replica Failover Kurtarma [#replica-failover-recovery]
+
+Redis istemcileri artık uzun süreli kesintilerden sonra varsayılan olarak yeniden bağlanmaya devam ediyor: `REDIS_RETRY_MAX_ATTEMPTS=0` sınırsız deneme anlamına gelir ve önceki varsayılan olan `10` değerinin yerini alır. Açıkça belirtilen pozitif değerler yeniden deneme sayısını hâlâ sınırlar; `REDIS_RETRY_MAX_DELAY` yeniden bağlanma gecikmesinin üst sınırını belirler (varsayılan `3000` ms). Abone kayıtları yeniden bağlanmalarda korunur, ancak belirsiz uygulama yazma işlemleri otomatik olarak yeniden oynatılmaz. Yeniden bağlanma, başarısız bir kullanıcı isteğini yeniden denemez ve bir Agent çalışmasını yeniden başlatmaz.
+
+Bir Sentinel yük devretme (failover) sırasında, indirgenmiş bir Redis replikası, `READONLY` ile yazma işlemlerini reddederken mevcut bir soketi açık tutabilir. LibreChat, küme dışı (non-cluster) Keyv istemcisinde bu yanıtı algılar, eski bağlantıyı sonlandırır ve uygulamayı yeniden başlatmaya gerek kalmadan mevcut birincil (primary) sunucunun çözümlenebilmesi için yeniden bağlanır.
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+Aralık, başarısız yazma işlemlerinin yoğun olduğu durumlarda yeniden bağlanma denemelerini geciktirir (debounce). Redis Cluster istemcileri, yerel küme topolojisini ve yönlendirme yönetimini kullandıkları için bu kapsamın dışındadır.
+
+### Sağlık Kontrolleri [#health-checks]
+
+LibreChat üç adet probe endpoint'i sunar. Yalnızca `/readyz` Redis durumunu yansıtır:
+
+| Endpoint | `200 OK` döndürür | `503 NOT_READY` döndürür |
+| --- | --- | --- |
+| `/livez` | Süreç istekleri sunduğunda her zaman | Hiçbir zaman |
+| `/health` | Süreç istekleri sunduğunda her zaman | Hiçbir zaman |
+| `/readyz` | Başlatma tamamlandıktan sonra ve `USE_REDIS=true` ise Redis bağlı olduğu sürece | Başlatma tamamlanmadan önce, Redis etkinken bağlantı kesildiğinde veya süreç kapatılırken |
+
+Redis yeniden başlatıldığında, arıza yaşadığında veya istemcinin yeniden deneme süresinden daha uzun bir süre erişilemez olduğunda, buna bağlı istekler (oturum açma, oturumlar, hız sınırları) bağlantı geri gelene kadar başarısız olur. Bu süre boyunca `/readyz` `503` yanıtı verir, bu nedenle bir yük dengeleyici veya Kubernetes hazırlık probu trafiği o örneğe yönlendirmeyi durdurur. Redis yeniden bağlandığı anda, yeniden başlatma gerekmeden `200` yanıtına geri döner. Redis etkinleştirildiğinde, her Redis istemcisinin bağlı olması gerekir; bir Redis Cluster için bu, her primary düğümü kapsar.
+
+Hazır olma kontrollerini `/readyz` adresine, canlılık kontrollerini `/livez` adresine yönlendirin. Redis'i canlılık kontrolünün dışında tutun: Redis kesintisi sırasında başarısız olan bir canlılık probu tüm pod'ları aynı anda yeniden başlatır ve Redis'in geri gelmesini sağlayamaz.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` kısa süreli yeniden bağlanmaları kendi başına beklemez; bu nedenle bir kesintinin ne kadar sürdüğünde trafiğin geri çekileceğine karar vermek için `failureThreshold` değerini kullanın.
 
 ### Seçici Bellek İçi Önbelleğe Alma [#selective-in-memory-caching]
 
@@ -215,35 +276,46 @@ Redis etkinleştirildiğinde bile belirli önbellek ad alanlarını bellek içi 
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+Ayarlanmadığında varsayılan değer `CONFIG_STORE,APP_CONFIG` olur; böylece `librechat.yaml` dosyasından türetilen yapılandırma her konteyner için ayrı kalır. Bu değişkeni ayarlamak varsayılanı **değiştirir**, ona ekleme yapmaz. Bu nedenle, bu ad alanlarının Redis'te tutulmasını istemiyorsanız listenize `CONFIG_STORE,APP_CONFIG` değerini eklemeyi unutmayın. Tüm ad alanlarını Redis üzerinden yönlendirmek için değeri boş bir dize olarak ayarlayın.
 
 Geçerli önbellek anahtarları (`librechat-data-provider` içindeki `CacheKeys` enum'ından):
 
-| Anahtar                    | Açıklama                  |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | Yapılandırma deposu       |
-| `ROLES`                   | Kullanıcı rolleri         |
-| `PLUGINS`                 | Eklenti verileri          |
-| `GEN_TITLE`               | Oluşturulan başlıklar     |
-| `TOOLS`                   | Araç verileri             |
-| `MODELS_CONFIG`           | Model yapılandırması      |
-| `MODEL_QUERIES`           | Model sorguları           |
-| `STARTUP_CONFIG`          | Başlangıç yapılandırması  |
-| `ENDPOINT_CONFIG`         | Endpoint yapılandırması   |
-| `TOKEN_CONFIG`            | Token yapılandırması      |
-| `APP_CONFIG`              | Uygulama yapılandırması   |
-| `ABORT_KEYS`              | İptal anahtarları         |
-| `BANS`                    | Yasaklama verileri        |
-| `ENCODED_DOMAINS`         | Kodlanmış alan adları     |
-| `AUDIO_RUNS`              | Ses işleme çalışmaları    |
-| `MESSAGES`                | Mesajlar                  |
-| `FLOWS`                   | Akış verileri             |
-| `PENDING_REQ`             | Bekleyen istekler         |
-| `S3_EXPIRY_INTERVAL`      | S3 sona erme aralıkları   |
-| `OPENID_EXCHANGED_TOKENS` | OpenID takas edilen tokenlar |
-| `OPENID_SESSION`          | OpenID oturumları         |
-| `SAML_SESSION`            | SAML oturumları           |
+| Anahtar | Açıklama |
+| --- | --- |
+| `CONFIG_STORE` | Yapılandırma deposu |
+| `TOOL_CACHE` | Araç önbelleği (eklentiler, MCP araçları, araç tanımları) |
+| `ROLES` | Kullanıcı rolleri |
+| `USER_PRINCIPALS` | ACL prensiplerini çözümlemek için kullanılan grup üyelikleri |
+| `PROMPT_GROUPS_ACCESS` | Prompt grubu erişim kimliği kümeleri |
+| `AGENT_LINKED_INSTRUCTIONS` | Bir agent'ın bağlı prompt gruplarının çözümlenmiş talimatları |
+| `SANDBOX_PREWARM` | Konuşma başına kod sandbox ön ısıtma durumu |
+| `GEN_TITLE` | Oluşturulmuş başlıklar |
+| `TOOLS` | Araç verileri |
+| `MODELS_CONFIG` | Model yapılandırması |
+| `MODEL_QUERIES` | Model sorguları |
+| `STARTUP_CONFIG` | Başlangıç yapılandırması |
+| `ENDPOINT_CONFIG` | Endpoint yapılandırması |
+| `TOKEN_CONFIG` | Token yapılandırması |
+| `REASONING_CAPABILITIES` | OpenRouter endpoint'leri için model başına akıl yürütme çabası |
+| `PULL_REQUESTS` | Pull request sorguları ve GitHub hız sınırı bekleme süreleri |
+| `APP_CONFIG` | Uygulama yapılandırması |
+| `ABORT_KEYS` | İptal anahtarları |
+| `BANS` | Yasaklama verileri |
+| `ENCODED_DOMAINS` | Kodlanmış alan adları |
+| `AUDIO_RUNS` | Ses işleme çalıştırmaları |
+| `MESSAGES` | Devam eden mesajlar |
+| `FLOWS` | Devam eden akış durumları |
+| `PENDING_REQ` | Bekleyen istekler |
+| `S3_EXPIRY_INTERVAL` | S3 son kullanma aralıkları |
+| `OPENID_EXCHANGED_TOKENS` | OpenID değiş tokuş edilmiş tokenlar |
+| `AUTH_USER_DOC` | Önbelleğe alınmış kimliği doğrulanmış kullanıcı belgeleri |
+| `OPENID_SESSION` | OpenID oturumları |
+| `SAML_SESSION` | SAML oturumları |
+| `ADMIN_OAUTH_EXCHANGE` | Yönetici paneli OAuth değiş tokuş kodları |
+| `PASSKEY_CHALLENGE` | Bekleyen passkey töreni meydan okumaları |
 
 <Callout type="warn" title="Geçersiz anahtarlar">
   Geçersiz bir anahtar (örneğin, kullanımdan kaldırılmış `STATIC_CONFIG`) kullanmak başlatma hatasına neden olacaktır. Yalnızca yukarıdaki tablodaki anahtarları kullanın.
@@ -255,10 +327,11 @@ Geçerli önbellek anahtarları (`librechat-data-provider` içindeki `CacheKeys`
 
 Uygulama, yapılandırılabilir bağlantı canlı tutma (keep-alive) özelliğini uygular:
 
-- Ping aralıkları `REDIS_PING_INTERVAL` ortam değişkeni ile kontrol edilir.
-- Varsayılan davranış: Ping atma yok (çoğu dağıtım için önerilir)
-- Etkinleştirildiğinde, hem IoRedis hem de Keyv Redis istemcilerine belirtilen aralıklarla ping gönderir
-- Bağlantı kesilmesi/kapatılması olaylarında ping aralıklarını otomatik olarak temizler
+- Ana istemci PING'leri `REDIS_PING_INTERVAL` tarafından kontrol edilir ve varsayılan olarak devre dışıdır
+- Özel abone PING'leri `REDIS_SUBSCRIBER_PING_INTERVAL` tarafından kontrol edilir ve varsayılan olarak 15 saniyedir.
+- Heartbeats, sessizce ölü soketleri tespit etmek ve yeniden bağlanmaya zorlamak için `REDIS_PING_TIMEOUT` kullanır.
+- TCP keepalive, uygulama düzeyi sinyallerden (heartbeats) bağımsız olarak `REDIS_KEEP_ALIVE` kullanır.
+- Bağlantı kesilmesi veya kapatma olaylarında Heartbeat zamanlayıcıları temizlenir
 
 ### Önbellek Stratejisi [#cache-strategy]
 
@@ -266,6 +339,20 @@ Uygulama, ikili bir istemci yaklaşımı kullanır:
 
 - **IoRedis istemcisi**: Otomatik önekleme ile birincil Redis işlemleri
 - **Keyv Redis istemcisi**: `cacheFactory.js` içinde önek işleme ile depolama katmanı işlemleri
+
+### Gelişmiş Bağlantı Ayarları [#advanced-connection-tuning]
+
+Bu isteğe bağlı değişkenler bağlantı davranışını ve toplu önbellek işlemlerini ayarlar. Varsayılan değerler çoğu dağıtım için uygundur.
+
+| Değişken | Varsayılan | Açıklama |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | Milisaniye cinsinden bağlantı zaman aşımı. |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | Pes etmeden önce yapılacak maksimum yeniden bağlanma denemesi sayısı. `0` değeri sınırsız yeniden deneme yapar. |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | Yeniden bağlanma denemeleri arasındaki maksimum gecikme, milisaniye cinsinden. |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | Bağlantı kesikken komutları kuyruğa alır. Komutların hemen başarısız olmasını sağlamak için `false` olarak ayarlayın. |
+| `REDIS_SCAN_COUNT` | `1000` | Anahtarları desene göre ararken `SCAN` işlemleri için `COUNT` ipucu. |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | Toplu silme işlemlerinde her partide silinen anahtar sayısı. |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | MCP kayıt defteri önbelleklerinin tutulduğu milisaniye süresi. Örnekler arası eski veri süresi bu değerin iki katına kadar ulaşabilir. `0` değeri yerel anlık görüntüyü devre dışı bırakır, böylece her okuma Redis'e gider. |
 
 ### Bellek Optimizasyonu [#memory-optimization]
 
@@ -292,7 +379,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### Küme Kurulumu [#cluster-setup]
@@ -307,33 +394,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## Devam Ettirilebilir Akışlar [#resumable-streams]
 
-Redis, yatay ölçekli dağıtımlar için [Resumable Streams](/docs/features/resumable_streams) özelliğini etkinleştirir. Etkinleştirildiğinde, yapay zeka yanıtları sunucu örnekleri arasında sorunsuz bir şekilde yeniden bağlanabilir ve kaldığı yerden devam edebilir.
+[Yeniden Başlatılabilir Akışlar](/docs/features/resumable_streams), devam eden her yanıtı bir iş deposunda tutar, böylece bir istemci yeniden bağlanabilir ve kaldığı yeri yakalayabilir. Tek bir LibreChat örneği bu depoyu bellekte tutar ve herhangi bir yapılandırma gerektirmez. Bir yük dengeleyicinin arkasında birden fazla örnek olduğunda, yeniden bağlanma, yanıtı üreten örnekten farklı bir örneğe ulaşabilir; bu nedenle depo Redis üzerinden paylaşılmalıdır.
 
-**Önemli:** `USE_REDIS=true` olduğunda, devam ettirilebilir akışlar (resumable streams) örnekler arası koordinasyon için otomatik olarak Redis kullanır. Bu, kullanıcıların farklı sunucu örneklerine bağlanabileceği yatay ölçeklendirilmiş dağıtımlar için önerilen kurulumdur.
+Akışlar, `USE_REDIS=true` olduğunda otomatik olarak Redis'i kullanır. `USE_REDIS_STREAMS` bu davranışı geçersiz kılar: Redis önbellekleri sunarken akışları bellekte tutmak için `false` olarak ayarlayın veya açıkça belirtmek için `true` olarak ayarlayın.
 
-**Not:** Eğer tek bir LibreChat örneği çalıştırıyorsanız, devam ettirilebilir akışlar için Redis genellikle gereksizdir; yerleşik bellek içi mod gayet iyi çalışır. Redis, bir yük dengeleyicinin arkasında birden fazla LibreChat örneğiniz olduğunda ve bir kullanıcının yeniden bağlantısı, akışının başladığı sunucudan farklı bir sunucuya denk gelebileceği durumlarda gerekli hale gelir.
-
-### Yapılandırma [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### Temel Avantajlar (Yatay Ölçeklendirme için) [#key-benefits-for-horizontal-scaling]
+Redis ile akış parçaları Redis Streams'e, iş meta verileri hash'lere yazılır ve canlı olaylar Pub/Sub üzerinden iletilir; bu sayede herhangi bir örnek yeniden bağlanma isteğini yanıtlayabilir.
 
-- **Örnekler arası süreklilik**: Kullanıcılar bir sunucuda oluşturma işlemini başlatıp diğerinde devam ettirebilirler
-- **Kademeli dağıtımlar**: Aktif akışlar sunucu yeniden başlatmalarından etkilenmez
-- **Çoklu sekme senkronizasyonu**: Aynı konuşma, yük dengelemeli bir ortamda birden fazla tarayıcı sekmesi arasında senkronize edilir
-- **Bağlantı dayanıklılığı**: İsteği hangi sunucunun işlediğine bakılmaksızın otomatik yeniden bağlanma
+Onay gerektiren bir araç çağrısı veya kullanıcıya bir soru için duraklayabilen zamanlanmış ajan çalıştırmaları Redis akışları gerektirir; bunlar olmadan bu çalıştırmalar `USE_REDIS_STREAMS=true` ayarını yapmanızı isteyen bir hatayla başarısız olur.
+
+### Generation Protocol Uyumluluğu [#generation-protocol-compatibility]
+
+Mevcut LibreChat istemcileri, her yerleşik üretim deposuyla otomatik olarak v2 üretim protokolünü müzakere eder. Herhangi bir dağıtım ayarı gerekmez. Açık veya kayıtlı bir v1 protokol işaretine sahip mevcut üretimler, tamamlanana kadar yönlendirme, duraklatma/devam ettirme, yeniden deneme ve kurtarma işlemleri boyunca değişmez v1 davranışlarını korurlar.
+
+Kademeli bir yükseltme için, çalışan her API ve worker imajı v2 uyumluluk köprüsünü içermelidir:
+
+- Her API ve worker imajı, LibreChat `v0.8.8-rc1` veya daha yeni bir sürümünü çalıştırır.
+- Helm chart `2.0.8` veya daha yeni sürümleri uyumlu bir varsayılan image seçer; özel bir image geçersiz kılma işlemi yine de yukarıdaki image gereksinimini karşılamalıdır.
+
+Daha eski bir sürümden yükseltme yaparken soğuk bir devir teslim gerçekleştirin: yeni imajı başlatmadan önce her bir eski API ve worker kopyasını durdurun. Bu, v2 öncesi ve otomatik-v2 ikili dosyalarının Redis'teki nesil durumunu paylaşmasını önler.
+
+<Callout type="warning" title="Kademeli dağıtım güvenliği">
+  `v0.8.8-rc1` sürümünden daha eski bir sürümü, mevcut replikalarla aynı Redis nesil durumu üzerinde çalıştırmayın. Bu uyumluluk sınırının altına geri dönmeden önce, mevcut replikaların ve protocol-v2 nesillerinin boşaltıldığından (drained) emin olun.
+</Callout>
+
+Bellek içi (in-memory) üretim akışları da protokol v2'yi otomatik olarak müzakere eder ve üretim durumunu süreçler arasında paylaşmaz.
+
+### Akış Delta Birleştirme (Stream Delta Coalescing) [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS`, yüksek token hızlarında gidiş dönüş sayısını azaltmak için akış deltalarını zaman pencerelerine göre gruplayıp Redis yazmalarını birleştirir. Varsayılan değeri `25` (milisaniye)dir, `0` her deltayı ayrı ayrı yayımlar ve değerler en fazla `1000` ile sınırlandırılır. Daha büyük bir pencere, en fazla bir pencere kadar ek teslimat gecikmesi ekler ve bir örnek çöktüğünde henüz tamponda bekleyen deltalar kaybolur. Değeri, akış yumuşatma periyodunun (`streamRate`, varsayılan olarak 25 ms) altında veya ona eşit tutun. Tekil chunk çerçeveleri, gruplarla birlikte yayımlanmaya devam eder; böylece grupları anlamayan aboneler çalışmaya devam eder. Bellek içi akışlar bundan etkilenmez.
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### Küme Yapılandırması [#cluster-configuration]
 
-Redis Cluster dağıtımları için LibreChat, akış işlemlerinin aynı küme yuvası (cluster slot) içinde kalmasını sağlamak amacıyla otomatik olarak hash-tag'li anahtarlar kullanır:
+Redis Cluster dağıtımlarında LibreChat, bir akışa ait anahtarların aynı küme slotunda kalmasını sağlamak için hash etiketli anahtarlar kullanır:
 
 ```bash
 USE_REDIS=true
@@ -342,4 +446,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-Bu özellik hakkında daha fazla bilgi için [Resumable Streams](/docs/features/resumable_streams) bölümüne bakın.
+### Sorun Giderme [#troubleshooting]
+
+Çok örnekli bir dağıtımda yeniden bağlanmanın ardından yanıtlar devam etmiyorsa, her örneğin aynı `USE_REDIS` ve `USE_REDIS_STREAMS` değerlerine sahip olduğunu ve Redis'e erişebildiğini kontrol edin; örneğin LibreChat sunucusundan `redis-cli ping` komutunu çalıştırarak.
+
+## MCP Katalog Koordinasyonu [#mcp-catalog-coordination]
+
+Redis etkinleştirildiğinde, LibreChat uygulama düzeyindeki MCP araç kataloglarını replikalar arasında koordine eder. Başlangıç yayını, yeniden bağlanma senkronizasyonu ve `notifications/tools/list_changed` güncellemeleri, eski bir replikanın daha yeni bir kataloğun üzerine yazmasını önlemek için nesil ve revizyon işaretleyicilerini kullanır.
+
+Redis Cluster dağıtımları, slot açısından güvenli katalog anahtarları ve güncelleme işlemleri kullanır; ayrıca ayrı bir MCP Redis ayarı gerekmez. Dinamik katalog ve OAuth hazırlık davranışı için bkz. [MCP sunucu yapılandırması](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information).

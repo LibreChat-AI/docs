@@ -13,8 +13,9 @@ LibreChat'i Kubernetes üzerinde Helm kullanarak dağıtmak için lütfen bu kı
 
 ## Yapılandırma [#configuration]
 
-1. `CREDS_KEY`, `JWT_SECRET`, `JWT_REFRESH_SECRET` ve `MEILI_MASTER_KEY` için güvenli değerler oluşturmak üzere [Credentials Generator](/toolkit/creds_generator) aracını kullanın.
-Bunları aşağıdaki gibi bir Kubernetes Secret içine yerleştirin (eğer secret adını değiştirirseniz, Helm değerlerinizi güncellemeyi unutmayın):
+1. `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET`, `JWT_REFRESH_SECRET` ve `MEILI_MASTER_KEY` için güvenli değerler oluşturmak üzere [Credentials Generator](/toolkit/creds_generator) aracını kullanın.
+
+Bunları aşağıdaki gibi bir Kubernetes Secret içine yerleştirin (secret adını değiştirirseniz, Helm değerlerinizi güncellemeyi unutmayın):
 
 ```yaml
 apiVersion: v1
@@ -25,11 +26,22 @@ metadata:
 type: Opaque
 stringData:
   CREDS_KEY: <generated value>
+  CREDS_IV: <generated value>
   JWT_SECRET: <generated value>
   JWT_REFRESH_SECRET: <generated value>
   MEILI_MASTER_KEY: <generated value>
 ```
-2. LLM sağlayıcıları için gerekli tüm API anahtarlarını aynı secret'a ekleyin:
+
+Kalıcı değerler kullanın ve aynı Secret'ı her replikaya bağlayın (mount). Kubernetes'te süreç yerel (process-local) veya geçici dosya sistemi kimlik bilgilerine güvenmeyin: bu değerleri değiştirmek oturumları geçersiz kılabilir ve mevcut şifrelenmiş kayıtları okunamaz hale getirebilir.
+
+`global.librechat.existingSecretName` tarafından adlandırılan Secret, LibreChat kapsayıcısı başlamadan önce mevcut olmalıdır. Eksik veya yanlış yazılmış bir Secret, geçici pod yerel kimlik bilgilerine geri dönmek yerine pod'un başlatılmasını engeller. Chart, içindeki anahtarları doğrulamaz, bu nedenle `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET` ve `JWT_REFRESH_SECRET` değerlerini içerdiğinden emin olun.
+
+`global.librechat.existingSecretName: ""` değerini yalnızca her LibreChat kimlik bilgisi başka bir yolla sağlandığında ayarlayın. `librechat.configEnv`, ConfigMap verileri için dize değerlerini kabul ederken, `global.librechat.env` ise `valueFrom.secretKeyRef` gibi Kubernetes ortam girdilerini kabul eder. Üretim ortamı için Secret referanslarını tercih edin.
+
+Bundled Meilisearch'ün `meilisearch.auth.existingMasterKeySecret` ayarına ayrı bir bağımlılığı vardır; bu ayar varsayılan olarak `librechat-credentials-env` değerini alır ve LibreChat'e verilen aynı `MEILI_MASTER_KEY` değerini içermelidir. LibreChat Secret referansını temizlemek, bu Meilisearch referansını temizlemez. Bundled Meilisearch devre dışı bırakılırsa, harici arama servisini ve kimlik bilgilerini ayrıca yapılandırın.
+
+Etkinleştirilmiş paketli Meilisearch ile birlikte, chart ayrıca `SEARCH=true` değerini ayarlar; böylece arama ve dizin senkronizasyonu kutudan çıktığı gibi çalışır. `librechat.configEnv` veya `global.librechat.env` içinde kendiniz ayarladığınız bir `SEARCH` değeri önceliklidir.
+2. Bu aynı secret'a, LLM sağlayıcıları için gerekli olan tüm API anahtarlarını ekleyin:
 
 ```yaml
 apiVersion: v1
@@ -37,11 +49,58 @@ kind: Secret
 metadata:
   name: librechat-credentials-env
   namespace: <librechat-chart-namespace>
-. . . .
-
+type: Opaque
+stringData:
+  CREDS_KEY: <same generated value as above>
+  CREDS_IV: <same generated value as above>
+  JWT_SECRET: <same generated value as above>
+  JWT_REFRESH_SECRET: <same generated value as above>
+  MEILI_MASTER_KEY: <same generated value as above>
   OPENAI_API_KEY: <your secret value>
 ```
 3. Gizli Anahtarı (Secret) Küme'ye (Cluster) Uygulayın:
+
+Tam Secret manifest'ini `librechat-credentials.yaml` olarak, hedeflenen namespace'i kullanarak kaydedin ve ardından uygulayın:
+
+```bash
+kubectl apply -f librechat-credentials.yaml
+```
+
+4. Probları kontrol edin. Chart'ın readiness probe'u `/readyz` kullanır; bu endpoint, başlangıç tamamlanana kadar, Redis etkinleştirilmiş ama bağlantısı kurulamamışken ve pod kapanırken `503` yanıtı döndürür. Böylece trafik yalnızca hizmet verebilecek pod'lara ulaşır. Liveness probe'u ise Redis'e bağımlı olmayan `/health` endpoint'ini kullanır. 3.2.4 sürümünden önceki chart'lar readiness için de `/health` kullanıyordu; eski bir chart kullanıyorsanız veya probe'ları geçersiz kılıyorsanız, bunları aşağıdaki gibi ayarlayın:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+```
+
+Bu uç noktaların neler bildirdiği için [Redis sağlık kontrolleri](/docs/configuration/redis#health-checks) bölümüne bakın.
+
+5. Güvenli bir kapanış için zaman tanıyın. SIGTERM alındığında LibreChat kendini hazır değil olarak işaretler, yeni sohbet başlatmaları kabul etmeyi durdurur (kapanma sürecindeki bir pod üzerinde yeni bir sohbet başlatma isteği, yeniden denenebilir bir `503` alır; Durdur işlevi çalışmaya devam eder), devam eden sağlayıcı akışlarının tamamlanmasını bekler, ardından kalan çalıştırmaları talep eder, sonlandırır ve bunların kuyruğa alınmış yönlendirmelerini (queued steers) öne alır. 60 saniye sonunda zorla çıkış yapar. `terminationGracePeriodSeconds` değeri, bu süreyi aşmak için varsayılan olarak `75` olarak ayarlanmıştır. Kubernetes podu önce sonlandırırsa, çalıştırmaları kapanış sırasında talep edilmez: Redis kullanılıyorsa, başka bir replika bu çalıştırmaları yalnızca bayat kayıt temizliğinden (yaklaşık 20 dakika) sonra kurtarır; Redis kullanılmıyorsa, kuyruğa alınmış yönlendirmeler kaybolur. `lifecycle` içinde ayarlanan bir preStop kancası, SIGTERM'den önce çalışır ve aynı kapanma süresine dahil edilir; bu nedenle süresini ayrıca ekleyin. Değerin `null` olarak ayarlanması, Kubernetes varsayılanı olan 30 saniyeye geri döner.
+
+### Hizmet ve RAG API seçenekleri [#service-and-rag-api-options]
+
+Ingress varsayılan olarak etkindir. LibreChat'i bunun yerine bir `LoadBalancer` Service üzerinden açmak için `service.type: LoadBalancer` değerini ayarlayın; bu durumda `service.loadBalancerClass`, belirli bir yük dengeleyici denetleyicisini hedefler (örneğin `tailscale` veya `io.cilium/l2-announcer`). Bu alan, tür `LoadBalancer` değilse veya sınıf boş değilse Service içine eklenmez.
+
+`librechat-rag-api` alt chart'ı, RAG API pod'unun ServiceAccount'unu varsayılan olarak ayarlanmamış bırakır. İş yükü kimliğini (EKS Pod Identity, IRSA veya GKE Workload Identity gibi) eklemek için `librechat-rag-api` altında `serviceAccount` değerini yapılandırın veya `helm/librechat-rag-api` dizinini tek başına dağıtırken kök seviyede yapılandırın:
+
+```yaml
+librechat-rag-api:
+  enabled: true
+  serviceAccount:
+    create: true
+    automount: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/rag-api
+    # Optional: override the generated name, or set create: false with
+    # name: <existing-sa> to bind an existing ServiceAccount.
+    name: ""
+```
 
 ## Helm Chart Kurulumu [#install-helm-chart]
 
@@ -61,13 +120,54 @@ Diğer Helm chart'larına benzer şekilde, varsayılan ayarları özetleyen ve h
 
 Varsayılan değerlerden değiştirmek istediklerinizi içeren bir `values.yaml` dosyası oluşturun.
 
-Helm chart'ı yükleyin: `helm install librechat oci://ghcr.io/librechat-ai/librechat-chart/librechat --values <values-override-filel>`
+Helm chart'ını kurun: `helm install librechat oci://ghcr.io/librechat-ai/librechat-chart/librechat --values <values-override-file>`
+
+Sürüm yayınlandıktan ve servise erişilebildikten sonra, bir hesap oluşturmak, bir model API anahtarı eklemek ve ilk mesajınızı göndermek için [İlk Sohbetiniz](/docs/quick_start/first_chat) bölümünü takip edin.
 
 ## Helm Chart'ı Kaldırma [#uninstall-the-helm-chart]
 
 Helm Chart'ı kaldırmak için: `helm uninstall <deployment-name>`
 
 Örnek: `helm uninstall librechat`
+
+## 3.x sürümüne yükseltme [#upgrading-to-chart-3x]
+
+Chart 3.0.0, paketlenmiş MongoDB ve Redis üzerinde varsayılan olarak kimlik doğrulamayı etkinleştirir. Bunların oluşturulan parolaları alt grafik Secret'larında saklanır ve `secretKeyRef` (`MONGODB_ROOT_PASSWORD`, `REDIS_PASSWORD`) aracılığıyla LibreChat'e ulaşır; `MONGO_URI` ise Deployment içinde birleştirilir. Kendi veritabanınızı kullanmak için `librechat.configEnv.MONGO_URI` (veya `REDIS_URI`) değerini ayarlayın. `mongodb.auth.enabled=false` veya `redis.auth.enabled=false` değerlerini yalnızca eski kimlik doğrulamasız davranışı geri yüklemek için ayarlayın. Özel root parolaları `MONGO_URI` içine yerleştirildiğinden URL açısından güvenli olmalıdır.
+
+Eğer `MONGO_URI`, `REDIS_URI` veya `REDIS_PASSWORD`, `global.librechat.existingSecretName` ile adlandırılan Secret'tan geliyorsa, `librechat.injectBundledCredentials.mongodb=false` (`MONGO_URI` için) veya `librechat.injectBundledCredentials.redis=false` (`REDIS_URI` veya `REDIS_PASSWORD` için) ayarını yapın. Chart, bu Secret'ın içini göremez; aksi halde oluşturulan değerler Secret'taki değerlerin üzerine yazar. Bu iki ayar birbirinden bağımsızdır. Paketle gelen MongoDB veya Redis'i kullanmaya devam ediyorsanız, Secret'ınızdaki parolayı kullanmalıdır: `mongodb.auth.existingSecret` veya `redis.auth.existingSecret` değerini bu Secret'a yönlendirin ya da eşleşen `auth` parolasını ayarlayın. Aksi halde veritabanı oluşturulan parolasını korur ve LibreChat kimlik doğrulamasında başarısız olur. Kimlik bilgileri bir pod başladığında okunduğundan, bir veritabanı parolasını değiştirdikten sonra, bu parolayı okuyan her Deployment'ı `kubectl rollout restart deployment/<release>-librechat` komutuyla yeniden başlatın.
+
+### Güncellemeler boyunca oluşturulan parolaları koruma [#keeping-the-generated-passwords-across-upgrades]
+
+Varsayılan ayarlarla alt grafikler ilk kurulumda parolaları oluşturur ve MongoDB alt grafiği, bu parolalar yinelenmediği sonraki yükseltmeleri reddeder ("PASSWORDS ERROR"). Mevcut değerleri okuyun ve her `helm upgrade` komutunda bunları iletin veya `mongodb.auth.existingSecret` ile `redis.auth.existingSecret` değerlerini kendi yönettiğiniz Secret'lara yönlendirin:
+
+```bash
+kubectl get secret <release>-mongodb -o jsonpath='{.data.mongodb-root-password}' | base64 -d
+helm upgrade <release> ... --set-string mongodb.auth.rootPassword=<password>
+```
+
+Redis için de aynı şekilde `--set-string redis.auth.password=<password>` gerekir (`<release>-redis` Secret'ındaki `redis-password` değeri). `mongodb.architecture=replicaset` kullanılıyorsa, replica set anahtarını da korumak gerekir: `mongodb-replica-set-key` değerini aynı Secret'tan okuyup `--set-string mongodb.auth.replicaSetKey=<key>` olarak geçirin.
+
+### Kimlik doğrulaması olmayan paketlenmiş MongoDB'den yükseltme [#upgrading-from-an-unauthenticated-bundled-mongodb]
+
+Kimlik doğrulama varsayılan hale gelmeden önce kurulmuş sürümlerde, kök kullanıcısı olmayan bir veri birimi bulunur ve kalıcı veriler yükseltme sırasında yeniden başlatılmaz. Bu nedenle `helm upgrade` işleminden sonra LibreChat kimlik doğrulaması yapamaz. Bir yol seçin:
+
+1. Eski davranışı koruyun: `--set mongodb.auth.enabled=false`.
+2. Önce kök kullanıcıyı oluşturun. Çalışan yükseltme öncesi pod üzerinde, `mongosh admin --eval 'db.createUser({user: "<rootUser>", pwd: "<password>", roles: ["root"]})'` komutunu çalıştırın (`<rootUser>`, `mongodb.auth.rootUser` değeridir ve varsayılan olarak `root`tur). Ardından, `--set-string mongodb.auth.rootPassword=<password>` (URL uyumlu) ve değiştirdiyseniz aynı `mongodb.auth.rootUser` parametresiyle yükseltmeyi gerçekleştirin. Sonraki tüm yükseltmelerde aynı parolayı kullanmaya devam edin. `mongodb.auth.rootPassword` olmadan yapılan bir yükseltme, henüz bir Secret bulunmadığı için MongoDB alt grafiği tarafından reddedilir ("PASSWORDS ERROR").
+
+Grafik bu durumu render sırasında algılayamaz; bu nedenle `NOTES.txt`, kimlik doğrulama etkinleştirildiğinde her yükseltmede bir uyarı yazdırır.
+
+### Ingress TLS [#ingress-tls]
+
+Ingress varsayılan olarak etkindir. Yerel olmayan her kurulum için `ingress.tls` (bir `secretName` ve `hosts`) değerini ayarlayın; `helm install`, hiçbir `ingress.tls` girdisinin kapsamadığı her ingress host'u için bir uyarı yazdırır.
+
+### Yönetici paneli URL'si [#admin-panel-url]
+
+`librechat.adminPanelUrl` değerini, OAuth/SSO yönlendirmeleri için kullanılan yönetici paneli temel URL'sine ayarlayın. Bu değer bir yol (path) içerebilir ancak sonunda `/` karakteri bulunmamalıdır. Bkz. [Admin Panel](/docs/features/admin_panel).
+
+```yaml
+librechat:
+  adminPanelUrl: https://admin.example.com/admin
+```
 
 ## 1.x -> 2.x Sürümüne Geçiş [#migrate-1x---2x]
 Grafiği 2.x sürümünden önce kullandıysanız `value` yapısını güncellemeniz gerekebilir.
@@ -84,7 +184,7 @@ Grafiği 2.x sürümünden önce kullandıysanız `value` yapısını güncellem
 ```
 
 2. Tüm Secret değerlerini [Configuration Step 1](#configuration) bölümünde açıklandığı gibi tek bir Secret altında birleştirin.
-3. Harici bir MongoDB örneğinden yararlanmak için Chart'ın [values dosyasına](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml) başvurun, bileşenleri buna göre devre dışı bırakın ve MongoDB örneğinin FQDN'sini değiştirin. Veriler halihazırda bu harici olarak yönetilen MongoDB örneğinde mevcutsa bu yöntem önerilir.
+3. Harici bir MongoDB örneğinden yararlanmak için Chart'ın [values file](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml) dosyasına başvurun, bileşenleri buna göre devre dışı bırakın ve MongoDB örneğinin FQDN adresini değiştirin. Bu, veriler halihazırda harici olarak yönetilen bu MongoDB örneğinde mevcutsa önerilir.
   
 ## Topluluk Helm Chart'ları [#community-helm-charts]
 - [Blue Atlas Helm Charts](https://charts.blue-atlas.de/) # LibreChat artık resmi bir chart sağladığı için kullanımdan kaldırılmıştır

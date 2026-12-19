@@ -44,7 +44,7 @@ endpoints:
     titleEndpoint: 'anthropic'
 
   google:
-    streamRate: 1
+    streamRate: 25
     titleModel: 'gemini-2.0-flash-lite'
     titlePromptTemplate: "Human: {input}\nAssistant: {output}"
     headers:
@@ -55,6 +55,15 @@ endpoints:
 
   azureAssistants:
     streamRate: 30
+
+  agents:
+    activityLabel: true
+    activityEndpoint: 'openAI'
+    activityModel: 'gpt-4.1-nano'
+    activityMaxPerRun: 20
+    activityCharLimit: 600
+    activityPhaseLabel: true
+    activityPhaseMaxPerRun: 5
 
   # Global configuration using 'all' - this applies shared settings across endpoints.
   # Most defined values override endpoint defaults; headers are merged and endpoint values win on collisions.
@@ -72,7 +81,7 @@ endpoints:
       {convo}
 ```
 
-> **重要:** `all` 設定を使用する場合、定義した共有プロパティのほとんどがすべての endpoint に適用されます。上記の例では、`all` 設定によって `titleConvo`、`titleModel`、および `titlePrompt` がすべての endpoint に適用されますが、`streamRate` は `all` 内で定義されていないため、個別の設定が保持されます。`headers` は個別にマージされます。`endpoints.all.headers` の値はグローバルに適用され、キーが重複した場合は endpoint レベルのヘッダーが優先されます。
+> **重要:** `all` 設定を使用する場合、定義した共有プロパティの大部分は全エンドポイントに適用されます。上記の例では、`all` 設定により `titleConvo`、`titleModel`、`titlePrompt` がすべてのエンドポイントに適用されますが、`all` で定義されていない個別の `streamRate` 設定は保持されます。`headers` は別途マージされます。`endpoints.all.headers` の値はグローバルに適用され、キーが競合した場合はエンドポイントレベルの headers が優先されます。プロンプトキャッシュの設定(`promptCacheKey`、`promptCacheScope`、`promptCacheRetention`)も、フィールド単位で解決され、個別のエンドポイントの設定が `endpoints.all` より優先されます。アクティビティ設定も同じ順序でフィールド単位に解決されるため、無関係な `all` 設定によってエンドポイントのアクティビティ設定が隠されることはありません。
 
 ## streamRate
 
@@ -89,9 +98,11 @@ endpoints:
   ]}
 />
 
-**デフォルト:** 1
+**デフォルト:** プロバイダーに依存します。OpenAI、カスタム endpoint、Anthropic、Google、Bedrock、および Agents SDK を利用したストリームは、25 ms をターゲットとした適応型スムージングを使用します。レガシーな Assistants および Ollama ハンドラーは、プロバイダーごとのチャンク動作を保持し、デフォルトは 1 ms です。
 
-> システムが次のティックを待機できるようにしつつ、可能な限り最速のレートでデータをストリーミングできるようにします。
+Adaptive smoothing（適応的スムージング）は、最初のテキストトークンを遅延なく出力し、ストリームが遅延した場合にはチャンクサイズを大きくし、ツール呼び出しとメタデータの順序を保持します。`streamRate` に非負のミリ秒単位のターゲット値を設定してください。`streamRate: 0` に設定すると、上記のSDKベースのプロバイダーにおけるAdaptive smoothingが無効になります。
+
+`endpoints.all` が `streamRate` なしで存在する場合、エンドポイント固有の値は保持されます。`endpoints.all.streamRate` を定義すると、明示的な `0` を含むエンドポイントの値が上書きされます。
 
 ## titleConvo
 
@@ -102,18 +113,18 @@ endpoints:
     [
       'titleConvo',
       'Boolean',
-      'このendpointの会話タイトル自動生成を有効にします。',
+      'このエンドポイントの会話タイトルの自動生成を制御します。無効にするには false に設定します。',
       'titleConvo: true',
     ],
   ]}
 />
 
-**デフォルト:** `false`
+**デフォルト:** このオプションを `false` に設定しない限り、タイトルは自動生成されます。
 
 **注記:**
 
-- 有効にすると、設定されたタイトル設定を使用してタイトルが自動的に生成されます。
-- `titleModel` と併用するか、endpoint にデフォルトのモデルが設定されている必要があります。
+- タイトルは設定されたタイトル設定を使用します。`titleModel` が省略されている場合は、会話で使用されているモデルが使用されます。
+- タイトル生成は、`TITLE_CONVO` 環境変数が無効になっている場合、グローバルにもオフになります。
 
 **例:**
 
@@ -161,12 +172,12 @@ endpoints:
       'titleModel',
       'String',
       'タイトルに使用するモデルを指定します。',
-      'Defaults to system default for the current endpoint if omitted. May cause issues if the system default model is not available. You can also dynamically use the current conversation model by setting it to "current_model".',
+      'When omitted, the conversation\'s model is used. Setting it to "current_model" selects the conversation model explicitly.',
     ],
   ]}
 />
 
-**デフォルト:** 現在の endpoint のシステムデフォルト
+**デフォルト:** 会話のモデル
 
 ## titleMethod
 
@@ -300,6 +311,176 @@ endpoints:
     # Will use anthropic's configuration for title generation
 ```
 
+## エージェントアクティビティグループ [#agent-activity-groups]
+
+Activity groupsは、連続する推論とツール呼び出しの各ブロックを生成された1行のヘッダーの下に折りたたむことで、長いAgentの実行結果をスキャンしやすくします。ヘッダーの生成はメインのモデル応答パスの外側で実行されますが、これもモデル呼び出しであり、その使用量は記録され、課金対象となります。
+
+親フェーズラベルが有効な場合、短い進捗テキストはアクティブなフェーズ内に留まります。フェーズは実質的な回答テキストの前に閉じられるため、結果は折りたたまれた要約の外側に残り、その後の推論やツール呼び出しのブロックが同じ実行内で別のフェーズを開始できるようになります。LibreChatは、不正な形式や省略されたコンテンツが圧縮された際に保存されたフェーズ境界をリベースし、リロード後もそれらの整合性を維持します。
+
+<OptionTable
+  options={[
+    [
+      'activityLabel',
+      'Boolean',
+      'このendpointを使用したAgent実行時に、生成されたアクティビティグループヘッダーを有効にします。',
+      'false',
+    ],
+    [
+      'activityModel',
+      'String',
+      'ヘッダーの生成に使用されるモデル。titleModel、次にAgentの実行モデルへとフォールバックします。実行モデルを明示的に選択するにはcurrent_modelを使用してください。',
+      '',
+    ],
+    [
+      'activityEndpoint',
+      'String',
+      'ヘッダー生成に使用される認証情報を持つEndpoint。デフォルトはAgentモデルプロバイダーです。',
+      '',
+    ],
+    [
+      'activityPrompt',
+      'String',
+      '1行のヘッダーを生成するために使用されるプロンプトを上書きします。',
+      '',
+    ],
+    [
+      'activityMaxPerRun',
+      'Positive integer',
+      'レスポンスあたりの最大生成アクティビティヘッダー数。追加のモデル呼び出しを制限します。',
+      '20',
+    ],
+    [
+      'activityCharLimit',
+      'Positive integer',
+      'ヘッダープロンプトに含まれる各ツール入力または出力エントリからの最大文字数。',
+      '600',
+    ],
+    [
+      'activityPhaseLabel',
+      'Boolean',
+      '少なくとも2つのアクティビティを含む各実行フェーズに対して、折りたたみ可能な親サマリーを生成します。',
+      'false',
+    ],
+    [
+      'activityPhaseModel',
+      'String',
+      '親フェーズの要約に使用されるモデル。activityModel、titleModel、そしてAgent実行モデルの順にフォールバックします。',
+      '',
+    ],
+    [
+      'activityPhaseEndpoint',
+      'String',
+      'フェーズの要約に使用される認証情報を持つendpoint。activityEndpoint、次にAgentプロバイダーの順にフォールバックします。',
+      '',
+    ],
+    [
+      'activityPhasePrompt',
+      'String',
+      '親フェーズの要約を生成するために使用されるプロンプトを上書きします。',
+      '',
+    ],
+    [
+      'activityPhaseMaxPerRun',
+      'Positive integer',
+      'レスポンスあたりの最大生成親フェーズ要約数。',
+      '5',
+    ],
+  ]}
+/>
+
+```yaml filename="endpoints / agents / activity groups"
+endpoints:
+  agents:
+    activityLabel: true
+    activityEndpoint: 'openAI'
+    activityModel: 'gpt-4.1-nano'
+    activityMaxPerRun: 20
+    activityCharLimit: 600
+    activityPhaseLabel: true
+    activityPhaseMaxPerRun: 5
+```
+
+これらのフィールドは、`endpoints.all` またはバッキングプロバイダー/カスタムエンドポイントの下に設定することもできます。値は個別に解決され、`endpoints.all`、公開されている `agents` エンドポイント、そしてバッキングプロバイダーまたはカスタムエンドポイントの順で、最初に定義された値が優先されます。`activityEndpoint` が不明な場合、LibreChat は警告をログに記録し、代わりにエージェントのプロバイダーを使用します。
+
+親フェーズの要約は、子アクティビティのラベルとは独立しています。`activityPhaseLabel` は `activityLabel` の有無にかかわらず有効にできます。LibreChat は、少なくとも2つの論理的なアクティビティを含むフェーズに対してのみ、フェーズ要約モデルの呼び出しを行います。`activityCharLimit` も、フェーズ要約に使用されるエビデンスを制限します。フェーズモデルの選択は、`activityPhaseModel`、`activityModel`、元の endpoint の `titleModel`、そして現在の実行モデルの順で解決されます。フェーズ endpoint の選択は、`activityPhaseEndpoint`、`activityEndpoint`、そして Agent プロバイダーの順で解決されます。設定されたフェーズ endpoint が不明な場合は警告がログに記録され、Agent プロバイダーにフォールバックします。
+
+## ライブ推論ラベル [#live-reasoning-labels]
+
+ライブ推論ラベルは、十分に長いトップレベルのAgent推論において、一般的な**Thinking**や**Thoughts**という見出しを、短く変化するオリエンテーション（方向性）に置き換えます。LibreChatは既存の推論見出しをその場で更新し、メッセージコンテンツのパーツを追加したり移動させたりすることはありません。ネストされたサブエージェントの推論には、この設定によるラベル付けは行われません。
+
+<OptionTable
+  options={[
+    [
+      'reasoningLabel',
+      'Boolean',
+      'このendpointにおけるトップレベルのAgent推論に対して、モデルが生成するライブ見出しを有効にします。',
+      'false',
+    ],
+    [
+      'reasoningLabelModel',
+      'String',
+      'ラベルの生成に使用されるモデル。activityModel、元のendpointのtitleModel、そしてAgent実行モデルの順にフォールバックします。実行モデルを明示的に選択するにはcurrent_modelを使用してください。',
+      '',
+    ],
+    [
+      'reasoningLabelEndpoint',
+      'String',
+      'バウンデッド推論スナップショットを受け取る認証情報を持つendpoint。activityEndpoint、次にAgentプロバイダーへとフォールバックします。',
+      '',
+    ],
+    [
+      'reasoningLabelPrompt',
+      'String',
+      'ライブ見出しの生成に使用されるプロンプトを上書きします。',
+      '',
+    ],
+    [
+      'reasoningLabelMinChars',
+      'Positive integer',
+      '最初のラベル呼び出しの前に、可視化された推論文字が必要です。',
+      '500',
+    ],
+    [
+      'reasoningLabelUpdateChars',
+      'Positive integer',
+      'ストリーミングラベルのリビジョン間に新しい推論文字が必要です。',
+      '400',
+    ],
+    [
+      'reasoningLabelUpdateIntervalMs',
+      'Non-negative integer',
+      'ストリーミングラベルのリビジョン間隔の最小ミリ秒数。',
+      '3000',
+    ],
+    [
+      'reasoningLabelMaxPerRun',
+      'Positive integer',
+      'エージェントの応答ごとに試行されるreasoning-labelプロバイダー呼び出しの最大数。',
+      '8',
+    ],
+  ]}
+/>
+
+```yaml filename="endpoints / agents / live reasoning labels"
+endpoints:
+  agents:
+    reasoningLabel: true
+    reasoningLabelEndpoint: 'openAI'
+    reasoningLabelModel: 'gpt-4.1-nano'
+    reasoningLabelMinChars: 500
+    reasoningLabelUpdateChars: 400
+    reasoningLabelUpdateIntervalMs: 3000
+    reasoningLabelMaxPerRun: 8
+```
+
+これらのフィールドは、`endpoints.all`、公開されている `agents` エンドポイント、またはバッキングプロバイダー/カスタムエンドポイントの下に設定できます。各フィールドは独立して解決され、`endpoints.all`、`endpoints.agents`、そしてバッキングプロバイダーまたはカスタムエンドポイントの順で、最初に定義された値が優先されます。
+
+モデルの選択は、`reasoningLabelModel`、`activityModel`、元のendpointの`titleModel`、そして現在のAgent実行モデルの順で解決されます。endpointの選択は、`reasoningLabelEndpoint`、`activityEndpoint`、そしてAgentプロバイダーの順で解決されます。不明なラベルendpointが指定された場合は警告がログに記録され、Agentプロバイダーにフォールバックします。
+
+各呼び出しは、最大4,000文字の可視化された推論を解決済みラベルのendpointに送信します。このendpointは、Agentとは異なるプロバイダーである可能性があります。ラベルは120文字に制限されています。ストリーミングによるリビジョンは、文字数と間隔の両方のしきい値を監視します。完了時に、少なくとも120文字以上の意味のある末尾部分があれば、即座に最終的な書き直しがトリガーされる場合があります。試行されたすべてのリビジョンは `reasoningLabelMaxPerRun` にカウントされ、それぞれ独自のトークン使用量とコストを伴う個別のモデル呼び出しとなります。
+
+Langfuseトレーシングが有効な場合、アクティブな編集ポリシー（redaction policy）によってラベル呼び出しが抑制されない限り、境界付き推論（bounded reasoning）のスナップショットがラベル生成の入力として記録されます。機密性の高い推論コンテンツに対してこの機能を有効にする前に、送信先endpointとトレーシングポリシーを確認してください。
+
 ## maxToolResultChars
 
 **キー:**
@@ -329,6 +510,70 @@ endpoints:
   all:
     maxToolResultChars: 50000
 ```
+
+## Prompt Caching [#prompt-caching]
+
+サポートされている第一者エンドポイントに対して、プロンプトキャッシュのルーティングキーとキャッシュの保持期間を設定します。これらのキーは `endpoints.openAI` や `endpoints.azureOpenAI` の下、または `endpoints.all` の下にデフォルトとして設定できます。直接指定された xAI のカスタムエンドポイントも、キーのオプションを適用します。
+
+<OptionTable
+  options={[
+    [
+      'promptCacheKey',
+      'Boolean',
+      '決定論的なプロンプトキャッシュキーを、エージェントの安定したプレフィックスから導出して送信します。デフォルト: false(true に設定しない限り無効)。',
+      'promptCacheKey: true',
+    ],
+    [
+      'promptCacheScope',
+      'String',
+      '合成された prompt_cache_key を分割します。許可される値は "user"(デフォルト。ユーザーごとに個別のキャッシュ計算を行う)または "shared"(テナントおよびエージェントごとに1つの共有キーを使用する)です。',
+      'promptCacheScope: "user"',
+    ],
+    [
+      'promptCacheRetention',
+      'String',
+      '最初のOpenAIおよびAzure OpenAIのリクエストに対してprompt_cache_retentionを設定します。指定可能な値は「in-memory」(メモリ内の保持のみ)または「24h」(対応モデルでの24時間の延長保持)です。デフォルトでは省略されており、パラメータは未設定のままとなるため、プロバイダーのモデルおよび組織に応じたデフォルト設定が適用されます。',
+      'promptCacheRetention: "24h"',
+    ],
+  ]}
+/>
+
+**例:**
+
+```yaml filename="endpoints / prompt caching"
+endpoints:
+  all:
+    promptCacheKey: true
+    promptCacheScope: 'user'
+    promptCacheRetention: 'in-memory'
+
+  openAI:
+    promptCacheRetention: '24h'
+
+  azureOpenAI:
+    promptCacheScope: 'shared'
+    groups:
+      # ... your Azure OpenAI groups
+```
+
+**対応しているエンドポイントとホスト:**
+
+- **`openAI`**: 最初のパーティ(ファーストパーティ)の OpenAI リクエスト(`OPENAI_REVERSE_PROXY` が設定されていない場合、または `api.openai.com` もしくはそのサブドメイン上のベース URL の場合)で、3 つすべてのキーを適用します。
+- **`azureOpenAI`**: ファーストパーティの正規Azureホスト(`.com`、`.us`、`.cn` 配下の `*.openai.azure.*`、`*.cognitiveservices.azure.*`、または `*.services.ai.azure.*`、`https://` によるサーバーレスの `/openai/v1` エンドポイントを含む)、または `baseURL` を省略した場合のデフォルトのAzureインスタンスURLで、3つのキーすべてを有効にします。
+- **`custom`（xAI のみ）**: `api.x.ai`（または `us.api.x.ai` などのサブドメイン）を対象とする xAI のダイレクトなカスタムエンドポイントは、Chat Completions リクエストで `promptCacheKey` と `promptCacheScope` を受け付けます。xAI では `promptCacheRetention` は無視されます。
+- ゲートウェイ、標準ではないリバースプロキシ、OpenRouter、およびその他すべての`custom`エンドポイントは、これらのキーを無視します。リクエストの形式は共有していても、同じキャッシュの仕様が保証されているわけではないためです。
+
+**優先順位:**
+
+各フィールドは独立して解決され、エンドポイントごとの設定が`endpoints.all`より優先されます。例えば、`endpoints.openAI`で`promptCacheKey: false`を設定すると、`endpoints.all.promptCacheKey: true`は上書きされます。一方、`endpoints.openAI`で`promptCacheRetention`を未設定のままにすると、`endpoints.all.promptCacheRetention`を継承します。`endpoints.azureOpenAI`でキーが省略されている場合(またはAzureが環境変数で設定されている場合)、`endpoints.all`がフォールバックとして使用されます。
+
+**注記:**
+
+- **`promptCacheKey`**: エージェントの安定したプレフィックスから不透明な SHA-256 ダイジェストを生成します。対象は、instructions、設定された追加 instructions、分離されたサブエージェント向けの常時適用スキル本体、バインドされたツール定義（会話ごとの `tool_search` による探索より前）、委任およびハンドオフ用ツール、出力スキーマ、wire model、そして API モード（`useResponsesApi`）です。サンプリング設定、トークン上限、推論の労力（reasoning effort）、会話ごとの状態（メモリ、ファイル、解決済みの時間関連 instructions）はハッシュに含まれないため、新しい会話でもキャッシュされたプレフィックスが再利用されます。一方で、instructions、ツール、出力形式、API モードが変更されると、新しいキーが自動的に生成されます。ダイジェストが生のユーザー ID を露出することはありません。実行に認証済みユーザーの ID がなく、かつ `promptCacheScope` が `'shared'` でない場合、キーは生成されません。
+- **`promptCacheScope`**: `promptCacheKey: true` の場合にのみ適用されます。`'user'`(デフォルト)では、認証済みユーザーIDとテナントIDをハッシュ化してキーに含めるため、ユーザーごとにキャッシュの計上が分離されます。`'shared'`ではユーザーIDを省略するため、同じテナント内で同じエージェントを実行するすべてのユーザーが、1つのキャッシュ済みプレフィックスを再利用します。キーには引き続きテナントIDが含まれ、テナントをまたぐことはありません。`'shared'` はオプトインです。キャッシュの計上が共有されるうえ、同じテナント内のユーザーが、キャッシュヒットから他の誰かが推測可能なプロンプトをすでに送信したことを推測できる可能性があるためです。
+- **`promptCacheRetention`**: デフォルトでは省略されており、`prompt_cache_retention` は未設定のままになります。これにより、モデルおよび組織に応じたプロバイダーのデフォルト値が適用されます(例えば、ゼロデータretention(Zero Data Retention)を利用していないOpenAIの組織では、両方のポリシーに対応したモデルで `24h` がデフォルトになる場合があります)。`'in-memory'` を設定するとインメモリのretentionのみを要求し、`'24h'` を設定すると、対応しているモデルで24時間の拡張プロンプトキャッシュretentionを要求します。モデルのサポート状況、データretentionポリシー、料金の詳細については、プロバイダーのプロンプトキャッシュに関するドキュメントを確認してください。
+- **管理者専用の制御**: エージェントの `model_parameters` では、プロンプトキャッシュのオプションを設定または上書きすることはできません。`addParams` および `dropParams` に対応するサーフェス（Azure OpenAI の `groups` および直接の xAI カスタムエンドポイント）では、`addParams` で `promptCacheKey` または `prompt_cache_key` を設定すると、キーが固定され、合成が無効になります。ファーストパーティの Azure OpenAI グループでは、`addParams` で `promptCacheRetention` または `prompt_cache_retention`（エンドポイントまたは `all` のデフォルトを上書き）や、`promptCacheScope`（リクエスト本文に `promptCacheScope` を送信せずに、そのグループのエンドポイントまたは `all` のスコープを上書き）を設定することもできます。`dropParams` にいずれかの表記（`promptCacheKey` または `prompt_cache_key`、およびファーストパーティの Azure OpenAI では `promptCacheRetention` または `prompt_cache_retention`）を記載すると、そのパラメータはリクエストから削除されます。`modelKwargs` を削除すると、`addParams` で指定された生の `prompt_cache_key` および `prompt_cache_retention` も削除されます。
+- **安定したコンテキスト**: 会話の日付をターン間でプロンプトの接頭辞から切り離して固定するために、[`endpoints.agents.promptCache.stableContext`](/docs/configuration/librechat_yaml/object_structure/agents#promptcache) と組み合わせてください。
 
 ## headers
 
@@ -362,6 +607,9 @@ endpoints:
 **注記:**
 
 - 値は `${ENV_VAR}`、`{{LIBRECHAT_USER_*}}`、および `{{LIBRECHAT_BODY_CONVERSATIONID}}` のようなリクエストボディのプレースホルダーをサポートしています。
+- `{{LIBRECHAT_AGENT_ID}}` は、委任されたモデル呼び出し、要約、タイトル、アクティビティラベル、メモリ抽出を含む、プロバイダーへのリクエストに使用される主要な永続化済みエージェントに解決されます。通常のチャットやエフェメラルエージェントの場合は空になります。保存済みIDからは実行時のサフィックスが削除されます。これは、実行中のツールを所有するエージェントを識別するMCPツールヘッダーとは異なります。プロバイダーが管理する認可ヘッダーは、置換中も保護されたままです。
+- エージェントモデルのリクエストは、追加で `{{LIBRECHAT_USER_TENANT_ID}}` および `{{LIBRECHAT_USER_TENANTID}}` をサポートしています。どちらも、ルートエージェント、サブエージェント、アクティビティラベル、メモリ、および要約呼び出しに対する権限のあるリクエストスコープのテナントから解決され、実行にテナントがない場合は空の文字列になります。このテナント値は意図的にモデルヘッダーのみに制限されており、一般的なユーザープレースホルダーコンシューマーには追加されません。
+- 最終的なアウトバウンド解決ステップにおいて、認識されたユーザー、リクエストボディ、およびOpenIDのプレースホルダーで値を持たないものは、テンプレートテキストとして転送されるのではなく、空文字列になります。未知のプレースホルダー名は、設定のタイプミスが確認できるよう、変更されずにそのまま残ります。
 - エンドポイントレベルのヘッダーは、キーが競合した場合に `endpoints.all.headers` を上書きします。
 - プロバイダー管理の認証および必須のベータ/プロトコルヘッダーが優先されます。Anthropicのベータ値はマージされるため、カスタムのベータフラグが必須のプロバイダーフラグを上書きすることはありません。
 - サポートされているプロバイダーのモデル一覧リクエストに対しても、ヘッダーが転送されます。
@@ -372,10 +620,11 @@ endpoints:
 **注記:**
 
 - このページに表示されているすべての設定は、各 endpoint ごとに個別に、または `all` キーを使用してグローバルに設定できます。
-- `all` 設定を使用する場合、すべての個別の endpoint における対応する設定が上書きされます。
+- `all` 設定を使用すると、個々のエンドポイントにある対応する設定のほとんどが上書きされます。ただし、`headers`、`promptCacheKey`、`promptCacheScope`、`promptCacheRetention` については例外で、個々のエンドポイントの設定が `all` より優先されます。
 - `all` キーは `baseURL` を受け付けません。
+- The `azureOpenAI` endpoint accepts only a subset of these settings. It does not accept `titleEndpoint`, `headers`, or `maxToolResultChars`. See [Azure OpenAI](/docs/configuration/librechat_yaml/object_structure/azure_openai).
 - `all` で定義されていない設定は、それぞれの endpoint の値を保持します。
-- `streamRate` について: スムーズなストリーミング体験のためには、25〜40の値を推奨します。
+- `streamRate` について: エンドポイント固有の平滑化が必要な場合は、25〜40の値を推奨します。
 - 多くのユーザーに大規模にアプリを提供する場合は、より高いストリームレートを使用することが必須です。
 
 **オーバーライド動作の例:**

@@ -2,19 +2,110 @@
 title: Metriken
 icon: BarChart3
 description: >-
-  Dieses Dokument erklärt, wie man einen Metrics-Exporter für Prometheus zu
-  LibreChat hinzufügt.
+  Überwachen Sie LibreChat mit den integrierten Prometheus-Metriken und dem
+  optionalen Datenbank-Metrik-Exporter.
 ---
 
-### Allgemein [#general]
+## Allgemein [#general]
 
 ![Aktive Benutzer in LibreChat](/images/metrics/librechat-metrics-active-users.png)
 
-Sie können Prometheus oder ein anderes mit OpenMetrics kompatibles Überwachungstool verwenden, um Metriken zur aktiven Nutzung von LibreChat zu erhalten.
-Dies umfasst technische Informationen wie die Nutzung von Tokens,
-aber auch Informationen über Endbenutzer, wie die Anzahl der gesamten oder aktiven Benutzer.
+LibreChat bietet zwei Prometheus-kompatible Metrik-Schnittstellen. Der integrierte `/metrics` endpoint der API berichtet über das operative Verhalten, wie z. B. Redis-Aktivitäten und Ergebnisse von Browser-Telemetrie-Proxys. Der optionale Datenbank-Exporter berichtet über in MongoDB gespeicherte Nutzungsdaten, einschließlich der Token-Summen und der Anzahl aktiver Benutzer.
 
-LibreChat stellt außerdem integrierte Prometheus-Metriken vom API-Server unter `/metrics` bereit, wenn `METRICS_SECRET` konfiguriert ist. Scrapen Sie diese mit `Authorization: Bearer <METRICS_SECRET>`. Die Ergebnisse des Browser-RUM-Proxys werden als `rum_proxy_requests_total{endpoint,result}` gemeldet, wobei `endpoint` entweder `traces`, `logs` oder `unknown` ist und `result` entweder `success`, `auth_drop`, `auth_error`, `bad_request`, `not_configured`, `collector_4xx`, `collector_5xx`, `collector_error` oder `collector_timeout` sein kann.
+## Integrierte API-Metriken [#built-in-api-metrics]
+
+LibreChat stellt Prometheus-Metriken vom API-Server unter `/metrics` bereit. Setzen Sie `METRICS_SECRET` und scrapen Sie den endpoint mit `Authorization: Bearer <METRICS_SECRET>`. Der endpoint gibt `401` zurück, wenn das Secret nicht gesetzt ist, der Header fehlt oder das Token nicht übereinstimmt.
+
+```yaml filename="prometheus.yml"
+scrape_configs:
+  - job_name: librechat-api
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials: your-metrics-secret
+    static_configs:
+      - targets: ['librechat.example.com']
+```
+
+### Prozess-, HTTP- und Anfrage-Metriken [#process-http-and-request-metrics]
+
+Der Endpoint stellt außerdem die Standard-Node.js- und Prozess-Metriken aus `prom-client` bereit, zusätzlich zu den folgenden Serien.
+
+| Gruppe | Metrik | Labels |
+| --- | --- | --- |
+| HTTP | `http_requests_total`, `http_request_duration_seconds` | `method`, `path`, `status` |
+| HTTP | `http_requests_in_flight`, `http_request_body_bytes` (aus `Content-Length`) | `method`, `path` |
+| SSE | `sse_streams_total`, `sse_stream_duration_seconds` | `method`, `path`, `status` |
+| SSE | `sse_streams_in_flight` | `method`, `path` |
+| Uploads | `upload_requests_total`, `upload_request_duration_seconds` | `method`, `path`, `status` |
+| Uploads | `upload_requests_in_flight`, `upload_bytes_total` (aus `Content-Length`) | `method`, `path` |
+| OpenID | `openid_user_lookup_total`, `openid_user_lookup_duration_seconds` | `result` |
+| Mongoose | `mongoose_queries_total`, `mongoose_query_duration_seconds` | `model`, `operation`, `status` |
+| Generierungsjobs | `generation_jobs_total` | `store`, `result` |
+| Generierungsjobs | `generation_jobs_in_flight` | `store` |
+| Generierungsstreams | `generation_stream_subscriptions_total` | `store`, `type`, `result` |
+| Generierungsstreams | `generation_stream_resume_pending_events_total`, `generation_stream_early_buffer_overflows_total`, `generation_stream_first_attachment_delay_seconds` | `store` |
+| Generierungsstreams | `generation_stream_attachment_outcomes_total` | `store`, `outcome` |
+| Generierungsstreams | `generation_stream_recoveries_total`, `generation_stream_recovery_duration_seconds`, `generation_stream_recovery_events`, `generation_stream_recovery_content_parts` | `store`, `method`, `outcome` |
+| Inhaltsfilter | `content_filter_locator_traversal_failures_total` | `operation`, `reason` |
+| Inhaltsfilter | `content_filter_locator_traversal_size` | `operation`, `reason`, `dimension` |
+
+Die Metriken zur Wiederherstellung des Generierungsstreams beschreiben, wie ein früher Ereignispuffer, der übergelaufen ist, rekonstruiert wird. Die Metriken des Inhaltsfilters zählen unvollständige aufgelöste Traversierungen von Dateizeigern.
+
+### Agent-Startmetriken [#agent-startup-metrics]
+
+Anfängliche Agent-Chat-Anfragen geben zwei Start-Metriken aus:
+
+- `agent_startup_milestone_duration_seconds{milestone}` misst die kumulative Latenz vom Eingang der Anfrage bis zu jedem Startup-Meilenstein.
+- `agent_startups_total{result}` zählt die Startversuche nach Terminalergebnis.
+
+Meilensteine umfassen die Anforderungszulassung, die Auftragserstellung und -bestätigung, das Laden von Konversationen und Verlauf, die Initialisierung von Client und Run, den Stream-Start sowie das erste in die Warteschlange eingereihte Antwort- oder Inhaltsereignis. Die Ergebnisse unterscheiden zwischen in die Warteschlange eingereihten Inhalten, Abschluss ohne Inhalts-Delta, Deduplizierung, Ablehnung, Pause, Ersetzung, Abbruch und Fehler.
+
+Wenn das [Backend-OpenTelemetry-Tracing](/docs/configuration/dotenv#opentelemetry-traces-and-logs) aktiviert ist, meldet der Span `librechat.agent.startup` dieselben Meilensteine wie Ereignisse. Er enthält die gesamte Startdauer, die Anzahl der Meilensteine, das Endergebnis sowie die Generation-Stream-ID, sofern eine zugewiesen wurde.
+
+### Redis-Metriken [#redis-metrics]
+
+Redis-gestützte Caches und Dienste geben zwei Metriken für logische Operationen aus:
+
+- `redis_operations_total{client,use_case,operation,status}` zählt Operationen.
+- `redis_operation_duration_seconds{client,use_case,operation,status}` misst die Latenz.
+
+`client` ist `keyv` oder `ioredis`, und `status` ist `success` oder `error`. Begrenzte `use_case`-Labels identifizieren Aufgaben wie Caches, Sitzungen, Ratenbegrenzungen, Nebenläufigkeit, ACL-Principals, fortsetzbare Stream-Jobs und Pub/Sub, MCP-Registry-Scans sowie Leader-Election. Diese Metriken zählen die logischen Operationen von LibreChat anstelle jedes internen Redis-Roundtrips. Pings zum Verbindungslebenszyklus und globale Wartungsarbeiten sind ausgeschlossen, und das Leeren eines Namespace wird als eine logische Operation gezählt.
+
+Wenn [Backend-OpenTelemetry-Tracing](/docs/configuration/dotenv#opentelemetry-traces-and-logs) aktiviert ist, fasst jeder HTTP-Span außerdem seine Redis-Arbeit zusammen mit:
+
+- `librechat.redis.calls`
+- `librechat.redis.duration_ms`
+- `librechat.redis.errors`
+- `librechat.redis.max_call_ms`
+- `librechat.redis.operations`
+- `librechat.redis.use_cases`
+
+Die zehn Anwendungsfälle mit der höchsten Gesamtdauer erhalten ebenfalls die Attribute `calls`, `duration_ms`, `errors` und `max_call_ms` unter `librechat.redis.<use_case>.*`. Diese Zusammenfassung auf Anforderungsebene erfordert keine Redis-Spans auf Befehlsebene; aktivieren Sie `OTEL_IOREDIS_TRACING_ENABLED` nur, wenn einzelne Befehls-Spans benötigt werden.
+
+### Browser RUM Proxy-Metriken [#browser-rum-proxy-metrics]
+
+Browser RUM Proxy-Ergebnisse werden als `rum_proxy_requests_total{endpoint,result}` gemeldet. `endpoint` ist `traces`, `logs` oder `unknown`; `result` kann `success`, `auth_drop`, `auth_error`, `bad_request`, `not_configured`, `collector_4xx`, `collector_5xx`, `collector_error` oder `collector_timeout` sein.
+
+### Agent Event Actor Metriken [#agent-event-actor-metrics]
+
+Durable bound Agent Events stellen Metriken mit niedriger Kardinalität für Empfang und Wiederherstellung bereit:
+
+- `agent_event_actor_receipt_operations_total{operation,outcome,resolution}` zählt Empfangslesevorgänge, Abrechnungen und Legacy-Backfills. `operation` ist `read`, `settle` oder `backfill`; `outcome` ist `hit`, `miss`, `success`, `replay` oder `conflict`.
+- `agent_event_actor_receipts_retained{resolution}` meldet die Wiedergabe-Empfangsbestätigungen, die durch die Auflösung `checkpoint_verified`, `action_compensated` oder `history_repaired` beibehalten wurden.
+- `agent_event_actor_receipts_expiry_eligible` meldet aufbewahrte Empfangsbestätigungen, deren 90-tägige MongoDB-TTL abgelaufen ist, die aber noch nicht entfernt wurden.
+- `agent_event_actor_reconciliations_pending` meldet aktive Abgleichsmarkierungen, die auf einen terminalen Beleg warten.
+- `agent_event_actor_oldest_reconciliation_age_seconds` gibt das Alter der ältesten aktiven Abstimmung (Reconciliation) an.
+- `agent_event_actor_deliveries{state}` meldet Zustellungszeilen, die sich aktuell im Status `retry` oder `dead` befinden.
+
+Speichermetriken werden bei authentifizierten Abrufen erfasst und für bis zu 60 Sekunden zwischengespeichert. Erstellen Sie Warnmeldungen bei anhaltendem Abgleichsalter, fehlerhaften Zustellungen oder für den Ablauf berechtigten Belegen anstelle eines einzelnen Abrufs.
+
+### Metriken für geteilte Links [#shared-link-metrics]
+
+`share_link_rejections_total{operation,code}` zählt begrenzte Fehler bei der Erstellung oder Aktualisierung. `operation` ist `create` oder `update`; `code` ist `TARGET_MESSAGE_NOT_FOUND`, wenn das Ende des ausgewählten Zweigs nicht gespeichert ist, oder `NO_MESSAGES`, wenn die Konversation keine gespeicherten Nachrichten enthält. Die Metrik enthält keinen Konversationstext und keine Benutzeridentität.
+
+## Datenbank-Metrik-Exporter [#database-metrics-exporter]
 
 Der Metrics Exporter ist unter [virtUOS/librechat_exporter](https://github.com/virtUOS/librechat_exporter) verfügbar.
 Es handelt sich um ein separates Tool, das Sie parallel zu LibreChat bereitstellen.

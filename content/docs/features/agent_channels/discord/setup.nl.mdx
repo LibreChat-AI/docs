@@ -1,0 +1,246 @@
+---
+title: Discord koppelen
+description: >-
+  Deploy de Discord-gateway, registreer een Discord-applicatie in LibreChat,
+  installeer de bot op een server en koppel een agent aan een kanaal.
+icon: Settings
+---
+
+Setup omvat vier rollen. In een kleine implementatie kan één persoon ze alle vier vervullen. Gebruik een Discord-applicatie die uitsluitend voor LibreChat is bedoeld: LibreChat moet de enige zijn die de slash-commando's ervan schrijft.
+
+## Operator: de gateway implementeren [#operator-deploy-the-gateway]
+
+<Steps>
+<Step>
+
+Schakel Discord in `librechat.yaml` in. Beide schakelaars moeten `true` zijn. Dit blok kan alleen worden ingesteld in de `librechat.yaml` van de deployment. Zie de [`channels`-referentie](/docs/configuration/librechat_yaml/object_structure/agents#discord) voor alle opties.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      enabled: true
+      discord:
+        enabled: true
+```
+
+</Step>
+<Step>
+
+Stel `DISCORD_SERVICE_TOKEN` in op zowel de LibreChat API als de gateway. Deze moet minstens 32 tekens lang zijn en verschillend van `CHANNEL_SERVICE_TOKEN`. Houd deze uit browsers.
+
+</Step>
+<Step>
+
+Start de gateway in Discord-modus met `CHANNEL_PROVIDER=discord`. De Docker Compose-overlay in de LibreChat-repository doet dit voor je:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.discord.yml --profile discord up -d
+```
+
+Stel `LIBRECHAT_IMAGE_TAG` in op een release die Discord bevat. Om in plaats daarvan overeenkomende images vanuit een checkout te bouwen, voeg je `-f docker-compose.discord-build.yml` toe vóór `--profile`.
+
+De gateway luistert op poort `8080` binnen zijn container, en de overlay publiceert deze op `127.0.0.1:3082` (wijzig de hostpoort met `DISCORD_GATEWAY_PORT`). Hij bereikt de API via `LIBRECHAT_INTERNAL_URL`.
+
+</Step>
+<Step>
+
+Plaats een TLS-proxy ervoor. Stuur HTTPS-verzoeken `POST /discord/<application-id>/interactions` door naar de gateway, waarbij de ruwe request-body en de handtekeningheaders behouden blijven. Stuur `/api/channels/discord/oauth/callback` door naar de API. Houd `/api/channels/discord/control/*`, health checks en metrics intern.
+
+</Step>
+<Step>
+
+Controleer of `DOMAIN_SERVER` en `DOMAIN_CLIENT` zijn ingesteld op je publieke adressen. Deze bouwen de OAuth-redirect-URL en de links in Discord-antwoorden, en moeten `https` gebruiken (of `http` op localhost) zonder inloggegevens, query of fragment. Voor versleuteling zijn ook `CREDS_KEY` en `CREDS_IV` nodig, en de installatieprocedure vereist `JWT_SECRET`.
+
+</Step>
+</Steps>
+
+De gateway biedt `/livez`, `/healthz`, `/readyz` en `/metrics`. `/readyz` geeft `200` terug zodra het contact heeft gelegd met de API en de listener actief is.
+
+## Interacties aan de rand verifiëren [#verify-interactions-at-the-edge]
+
+Edge-verificatie stelt de gateway in staat ondertekende Discord `PING`-uitdagingen lokaal te verifiëren en directe antwoorden aan te kondigen voor in aanmerking komende opdrachten, zonder elk verzoek eerst door te sturen.
+
+- Op de LibreChat API stel je `DISCORD_EDGE_SIGNING_KEY` in op een base64-gecodeerde Ed25519 PKCS#8 DER-privésleutel. Bewaar de privésleutel alleen op de API.
+- Op de gateway stelt u `DISCORD_EDGE_VERIFY_KEY` in op de overeenkomende base64-gecodeerde Ed25519 SPKI DER-publieke sleutel.
+
+Upgrade elke API-replica voordat u `DISCORD_EDGE_VERIFY_KEY` op de gateway instelt. Zonder `DISCORD_EDGE_VERIFY_KEY` gebruikt de gateway de standaard API-relay. Voordat u de API terugzet naar een eerdere versie, verwijdert u `DISCORD_EDGE_VERIFY_KEY` van de gateway en wacht u maximaal 15 minuten zodat actieve directe interacties kunnen verlopen. Pas de levensduur van het manifest, het cachen van onbekende ID's en de grenzen voor opnieuw lezen aan onder [`discord.edge`](/docs/configuration/librechat_yaml/object_structure/agents#discordedge).
+
+## Externe Discord-workers uitvoeren [#run-external-discord-workers]
+
+Standaard voeren API-processen Discord-inbox-workers uit (`discord.worker.placement: api`), wat werkt op deployments die alleen Mongo gebruiken. Elk proces verwerkt maximaal `discord.worker.concurrency` interacties tegelijk (standaard `4`). Een commando waarvan de verwerking `discord.worker.maxAttempts` keer mislukt (standaard `5`), geeft een foutmelding terug in plaats van opnieuw te proberen totdat het interactietoken verloopt.
+
+Om de verwerking van de Discord-inbox over te dragen aan speciale workerprocessen:
+
+1. Stel `endpoints.agents.channels.discord.worker.placement: external` in `librechat.yaml` in.
+2. Schakel gedeelde Redis-generatiestreams in op zowel de API als de worker (`USE_REDIS=true` en `USE_REDIS_STREAMS=true`, gericht op dezelfde Redis-opslag en prefix). De opstart van de worker mislukt als externe plaatsing processpecifieke generatiestreams gebruikt.
+3. Voer `npm run discord:worker` uit met de MongoDB-, Redis- en versleutelingsinstellingen van de API (`CREDS_KEY`, `CREDS_IV` en `CREDS_KEY_PREVIOUS` tijdens een rotatie) en `librechat.yaml`. Deze verwerkt Discord-inbox-taken zonder een HTTP-poort te binden; algemene Agent Event-leveringen blijven op API-hosts.
+4. Stel `AGENT_TRIGGERS_SELF_URL` in op de bereikbare API-oorsprong wanneer de worker op een andere host draait of wanneer de API draait met `PORT=0`; zonder deze instelling mislukt het opstarten wanneer `PORT=0`.
+
+`SIGTERM` zorgt ervoor dat de worker wordt geleegd en de databaseverbinding wordt gesloten. MongoDB-polling herstelt eventuele gemiste Redis-wakeup-signalen. Zie [`discord.worker`](/docs/configuration/librechat_yaml/object_structure/agents#discordworker) en [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) voor alle afstemmingsopties.
+
+## Beheerder: de applicatie registreren en installeren [#administrator-register-and-install-the-application]
+
+<Steps>
+<Step>
+
+In de [Discord Developer Portal](https://discord.com/developers/applications), maak een applicatie aan, of kies er een die speciaal voor LibreChat bedoeld is. Maak onder **Bot** de bot aan en kopieer het token. Kopieer onder **General Information** de application ID, en onder **OAuth2** het client secret.
+
+</Step>
+<Step>
+
+In LibreChat, open **Instellingen → Integraties**, en selecteer vervolgens **Beheren** bij **Discord**. De rij verschijnt alleen wanneer Discord is ingeschakeld (of er al een applicatie bestaat) en je beschikt over de beheerdersbevoegdheden. Kopieer de **OAuth-redirect-URL** die daar wordt weergegeven en voeg deze toe onder **OAuth2 → Redirects** in het Developer Portal.
+
+</Step>
+<Step>
+
+In het Developer Portal, onder **Bot**, schakel je **Requires OAuth2 Code Grant** in. LibreChat weigert een applicatie die dit niet heeft.
+
+</Step>
+<Step>
+
+Terug in LibreChat selecteert u **Add Discord app** en voert u de application ID, een optionele naam, de bot token en het client secret in. Inloggegevens worden versleuteld opgeslagen. Om ze later bij te werken, selecteert u **Manage** bij de applicatie en vervolgens **Manage** naast **Credentials**; laat een veld leeg om de opgeslagen waarde te behouden. Een andere beheerder kan een bestaande applicatie overnemen door de bot token ervan in te voeren.
+
+</Step>
+<Step>
+
+In het Developer Portal stel je de **Interactions Endpoint URL** in op `https://<your public host>/discord/<application-id>/interactions`. Doe dit nadat je de applicatie in LibreChat hebt toegevoegd: Discord stuurt bij het opslaan een ondertekende controle, en de gateway kan alleen antwoorden voor een applicatie die LibreChat kent.
+
+</Step>
+<Step>
+
+Ga terug naar LibreChat, open **Slash commands** op de applicatie en selecteer **Register commands**. LibreChat registreert `/link`, `/status` en `/ask`. Als het paneel een conflict meldt, verwijder of hernoem dan het commando dat wordt genoemd in het Developer Portal, of gebruik een aparte applicatie, en registreer opnieuw.
+
+</Step>
+<Step>
+
+Selecteer **Connect a server**, en vervolgens **Open in Discord**. Discord vraagt je om een server te kiezen; je moet eigenaar zijn ervan of de machtiging Manage Server of Administrator daarvoor hebben. Als je de procedure op Discord annuleert, selecteer je **Retry** om een nieuwe autorisatie te starten. Wanneer de procedure is afgerond, bevestigt de resultaatpagina de server, en deze wordt vermeld onder **Servers** voor de toepassing. Selecteer **Disconnect** bij een server om de kanaalkoppelingen ervan te stoppen, of **Remove app** om de opgeslagen inloggegevens van de toepassing te verwijderen en agents op alle bijbehorende servers te stoppen.
+
+</Step>
+</Steps>
+
+Als je inloggen via OpenID verloopt en de sessie is verlopen, vraagt LibreChat je opnieuw in te loggen en wordt de installatie daarna hervat.
+
+## Agent-eigenaar: een kanaal koppelen [#agent-owner-bind-a-channel]
+
+In Discord, geef de bot **View Channel** in elk kanaal dat je wilt koppelen, inclusief in eventuele kanaaloverschrijvingen. De installatie vraagt standaard geen andere rechten aan.
+
+<Steps>
+<Step>
+
+Open de agent in de Agent Builder, die moet zijn opgeslagen. Open de kanalenbibliotheek en selecteer **Discord**. Het item is verborgen wanneer Discord is uitgeschakeld of wanneer je geen Discord-applicaties kunt beheren.
+
+</Step>
+<Step>
+
+Kies de **Discord-server**, en plak vervolgens een **Discord-kanaallink of -ID**. Klik in Discord met de rechtermuisknop op het tekstkanaal en kies **Kanaallink kopiëren**.
+
+</Step>
+<Step>
+
+LibreChat controleert het kanaal. Wanneer de bot het kan bekijken en geen andere agent het in gebruik heeft, toont de status **Beschikbaar**. Selecteer **Toewijzen**.
+
+</Step>
+</Steps>
+
+Een kanaal heeft één agent. Als een andere agent het al in gebruik heeft, moet je beide agents kunnen delen om deze te vervangen; selecteer **Toewijzing vervangen** en bevestig de melding. Selecteer een gekoppeld kanaal in de lijst en **Toewijzing verwijderen** om de koppeling op te heffen. Je hebt **Delen**-toegang tot de agent nodig om te koppelen of de koppeling op te heffen.
+
+Als er nog geen server is verbonden, biedt het dialoogvenster **Open Discord-instellingen** aan, zodat een beheerder er een kan verbinden via **Instellingen → Integraties**.
+
+## Kies hoe leden koppelen [#choose-how-members-link]
+
+`/link` bewijst dat het Discord-lid dat het commando heeft uitgevoerd en de LibreChat-gebruiker die in de browser goedkeurt, dezelfde persoon zijn. Stel het bewijs in met `discord.linking.mode`. Zie [Agents gebruiken in Discord](/docs/features/agent_channels/discord/using_discord#link-your-account) voor wat leden zien.
+
+- **`oauth`** (standaard). Nadat het lid in LibreChat heeft goedgekeurd, vraagt Discord hen om de `identify`-scope te autoriseren, en wordt de koppeling pas geactiveerd wanneer dat Discord-account `/link` heeft uitgevoerd. Elk ander account annuleert het verzoek. Discord keert terug naar `/api/channels/discord/oauth/callback`, dezelfde redirect-URL die je voor de installatie hebt toegevoegd, dus er is niets anders nodig in de Developer Portal.
+- **`modal_pin`**. Voor leden die de Discord-aanmelding niet in een browser kunnen afronden, bijvoorbeeld op gedeelde of vergrendelde apparaten. Na goedkeuring toont LibreChat de gebruiker een code van zes tekens, en het lid voert die in via een Discord-formulier dat alleen zij kunnen openen. `pinAttempts` beperkt het aantal onjuiste codes per aanvraag, en een onjuiste code bij de laatste poging annuleert de aanvraag.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        linking:
+          mode: modal_pin
+          pinAttempts: 5
+```
+
+<Callout type="warning" title="Codes kunnen worden gedeeld">
+In `modal_pin`-modus kan iemand er nog steeds toe worden overgehaald om zijn of haar code aan een ander voor te lezen, waardoor hun LibreChat-account wordt gekoppeld aan het Discord-account van die persoon. Vertel gebruikers dat ze de code nooit mogen delen, en geef de voorkeur aan `oauth` waar leden zich in een browser bij Discord kunnen aanmelden.
+</Callout>
+
+De code-knop en het formulier worden direct door de API beantwoord, vóór de wachtrij van de gateway. Werk de gateway bij vóór de API wanneer je deze release implementeert; een oudere gateway weigert deze antwoorden.
+
+## Limietbeheer voor verzoeken [#limit-management-requests]
+
+Elke manager mag standaard `300` instellingen-lezingen en `30` beheerschrijfacties per minuut uitvoeren, terwijl het cachen van Discord-metadata uitgeschakeld blijft (`metadataCacheMs: 0`). Elk proces onthoudt ook opzoekingen die Discord gedurende `10000` ms heeft geweigerd (tot `4096` items), zodat een ongeldig token niet bij elke lezing opnieuw wordt geprobeerd. Om deze grenzen te wijzigen of Discord-metadata kort in de cache op te slaan, stel `discord.management` in.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        management:
+          readsPerMinute: 15
+          writesPerMinute: 30
+          metadataCacheMs: 45000
+          refusalMemoryMs: 10000
+          refusalMemorySize: 4096
+```
+
+`0` schakelt een rate limit uit, `metadataCacheMs`, of `refusalMemoryMs`. Wanneer `metadataCacheMs` is ingesteld, wordt een geweigerde opzoeking in plaats daarvan onthouden gedurende `metadataCacheMs`, tot maximaal `60000` ms. De tellers gebruiken Redis wanneer `USE_REDIS` is ingesteld. Als de telleropslag niet beschikbaar is, worden verzoeken toegestaan in plaats van geweigerd. Een beperkte gebruiker ziet **Too many requests. Try again in a moment.**
+
+Om het aantal gelijktijdige REST-leesbewerkingen van de bot per credential over alle workers te beperken, stel je `discord.pacer.readConcurrency` in (`1` tot `3`, standaard `3`; stel in op `1` om ze achter elkaar uit te voeren). Zie [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) voor de volledige referentie van de REST-pacer en de circuit breaker.
+
+## Discord monitoren [#monitor-discord]
+
+LibreChat logt één `info`-regel per Discord-beslissing: `discord.ingress.decision` (met `path` ingesteld op `ping`, `fast`, `durable` of `refused`), `discord.worker.decision` en `discord.delivery.outcome`. De regels bevatten de interactie-ID als `correlationId`, de applicatie-ID en een vaste `reason`-code zoals `bad_signature`, `timestamp_skew` of `rate_limited`, maar geen prompts, tokens, berichtinhoud of gebruikers-, server- en kanaal-ID's. De gateway logt `discord_ingress_relayed` met een `traceId` die overeenkomt met de API-regel.
+
+Met `METRICS_SECRET` ingesteld, voegt het `/metrics`-eindpunt van LibreChat de volgende metrics toe: `discord_ingress_requests_total`, `discord_ingress_latency_seconds`, `discord_worker_queue_lag_seconds`, `discord_worker_active_leases`, `discord_delivery_outcomes_total`, `discord_pacer_ratelimit_waits_total` en `discord_pacer_invalid_requests_total`. De `/metrics`-endpoint van de gateway voegt `channel_gateway_discord_interactions_total` en `channel_gateway_discord_relay_seconds` toe en vereist `Authorization: Bearer <METRICS_SECRET>` (retourneert `401` als `METRICS_SECRET` niet is ingesteld op de gateway; de Docker Compose-overlay geeft `METRICS_SECRET` door).
+
+De gateway leest elke requestbody voordat hij een dispatchslot inneemt. Stel `INGRESS_SOURCE_READERS` en `INGRESS_READERS` in op de gateway om het aantal gelijktijdige bodylezingen te begrenzen per bronadres en in totaal (standaard twee keer en vier keer `ingress.ingressConcurrency`), en `INGRESS_READ_TIMEOUT_MS` om de duur van het lezen van de body te begrenzen (standaard de helft van `ingress.interactionTimeoutMs`). Achter een reverse proxy waarbij requests één bronadres delen, verhoog `INGRESS_SOURCE_READERS`.
+
+## Upgraden en sleutels roteren [#upgrade-and-rotate-keys]
+
+Bottokens, clientgeheimen en wachtrijinteracties worden beveiligd met sleutels die zijn afgeleid van `CREDS_KEY` en gekoppeld aan het record waartoe ze behoren. Deze release wijzigt hoe wachtrijinteracties worden opgeslagen, waardoor een oudere API-proces ze niet kan lezen. Stop bij het upgraden de gateway en laat de wachtrij leeglopen voordat je de API vervangt, en roteer `CREDS_KEY` niet in dezelfde herstart.
+
+<Callout type="warning" title="CREDS_KEY beschermt meer dan alleen Discord">
+`CREDS_KEY` versleutelt ook gebruikersspecifieke API-sleutels, plugin- en MCP-referenties en Slack-tokens, en daarvoor bestaat geen lezer voor de vorige sleutel. Als je deze wijzigt, zijn ze niet meer leesbaar. Roteer hem alleen op een deployment die geen dergelijke referenties opslaat, of voer ze daarna opnieuw in.
+</Callout>
+
+Om `CREDS_KEY` voor Discord te roteren:
+
+<Steps>
+<Step>
+
+Stop de gateway en wacht tot de wachtende interacties zijn verwerkt. Deze verlopen na maximaal 15 minuten.
+
+</Step>
+<Step>
+
+Stel `CREDS_KEY_PREVIOUS` in op de huidige waarde van `CREDS_KEY`, stel `CREDS_KEY` in op een nieuwe hexadecimale sleutel van 64 tekens, herstart vervolgens LibreChat en start de gateway. Discord leest waarden die met een van beide sleutels zijn versleuteld en versleutelt nieuwe waarden met `CREDS_KEY`.
+
+</Step>
+<Step>
+
+In **Instellingen → Integraties → Discord**, open elke applicatie, selecteer **Beheren** naast **Credentials**, en sla op met de credentialvelden leeg. De credentials worden opnieuw versleuteld met de nieuwe sleutel; geregistreerde commando's en gekoppelde accounts blijven werken.
+
+</Step>
+<Step>
+
+Nadat elke applicatie is opgeslagen en `discord.inbox.retentionMs` (standaard 24 uur) is verstreken, verwijder `CREDS_KEY_PREVIOUS` en herstart.
+
+</Step>
+</Steps>
+
+`CREDS_KEY_PREVIOUS` moet een hexadecimale sleutel van 64 tekens zijn wanneer deze is ingesteld. Elke andere waarde zorgt ervoor dat Discord geen opgeslagen gegevens meer kan lezen totdat je dit oplost.
+
+## Volgende stappen [#next-steps]
+
+<Cards num={2}>
+  <Card title="Gebruik agents in Discord" href="/docs/features/agent_channels/discord/using_discord" arrow>
+    Koppel een account en stel de agent vragen.
+  </Card>
+  <Card title="Beveiliging en machtigingen" href="/docs/features/agent_channels/security" arrow>
+    Wat koppelen wel en niet toekent.
+  </Card>
+</Cards>

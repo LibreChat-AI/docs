@@ -2,19 +2,110 @@
 title: Metrieken
 icon: BarChart3
 description: >-
-  Dit document legt uit hoe je een metrics exporter voor Prometheus toevoegt aan
-  LibreChat.
+  Monitor LibreChat met de ingebouwde Prometheus-metrieken en de optionele
+  database-metrieken-exporter.
 ---
 
-### Algemeen [#general]
+## Algemeen [#general]
 
 ![Actieve gebruikers in LibreChat](/images/metrics/librechat-metrics-active-users.png)
 
-Je kunt Prometheus of elke andere OpenMetrics-compatibele monitoringtool gebruiken om statistieken te verkrijgen over het actieve gebruik van LibreChat.
-Dit omvat technische informatie zoals het verbruik van tokens,
-maar ook informatie over eindgebruikers, zoals het aantal totale of actieve gebruikers.
+LibreChat biedt twee Prometheus-compatibele metrics-interfaces. Het ingebouwde `/metrics` endpoint van de API rapporteert operationeel gedrag zoals Redis-activiteit en resultaten van browser-telemetrie-proxy's. De optionele database-exporter rapporteert gebruiksgegevens die zijn opgeslagen in MongoDB, inclusief token-totalen en het aantal actieve gebruikers.
 
-LibreChat stelt ook ingebouwde Prometheus-metrieken van de API-server bloot op `/metrics` wanneer `METRICS_SECRET` is geconfigureerd. Scrape deze met `Authorization: Bearer <METRICS_SECRET>`. Browser RUM-proxyresultaten worden gerapporteerd als `rum_proxy_requests_total{endpoint,result}`, waarbij `endpoint` `traces`, `logs` of `unknown` is, en `result` kan zijn: `success`, `auth_drop`, `auth_error`, `bad_request`, `not_configured`, `collector_4xx`, `collector_5xx`, `collector_error` of `collector_timeout`.
+## Ingebouwde API-statistieken [#built-in-api-metrics]
+
+LibreChat stelt Prometheus-metrieken van de API-server bloot op `/metrics`. Stel `METRICS_SECRET` in en scrape het endpoint met `Authorization: Bearer <METRICS_SECRET>`. Het endpoint retourneert `401` wanneer het secret niet is ingesteld, de header ontbreekt of het token niet overeenkomt.
+
+```yaml filename="prometheus.yml"
+scrape_configs:
+  - job_name: librechat-api
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials: your-metrics-secret
+    static_configs:
+      - targets: ['librechat.example.com']
+```
+
+### Proces-, HTTP- en verzoekmetrieken [#process-http-and-request-metrics]
+
+Het endpoint toont ook de standaard Node.js- en procesmetrieken van `prom-client`, naast de volgende reeksen.
+
+| Groep | Metriek | Labels |
+| --- | --- | --- |
+| HTTP | `http_requests_total`, `http_request_duration_seconds` | `method`, `path`, `status` |
+| HTTP | `http_requests_in_flight`, `http_request_body_bytes` (uit `Content-Length`) | `method`, `path` |
+| SSE | `sse_streams_total`, `sse_stream_duration_seconds` | `method`, `path`, `status` |
+| SSE | `sse_streams_in_flight` | `method`, `path` |
+| Uploads | `upload_requests_total`, `upload_request_duration_seconds` | `method`, `path`, `status` |
+| Uploads | `upload_requests_in_flight`, `upload_bytes_total` (uit `Content-Length`) | `method`, `path` |
+| OpenID | `openid_user_lookup_total`, `openid_user_lookup_duration_seconds` | `result` |
+| Mongoose | `mongoose_queries_total`, `mongoose_query_duration_seconds` | `model`, `operation`, `status` |
+| Generatietaken | `generation_jobs_total` | `store`, `result` |
+| Generatietaken | `generation_jobs_in_flight` | `store` |
+| Generatiestreams | `generation_stream_subscriptions_total` | `store`, `type`, `result` |
+| Generatiestreams | `generation_stream_resume_pending_events_total`, `generation_stream_early_buffer_overflows_total`, `generation_stream_first_attachment_delay_seconds` | `store` |
+| Generatiestreams | `generation_stream_attachment_outcomes_total` | `store`, `outcome` |
+| Generatiestreams | `generation_stream_recoveries_total`, `generation_stream_recovery_duration_seconds`, `generation_stream_recovery_events`, `generation_stream_recovery_content_parts` | `store`, `method`, `outcome` |
+| Contentfilter | `content_filter_locator_traversal_failures_total` | `operation`, `reason` |
+| Contentfilter | `content_filter_locator_traversal_size` | `operation`, `reason`, `dimension` |
+
+De metrics voor het herstel van de generatiestream beschrijven hoe een vroege event-buffer die is overgelopen, opnieuw wordt opgebouwd. De metrics van het contentfilter tellen onvolledige doorlopen van opgeloste bestandslocators.
+
+### Agent Startup-statistieken [#agent-startup-metrics]
+
+Initiële Agent-chatverzoeken sturen twee opstartstatistieken uit:
+
+- `agent_startup_milestone_duration_seconds{milestone}` meet de cumulatieve latentie vanaf de aanvraag-ingress tot aan elke opstartmijlpaal.
+- `agent_startups_total{result}` telt het aantal opstartpogingen per terminalresultaat.
+
+Mijlpalen omvatten de toelating van verzoeken, het aanmaken en bevestigen van taken, het laden van gesprekken en geschiedenis, de initialisatie van de client en run, het opstarten van de stream en de eerste in de wachtrij geplaatste respons of inhoudsgebeurtenis. Resultaten maken onderscheid tussen inhoud in de wachtrij, voltooiing zonder inhoudsdelta, ontdubbeling, afwijzing, pauze, vervanging, afbreking en fouten.
+
+Wanneer [backend OpenTelemetry-tracing](/docs/configuration/dotenv#opentelemetry-traces-and-logs) is ingeschakeld, rapporteert de `librechat.agent.startup`-span dezelfde mijlpalen als gebeurtenissen. Deze bevat de totale opstarttijd, het aantal mijlpalen, het eindresultaat en de generatie-stream-ID wanneer er een is toegewezen.
+
+### Redis-statistieken [#redis-metrics]
+
+Redis-backed caches en services zenden twee logische-operatiemetrieken uit:
+
+- `redis_operations_total{client,use_case,operation,status}` telt operaties.
+- `redis_operation_duration_seconds{client,use_case,operation,status}` meet de latentie.
+
+`client` is `keyv` of `ioredis`, en `status` is `success` of `error`. Begrensde `use_case` labels identificeren werk zoals caches, sessies, rate limits, concurrency, ACL principals, hervatbare stream-taken en pub/sub, MCP registry scans en leader election. Deze metrieken tellen de logische operaties van LibreChat in plaats van elke interne Redis round-trip. Pings voor de verbindingslevenscyclus en globaal onderhoud zijn uitgesloten, en het wissen van een namespace wordt geteld als één logische operatie.
+
+Wanneer [backend OpenTelemetry tracing](/docs/configuration/dotenv#opentelemetry-traces-and-logs) is ingeschakeld, vat elke HTTP-span ook zijn Redis-werk samen met:
+
+- `librechat.redis.calls`
+- `librechat.redis.duration_ms`
+- `librechat.redis.errors`
+- `librechat.redis.max_call_ms`
+- `librechat.redis.operations`
+- `librechat.redis.use_cases`
+
+De tien use-cases met de hoogste totale duur ontvangen ook `calls`, `duration_ms`, `errors` en `max_call_ms` attributen onder `librechat.redis.<use_case>.*`. Deze samenvatting op verzoekniveau vereist geen Redis-spans op commandoniveau; schakel `OTEL_IOREDIS_TRACING_ENABLED` alleen in wanneer individuele commandospans nodig zijn.
+
+### Browser RUM Proxy Metrics [#browser-rum-proxy-metrics]
+
+Browser RUM proxy-resultaten worden gerapporteerd als `rum_proxy_requests_total{endpoint,result}`. `endpoint` is `traces`, `logs`, of `unknown`; `result` kan `success`, `auth_drop`, `auth_error`, `bad_request`, `not_configured`, `collector_4xx`, `collector_5xx`, `collector_error`, of `collector_timeout` zijn.
+
+### Agent Event Actor Metrics [#agent-event-actor-metrics]
+
+Durable bound Agent Events stellen low-cardinality ontvangst- en herstelmetrieken bloot:
+
+- `agent_event_actor_receipt_operations_total{operation,outcome,resolution}` telt ontvangstbevestigingen, afwikkelingen en legacy backfills. `operation` is `read`, `settle` of `backfill`; `outcome` is `hit`, `miss`, `success`, `replay` of `conflict`.
+- `agent_event_actor_receipts_retained{resolution}` rapporteert replay-ontvangstbewijzen die zijn behouden door `checkpoint_verified`, `action_compensated` of `history_repaired` resolutie.
+- `agent_event_actor_receipts_expiry_eligible` rapporteert bewaarde ontvangstbewijzen waarvan de 90-daagse MongoDB TTL is verstreken, maar die nog niet zijn verwijderd.
+- `agent_event_actor_reconciliations_pending` rapporteert actieve reconciliatiemarkeringen die wachten op een eindontvangstbevestiging.
+- `agent_event_actor_oldest_reconciliation_age_seconds` rapporteert de leeftijd van de oudste actieve reconciliatie.
+- `agent_event_actor_deliveries{state}` rapporteert afleveringsrijen die zich momenteel in de status `retry` of `dead` bevinden.
+
+Opslagmeters worden verzameld bij geauthenticeerde scrapes en tot 60 seconden in de cache opgeslagen. Stel waarschuwingen in voor aanhoudende reconciliatie-leeftijd, mislukte leveringen of bonnen die in aanmerking komen voor vervaldatum, in plaats van op basis van een enkele scrape.
+
+### Statistieken voor gedeelde links [#shared-link-metrics]
+
+`share_link_rejections_total{operation,code}` telt het aantal mislukte pogingen tot het aanmaken of bijwerken van gedeelde links. `operation` is `create` of `update`; `code` is `TARGET_MESSAGE_NOT_FOUND` wanneer het einde van de geselecteerde vertakking niet is opgeslagen, of `NO_MESSAGES` wanneer het gesprek geen opgeslagen berichten bevat. De metriek bevat geen gesprekstekst of gebruikersidentiteit.
+
+## Database Metrics Exporter [#database-metrics-exporter]
 
 De metrics exporter is beschikbaar op [virtUOS/librechat_exporter](https://github.com/virtUOS/librechat_exporter).
 Het is een afzonderlijke tool die je naast LibreChat implementeert.

@@ -1,0 +1,96 @@
+---
+title: Agen SDK
+icon: Code
+description: >-
+  Daftarkan runtime SDK tepercaya untuk Agen LibreChat yang tersimpan, secara
+  lokal atau pada worker terpisah.
+---
+
+Agent berbasis SDK bersifat **eksperimental**. Agent tersebut tetap mempertahankan identitas LibreChat yang tersimpan serta pemeriksaan akses Agent yang normal, tetapi eksekusinya dijalankan melalui runtime SDK yang terdaftar, bukan melalui graf native. Ini merupakan integrasi operator, terpisah dari [workspace Code BYOM](/docs/features/code_interpreter).
+
+## Mendaftarkan Runtime [#register-a-runtime]
+
+Konfigurasikan `endpoints.agents.sdkRuntimes` di YAML deployment. ID registrasi harus diawali dengan huruf atau angka, hanya boleh berisi huruf, angka, titik, garis bawah, dan tanda hubung, serta maksimal 128 karakter. Setiap entri memilih salah satu dari `module` lokal tepercaya atau worker `remote`, tidak keduanya. `roles` secara default bernilai `['ADMIN']`; pengguna juga memerlukan akses ke Agent yang disimpan.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    sdkRuntimes:
+      local-agent:
+        module: './runtimes/my-agent.cjs'
+        roles: ['ADMIN']
+      remote-agent:
+        remote:
+          url: 'wss://runtime.example.com/agents'
+          secret: '${SDK_RUNTIME_SECRET}'
+        roles: ['ADMIN']
+```
+
+`SDK_RUNTIME_SECRET` adalah contoh nama variabel lingkungan, bukan pengaturan bawaan. Nilai yang telah di-resolve harus minimal 32 karakter; referensi yang tidak ter-resolve akan gagal secara tertutup (fail closed). Gunakan `wss://`; `ws://` tanpa enkripsi hanya diterima untuk loopback. URL tidak boleh menyertakan kredensial, query string, atau fragment. Worker harus secara independen mengotorisasi identitas runtime, Agent, run, tenant, dan pengguna yang ditandatangani.
+
+Modul lokal adalah kode server tepercaya yang dimuat relatif terhadap direktori kerja server. Modul tersebut harus mengekspor `protocolVersion: 1` dan sebuah factory `createRun` yang kompatibel. Mulai ulang server setelah mengganti modul. Worker jarak jauh memiliki kredensial penyedia dan konfigurasi model mereka sendiri. Lihat [kontrak SDK](https://github.com/LibreChat-AI/LibreChat/blob/main/docs/sdk/agents.md) yang dipelihara dan [contoh runtime](https://github.com/LibreChat-AI/LibreChat/tree/main/examples/sdk-runtime) untuk implementasi factory dan server.
+
+Pendaftaran dikelola oleh deployment: profil Base, peran, grup, dan pengguna yang tersimpan tidak dapat memperkenalkan atau menggantikan pendaftaran runtime yang dapat dieksekusi.
+
+## Mengikat Agen yang Tersimpan [#bind-a-saved-agent]
+
+Gunakan [Agent Management API](/docs/features/agents_api#agent-management-api) untuk mengatur binding pada Agent yang dapat Anda edit:
+
+```json
+{
+  "sdk_runtime": { "id": "remote-agent", "protocolVersion": 1 }
+}
+```
+
+Registrasi binding harus ada dan mengizinkan peran pemanggil. Menghilangkan `sdk_runtime` dalam pembaruan akan mempertahankannya; mengirim `null` akan menghapusnya. Agent yang terikat kemudian dapat dipilih dalam chat normal. Rantai native dan komposisi Subagent yang dikonfigurasi yang berisi binding ini akan ditolak.
+
+## Batas Remote [#remote-limits]
+
+Semua nilai numerik di bawah ini adalah bilangan bulat. Batas waktu (timeout) dinyatakan dalam milidetik dan batas ukuran dinyatakan dalam byte, di bawah `endpoints.agents.sdkRuntimes.<id>.remote`.
+
+| Kunci | Default | Rentang |
+| --- | --- | --- |
+| `connectTimeoutMs` | 10000 | 100–120000 |
+| `rpcTimeoutMs` | 60000 | 100–600000 |
+| `maxRunMs` | 600000 | 1000–86400000 |
+| `maxFrameBytes` | 1048576 | 1024–16777216 |
+| `maxBufferedBytes` | 4194304 | 1024–67108864 |
+| `recovery.maxDisconnectMs` | 15000 | 100–120000 |
+| `recovery.retryDelayMs` | 250 | 10–10000 |
+| `recovery.maxJournalBytes` | 67108864 | 1024–268435456 |
+
+Panggilan host-tool menggunakan anggaran `maxRunMs`; panggilan kontrol, checkpoint, dan notifikasi menggunakan `rpcTimeoutMs`. Snapshot akhir ditransfer dalam potongan berurutan yang total ukurannya dibatasi oleh `maxBufferedBytes`; setiap frame individual tetap tunduk pada `maxFrameBytes`. Tanda terima terminal hanya diterima setelah snapshot lengkap tiba.
+
+## Pemulihan Koneksi [#connection-recovery]
+
+Recovery nonaktif apabila `remote.recovery` dihilangkan. Aktifkan `recovery: {}` pada host dan konfigurasikan worker yang kompatibel dengan `createRemoteSdkServer({ recovery: { journal, maxDisconnectMs } })`. Jendela pemulihan harus lebih pendek daripada `rpcTimeoutMs`.
+
+Pemulihan (recovery) menyambungkan kembali ke eksekusi yang sama setelah terjadi gangguan transportasi. Sebuah run yang sedang berjalan memerlukan proses worker yang sama; restart worker dapat memutar ulang hasil terminal yang sudah di-commit, tetapi tidak memulai ulang graph yang sedang berjalan. Adopsi proses host dan migrasi langsung antar worker tidak didukung.
+
+Percobaan penyambungkembali yang gagal tidak menghentikan atau melepaskan eksekusi yang sudah ada. Ini mencakup socket yang tertutup sebelum upgrade WebSocket-nya selesai; koneksi ulang yang sah di kemudian hari tetap dapat memulihkan eksekusi dalam jendela pemulihan yang telah dikonfigurasi. Hal ini bukan izin untuk memulai ulang graph atau memperpanjang tenggat pemulihan.
+
+Untuk worker pool, berikan setiap worker sebuah `ownerId` pemulihan yang stabil, dan konfigurasikan `remote.recovery.routes` pada host sebagai daftar izin (allowlist) yang memetakan ID owner ke URL `wss://` langsung. Lalu lintas awal boleh menggunakan URL pool, tetapi koneksi ulang diarahkan ke owner sesi yang terautentikasi. Setiap route harus mengidentifikasi satu worker, bukan pool seimbang (balanced pool) lain; identitas yang hilang atau tidak cocok akan gagal secara tertutup (fail closed). Deployment worker tunggal dapat menghilangkan kedua pengaturan tersebut. Launcher contoh membaca `SDK_RUNTIME_OWNER_ID`; ini adalah variabel integrasi contoh, bukan persyaratan bawaan LibreChat.
+
+Jurnal worker mungkin tetap menyimpan data sensitif setelah diakui (acknowledged). Operator harus mengonfigurasi retensi dan keamanan/daya tahan Redis, serta menghapus jurnal dengan `journal.purge({ sessionId, scope })` bila diperlukan. Penghapusan akun atau percakapan LibreChat tidak secara otomatis menghapus jurnal worker. Contoh nilai retensi bukan merupakan default library.
+
+## Host Tools dan Kompatibilitas [#host-tools-and-compatibility]
+
+Gunakan versi host dan worker bridge yang cocok: setiap run jarak jauh memerlukan transport capability 2, dan host tools tambahan memerlukan `hostTools: 2` serta dukungan SDK 4.2.4+ yang kompatibel. Versi yang tidak kompatibel akan ditolak sebelum membangun worker graph; `protocolVersion` pada Agent yang disimpan tetap 1. Factory harus memasang `input.hostTools.toolDefinitions` dan mempertahankan execution handler yang diberikan. Pemanggilan dikembalikan melalui jalur tool yang diotorisasi oleh host, sehingga kredensial dan konfigurasi tetap berada secara lokal, dan kontrol persetujuan yang berlaku tetap dipertahankan. Referensi tool yang tidak terikat, identitas yang berubah, dan execution subject child-Agent ditolak. Function tool yang dieksekusi oleh caller tidak didukung secara remote.
+
+Stop bersifat kooperatif. Pembatalan invokasi mencapai host secara langsung, tetapi kepemilikan eksekusi tetap ditahan hingga pembersihan asinkron yang sebenarnya dari handler selesai dikuras. Kode alat yang tidak kooperatif tidak dapat dihentikan secara paksa ataupun dilaporkan secara jujur sebagai sudah dikuras. Penyegaran sesi diselesaikan sebelum balasan alat ketika koneksi dan tenggat waktu masih memungkinkan pengiriman.
+
+Persetujuan memerlukan checkpointer host yang disediakan; checkpoint Mongo yang tahan lama diperlukan agar dapat dilanjutkan setelah restart. Pengaturan model Builder, file/artefak, steering, penagihan, dan tracing tidak otomatis diwarisi oleh runtime kustom. Pengiriman jarak jauh Saved-Agent tetap menolak perlindungan konten/PII yang terikat model aktif; adaptor teks penyedia programatik di bawah ini tidak menghapus pengamanan tersebut. Tinjau matriks kompatibilitas SDK sebelum menggunakan fitur Agent native dengan runtime kustom.
+
+## Perlindungan Teks Provider Host [#host-provider-text-protection]
+
+Integrasi terprogram dapat meneruskan `hostServices.providerText` ke `createRemoteSdkRun`, menggunakan binding yang dikembalikan oleh `createHostProviderTextService` dari `@librechat/agents`. Binding tersebut dibangun dari identitas yang telah diautentikasi dan kebijakan host tepercaya, dengan batas waktu inspeksi yang eksplisit serta `ProviderTextAdmission` bersama yang kuotanya dipertahankan di seluruh run dan koneksi ulang. Ini adalah API integrasi host, bukan sakelar YAML atau perlindungan otomatis untuk runtime Agent yang disimpan.
+
+Host dan worker sama-sama memerlukan SDK 4.2.7 dan kapabilitas bridge `providerText: 1`. Factory worker harus mempertahankan `config.providerTextProtection` yang diberikan pada graf SDK-nya; worker yang tidak kompatibel atau binding kebijakan yang hilang akan gagal sebelum eksekusi model. Worker menampung (buffer) setiap percobaan model yang lengkap untuk diperiksa oleh host, dan hanya teks kanonis yang disetujui yang sampai ke event normal dan snapshot terminal. Ini tidak melindungi panggilan model yang dilakukan di luar SDK, dan tidak menyediakan penyaringan input/model, pemilihan model oleh builder, ataupun kredensial provider host.
+
+Permintaan inspeksi kandidat dienkripsi sebelum memasuki antrean transportasi dan jurnal pemulihan; host hanya menyimpan kunci privat per-eksekusi di dalam memori. Jurnal menyimpan ciphertext dan kunci publik, bukan teks kandidat mentah atau kunci privat host. Identitas eksekusi yang ditandatangani dan TLS tetap diwajibkan. Ciphertext tetap memerlukan kontrol retensi, penghapusan, dan akses; retensi event dan checkpoint yang tidak terkait tidak berubah. Pemulihan pada host yang sama dapat memutar ulang permintaan atau balasan yang disetujui tanpa mengulangi inspeksi, tetapi adopsi proses host tetap tidak didukung.
+
+Batas frame dan buffering yang ada juga berlaku untuk amplop terenkripsi; overhead encoding mengurangi ukuran kandidat yang dapat dimuat. Percobaan yang melebihi ukuran akan gagal secara tertutup (fail closed). Inspeksi yang dibatalkan atau melewati batas waktu tetap mempertahankan alokasi admisi dan biaya memori hingga pekerjaan yang mendasarinya selesai; kuota bersifat lokal terhadap proses. Jangan mengganti objek kuota untuk melewati pekerjaan yang macet. Lihat [kontrak integrasi SDK](https://github.com/LibreChat-AI/LibreChat/blob/dev/docs/sdk/agents.md#host-provider-text-service) untuk pengaturan dan batasan rollout.
+
+## Peluncuran dan Pengembalian [#rollout-and-rollback]
+
+Upgrade setiap replika API sebelum mendaftarkan binding. Sebelum melakukan downgrade ke server yang tidak mendukung binding, nonaktifkan pendaftaran runtime, hapus binding yang terpengaruh dengan `sdk_runtime: null`, dan kosongkan run yang bergantung padanya. Server yang lebih lama jika tidak demikian dapat memperlakukan Agent yang terikat sebagai Agent native.

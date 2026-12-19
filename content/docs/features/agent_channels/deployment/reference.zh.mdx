@@ -1,0 +1,132 @@
+---
+title: 网关参考
+description: 私有网关 API、身份与审查边界、交付恢复以及面向运维人员和集成方的运行限制。
+icon: Network
+---
+
+<Callout type="warning" title="测试版">
+Agent Channels 和网关协议目前处于测试版。请使用版本匹配的 LibreChat 和网关发行版。
+</Callout>
+
+在构建网关集成或排查投递行为时请参考本文档。内容涵盖 [渠道网关](/docs/features/agent_channels/deployment) 所使用的私有 API，以及如何恢复投递结果未知的运行。
+
+关于其背后的概念,请阅读[工作原理](/docs/features/agent_channels/how_it_works)。关于智能体回答的格式,请参阅[富文本消息](/docs/features/agent_channels/rich_messages)。
+
+## 本参考文档中使用的术语 [#terms-used-in-this-reference]
+
+| 术语 | 含义 |
+| --- | --- |
+| Response | Responses API 跟踪的智能体执行及其结果。 |
+| Run | 渠道对一次请求的记录,包括其执行与投递。 |
+| Actor | 发出请求的 Slack 参与者。其关联账户决定其访问权限。 |
+| Lease | 工作进程对某个 Run 的限时占用声明。 |
+| Fence | 用于拒绝过期工作进程写入的 `{ runId, owner, epoch }` 值。 |
+| Delivery receipt | 一次外部写入尝试及其结果的记录。 |
+
+## 富文本 Agent 消息 [#rich-agent-messages]
+
+富消息格式、链接渲染以及 Slack 专属规则已迁移至 [富消息](/docs/features/agent_channels/rich_messages)。
+
+## 身份与账户关联 [#identity-and-account-links]
+
+组织工作区连接使用个人身份。手动连接可以使用 `per_user`(每位已关联的参与者使用自己的账户)或 `shared`(仅连接创建者可以进行关联)。共享网关部署与手动连接的 `shared` 身份模式无关。
+
+每个 actor/link 版本都有各自独立的执行通道。共享同一个 Slack 线程并不会共享 LibreChat 对话、文件、OAuth 状态、审批、用量或追踪会话。模式变更、取消关联、账户移除以及访问权限/密钥撤销都会使旧的授权失效,而不会将其重新映射给其他用户。
+
+浏览器路由 `/api/channels/links` 使用已认证的会话和同源检查来预览、接受、列出和撤销链接。票据有效期默认为 10 分钟,已接受链接的有效期默认为 30 天;如需更改,请参阅[渠道策略](/docs/configuration/librechat_yaml/object_structure/agents#channels)。在执行之前,浏览器端接受操作仍需由同一 Slack 用户确认。
+
+## 网关协议边界 [#gateway-protocol-boundary]
+
+服务请求使用 `Authorization: Bearer <CHANNEL_SERVICE_TOKEN>`,并携带准确的租户/渠道上下文。对于没有租户路径参数的路由,请在 `x-tenant-id` 中发送该渠道对应的准确租户;不得从不可信的消息文本中选择租户。服务令牌仅允许该集成边界内的访问,不允许任意的用户冒充。切勿将其放入客户端代码、Slack 消息、追踪负载或公开日志中。凭据包端点会将密钥返回给受信任的网关,不得作为公开的发现 API 暴露。
+
+| 阶段 | `/api/channels` 下的路由 | 职责 |
+| --- | --- | --- |
+| 配置 | `GET /service/slack/{tenantId}/{channelId}` | 通过经过身份验证的服务边界读取当前生效的渠道及静态加密存储的凭据 |
+| 身份 | `/service/{channelId}/identity/{externalUserId}` 及其 ticket/confirm 操作 | 解析显式的操作者关联;绝不从线程历史中推断主体身份 |
+| 准入 | `POST /service/{channelId}/runs` | 使用已验证的 team/app/actor 身份准入一个幂等事件 |
+| 所有权 | `POST /service/{channelId}/runs/claim`,随后 `/{runId}/renew` 或 `/{runId}/yield` | 认领、续租或安全释放精确的轮询租约 |
+| 执行准备 | `POST /service/{channelId}/runs/{runId}/response/prepare` | 获取绑定的执行凭据、请求及稳定的请求键 |
+| 响应绑定 | `POST /service/{channelId}/runs/{runId}/response/bind` | 将返回的 Responses 标识绑定到已准入的运行 |
+| 进度与结果 | `/{runId}/advance`、`/{runId}/progress/*`、`/{runId}/plan`、`/{runId}/delivery/*`、`/{runId}/commit` | 投影规范状态,并记录带围栏(fenced)的投递效果 |
+| 审核投影 | `POST /service/{channelId}/runs/{runId}/review` | 重新授权原始操作者;获取浏览器回退入口,并针对精确的外部渠道获取当前的私有问题/工具审核载荷 |
+| 审核决策 | `POST /service/{channelId}/runs/{runId}/review/decision` | 使用不可变的决策回执及恢复前检查,将当前操作者的决策提交至同一规范 Response |
+| 制品 | `POST /service/{channelId}/runs/{runId}/artifacts/{artifactId}` | 仅读取绑定到已授权运行的制品 |
+| 停止 | `POST /service/{channelId}/runs/stop-thread` 或 `/{runId}/cancel` | 仅取消已授权的操作者通道/运行 |
+| 反馈 | `POST /service/{channelId}/reactions` | 对已确认投递的回复应用经过身份验证且已去重的反应事件 |
+
+表格中的相对运行路径位于 `/service/{channelId}/runs` 之下。租约变更携带服务器签发的精确 `{ runId, owner, epoch }` 围栏。对于过期租约、权限变更以及结果不明确的投递,应将其视为需要协调处理的协议状态,而不是允许创建新运行或盲目重发 Slack 消息的依据。
+
+网关只有在进度写入和续租循环全部结束后，才能让一个绑定 Responses 的轮询回合让出执行权。后端会使该轮询围栏失效，并强制执行一个回收冷却期（默认为一秒）；下一次认领会使纪元（epoch）递增。这一过程不会释放 actor 通道，不会取消提供方的请求，不会更改 Response，也不会清除投递证据。处于进行中或状态未知的远程写入不能让出执行权。如果宿主不支持让出，或请求状态不确定，则应保留常规的租约过期恢复机制，而不是启动新的执行。
+
+执行准备会返回一个 `apiKey`、一个 `requestKey`、可选的已保留 `responseId`，以及一个 Responses `request`，其中包含 Agent ID、已接收的输入、`background: true`、`store: true`，以及任何已授权的延续内容。使用绑定的密钥并附带 `Idempotency-Key: <requestKey>`，将该请求提交到 `/api/agents/v1/responses`，然后绑定返回的响应 ID。不要替换为创建者的无限制密钥，不要更改操作者或 Agent，也不要将输入发送到渠道记账路由来执行。
+
+网关负责 Slack 事件验证、重试/去重、原生消息格式化、速率限制处理以及投递回执对账。保留确切的事件标识符和时间戳。对于反馈事件,`eventTimestampUs` 是以微秒为单位的整数时间戳;请勿将其舍入为毫秒。在推进投递状态之前,准确报告已确认、失败或不确定的副作用。
+
+## 交付恢复 [#delivery-recovery]
+
+Slack 可能会在网络连接中断、网关尚未收到确认的情况下仍然接收到回复。此时若重新发送,可能会导致答案重复。
+
+网关会保存每一次投递操作及其回执。如果某个必需操作的结果未知,网关会保持该参与者的执行通道处于占用状态,直到结果得到核对确认。停止工作进程或请求取消,并不能告诉你 Slack 是否已经接受了先前的请求。
+
+在尝试恢复之前，请先检查哪些内容已经发送到 Slack。
+
+### 核对已验证的提供商结果 [#reconcile-a-verified-provider-result]
+
+1. 在调查期间，暂停受影响渠道的网关处理。保持该渠道处于启用状态，并保留其 actor 关联和来源权限；禁用这些设置不是恢复的绕过方式。
+2. 检查冻结的运行计划和保留的回执。在服务提供方处核实该确切操作是否已到达目标频道或线程。记录其消息键或文件 ID，并与保留的尝试记录及任何上传检查点相对应。如果无法核实结果，则将回执保持为未知状态，并保持该通道暂停。
+3. 在旧租约过期后,使用 `POST /api/channels/service/:channelId/runs/claim` 并提交 `{ "owner": "<dedicated recovery owner>" }`,同时采用常规的私有服务身份验证和租户绑定。核实返回的运行 ID 是正在排查的那次运行;认领操作会选择符合条件的工作项,不接受目标运行 ID 作为参数。使用返回的当前 fence,并根据需要通过 `POST /renew` 进行续期。已过期或已被替换的工作进程的 fence 无法用于对该运行进行对账。
+4. 通过私有渠道 API 提交已确认的回执。这些端点仅用于确认已有的尝试;它们不会发送消息、替换已冻结的计划、重置尝试次数,也不会接受可重试的结果。
+
+All paths below are relative to `/api/channels/service/:channelId/runs/:runId`. 发送频道服务的 bearer token 以及已配置的租户标头,并使用与网关相同的内部服务 URL。保留认领返回的完整围栏(fence)。
+
+对于配送业务，`POST /delivery/reconcile`：
+
+```json
+{
+  "fence": { "runId": "<run ID>", "owner": "<current recovery owner>", "epoch": 1 },
+  "receipt": {
+    "operationId": "<frozen operation ID>",
+    "outcome": "confirmed",
+    "attempts": 1,
+    "externalMessageKey": "<provider channel ID>:<provider message timestamp>"
+  }
+}
+```
+
+请将示例值替换为本次运行当前的 fence 和已保存的尝试次数。尤其不要原样照搬示例中的 epoch。对于已验证的文件操作,请按照已保存的操作和检查点要求提供 `externalFileId`。
+
+调和操作用于确认已存在的消息或文件。它无法将该提供方身份替换为其他提供方的身份。
+
+对于进度更新,请使用当前的 `fence`、保留的进度 `revision`,以及包含 `outcome: "confirmed"`、保留的 `attempts` 和已验证的 `externalMessageKey` 的 `receipt`,调用 `POST /progress/reconcile`。在各次进度修订之间,消息标识保持不变。
+
+当所有必需的投递操作都已确认后，使用当前的 `fence` 调用 `POST /commit` 以完成投递并释放 actor 通道。之后恢复正常的网关处理。如果任何必需结果仍不确定，则保持运行处于挂起状态，而不是重新发送或重新创建它。可选的已耗尽效果遵循网关的有界恢复策略，不能以此为由重放必需的应答。
+
+## 审查与隐私 [#review-and-privacy]
+
+公开的运行快照仅包含一个不透明的操作描述符。携带原始已验证操作者、当前频道修订版本以及精确 `externalChannelId` 的审核请求,可以获取最少量的私有问题/工具审批详情。后端会从运行记录中推导出所有者和 Response,并检查当前操作者关联关系及来源授权;它不接受任意的用户 ID。网关只能将这些详情展示给该操作者,不得在共享线程中公开展示。Slack 可以使用仅对特定用户可见(ephemeral)的选项按钮以及私有模态框。原生工具审批仅针对单个调用生效;不支持或更复杂的表单则保留浏览器回退方案。
+
+决策请求包含相同的操作者、修订版本、外部渠道，以及现有 Responses `decision` 请求体。后端的决策回执、过期/冲突检查、完整的授权预检以及同一 Response 的恢复执行，始终具有最终效力。仅在 Slack 中点击按钮并不构成恢复工作的授权。提供方的 OAuth URL 仅保留在经过身份验证的浏览器审核流程中。参见 [后台 Responses 生命周期](/docs/features/background_responses#review-a-required-action)。
+
+成功提交后会关闭私密弹窗,并发送一条私密确认消息;这并不表示工具已经执行完成。提供方登录和不受支持的表单会打开经过身份验证的浏览器流程。工具是否需要审批由 Agent 现有的审批策略决定;连接 Slack 不会使每个工具都变为手动审批,也不会绕过该策略。
+
+已保存但队列发布失败的决策仍可使用完全相同的不可变决策进行重试,不能被其他答案替换。在工作仍在进行时,保持“停止”按钮可用,并且仅通过受保护的投递协议更新公开进度。
+
+### 文件 [#files]
+
+Artifacts 的作用范围限定在已授权的运行与操作者之内。用户提交的记录不计为 artifacts 或追踪链接的服务端生成来源证明。默认限制为每个文件 5 个文件和 10 MiB。单个 `artifactReadTimeoutMs` 预算(默认 30 秒)涵盖目录查询、存储读取和最终授权,而不会为每个文件重新计时。限制解析单独上限为 60 秒,其耗时在可用时计入所选预算。预算过期时将省略 artifacts,但保留答案以供授权的文本交付。
+
+新的纯文本回答文件需要超过 `artifactAnswerFileThresholdBytes` 个 UTF-8 字节(默认为 6,000);带围栏的回答同样符合条件。该阈值控制新的投影,而已保存的描述符保留其内容标识,并且仍需进行当前的授权、保留以及最大尺寸检查。不得用其他参与者的文件或未经身份验证的内部下载 URL 替换不可用的工件。用量和成本汇总应标明覆盖范围不完整或不可用,而不应将部分小计呈现为完整的会话总计。
+
+### 反馈 [#feedback]
+
+反应反馈仅映射到已确认送达的助手消息。它不会覆盖浏览器的反馈字段。导出受已记录的采样/目标来源信息以及当前导出策略的约束。临时聊天的来源信息会被保留;没有该来源信息的旧映射不会被视为永久聊天。即使原始追踪已被采样,策略变更仍可能阻止导出。
+
+## 运行限制 [#operational-limits]
+
+禁用渠道或更改其凭据模式会使旧的权限失效,但不会撤销外部工具已产生的效果。停止操作可能会一直处于待处理状态,直到确切的提供方已完成排空,并且规范的取消/清理流程执行完毕。网关必须轮询或核对规范状态,而不能将确认回执解释为最终完成。
+
+使用进程内作业存储时,若在工具审批待处理期间重启 API,该审批将无法再进行审查。该请求会保留并等待对账,过期的审批也不会执行该工具。仅靠持久化检查点存储无法重建缺失的实时执行状态。已完成的历史记录和后续的线程续接在重启后仍然保留。
+
+该网关作为容器镜像随每个 LibreChat 版本发布,也可以从 LibreChat 源代码树构建;它不作为 npm 包发布。目前支持 Slack。
+
+在服务器重启后,等待登录的请求可能无法继续执行。您可能需要在浏览器中重新登录,而且登录成功并不能证明原始请求已经恢复。请检查原始请求以及任何外部结果。如果结果仍不确定,请不要报告任务已完成,也不要将工作作为新请求重新提交。

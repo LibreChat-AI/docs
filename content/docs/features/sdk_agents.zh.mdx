@@ -1,0 +1,94 @@
+---
+title: SDK Agents
+icon: Code
+description: 为已保存的 LibreChat Agents 在本地或独立 worker 上注册受信任的 SDK 运行时。
+---
+
+SDK 驱动的 Agent 目前处于**实验**阶段。它们保留已保存的 LibreChat 身份和常规的 Agent 访问权限检查,但执行会通过已注册的 SDK 运行时分发,而不是原生图(graph)。这属于运营者集成,与 [BYOM 代码工作区](/docs/features/code_interpreter) 是分开的。
+
+## 注册运行时 [#register-a-runtime]
+
+在部署 YAML 中配置 `endpoints.agents.sdkRuntimes`。注册 ID 必须以字母或数字开头,只能包含字母、数字、点号(.)、下划线(_)和连字符(-),且长度不超过 128 个字符。每个条目只能选择可信的本地 `module` 或 `remote` 工作进程之一,二者不可同时指定。`roles` 默认值为 `['ADMIN']`;用户还需要拥有对已保存 Agent 的访问权限。
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    sdkRuntimes:
+      local-agent:
+        module: './runtimes/my-agent.cjs'
+        roles: ['ADMIN']
+      remote-agent:
+        remote:
+          url: 'wss://runtime.example.com/agents'
+          secret: '${SDK_RUNTIME_SECRET}'
+        roles: ['ADMIN']
+```
+
+`SDK_RUNTIME_SECRET` 是一个示例环境变量名称,并非内置配置项。其解析后的值长度必须至少为 32 个字符;无法解析的引用将采取失败关闭(fail closed)策略。请使用 `wss://`;仅当地址为环回地址时才接受明文 `ws://`。URL 不得包含凭据、查询字符串或片段。工作进程必须独立授权已签名的运行时、Agent、运行、租户和用户身份。
+
+本地模块是相对于服务器工作目录加载的受信任服务器代码。它们必须导出 `protocolVersion: 1` 以及兼容的 `createRun` 工厂函数。替换模块后需要重启。远程工作进程自行管理其提供商凭据和模型配置。有关工厂和服务器实现的说明,请参阅维护中的 [SDK 合约](https://github.com/LibreChat-AI/LibreChat/blob/main/docs/sdk/agents.md) 和 [运行时示例](https://github.com/LibreChat-AI/LibreChat/tree/main/examples/sdk-runtime)。
+
+注册信息由部署方掌控:已存储的 Base、角色、群组和用户配置文件,不能引入或替换可执行的运行时注册项。
+
+## 绑定已保存的 Agent [#bind-a-saved-agent]
+
+使用 [Agent 管理 API](/docs/features/agents_api#agent-management-api) 在调用者有编辑权限的 Agent 上设置绑定:
+
+```json
+{
+  "sdk_runtime": { "id": "remote-agent", "protocolVersion": 1 }
+}
+```
+
+绑定的注册必须存在，并且允许调用者的角色。在更新中省略 `sdk_runtime` 会保留它；发送 `null` 则会将其移除。绑定的 Agent 随后即可在普通聊天中被选择。包含这些绑定的原生链和已配置的 Subagent 组合会被拒绝。
+
+## 远程限制 [#remote-limits]
+
+所有下列数值均为整数。超时时间以毫秒为单位,大小限制以字节为单位,位于 `endpoints.agents.sdkRuntimes.<id>.remote` 之下。
+
+| 键 | 默认值 | 范围 |
+| --- | --- | --- |
+| `connectTimeoutMs` | 10000 | 100–120000 |
+| `rpcTimeoutMs` | 60000 | 100–600000 |
+| `maxRunMs` | 600000 | 1000–86400000 |
+| `maxFrameBytes` | 1048576 | 1024–16777216 |
+| `maxBufferedBytes` | 4194304 | 1024–67108864 |
+| `recovery.maxDisconnectMs` | 15000 | 100–120000 |
+| `recovery.retryDelayMs` | 250 | 10–10000 |
+| `recovery.maxJournalBytes` | 67108864 | 1024–268435456 |
+
+宿主工具调用使用 `maxRunMs` 预算;控制、检查点和通知调用使用 `rpcTimeoutMs`。最终快照以有序分块的方式传输,分块总大小受 `maxBufferedBytes` 限制;单个帧仍需遵守 `maxFrameBytes`。只有在完整快照到达后,才会接受终止回执。
+
+## 连接恢复 [#connection-recovery]
+
+当省略 `remote.recovery` 时,恢复功能处于关闭状态。在主机上启用 `recovery: {}`,并使用 `createRemoteSdkServer({ recovery: { journal, maxDisconnectMs } })` 配置兼容的工作进程。恢复窗口必须短于 `rpcTimeoutMs`。
+
+恢复机制会在传输中断后，重新连接到同一个执行实例。正在运行的任务需要同一个工作进程；工作进程重启时，可以重放已提交的终态结果，但不会重新启动正在执行中的图。不支持宿主进程接管，也不支持在工作进程之间进行实时迁移。
+
+失败的重新附加尝试不会中止或释放现有执行。这包括在 WebSocket 升级完成之前关闭的套接字;在配置的恢复窗口内,之后经授权的重新连接仍可恢复。这并不意味着允许重新启动图,也不意味着可以延长恢复截止时间。
+
+对于工作进程池,请为每个工作进程分配一个稳定的恢复 `ownerId`,并在主机上配置 `remote.recovery.routes`,将其作为允许列表,把 owner ID 映射到直接的 `wss://` URL。初始流量可以使用池 URL,但重新连接会指向已通过身份验证的会话所有者。每条路由必须标识一个具体的工作进程,而不是另一个负载均衡的池;身份缺失或不匹配时将失败关闭。单工作进程部署可以省略这两项设置。示例启动器读取 `SDK_RUNTIME_OWNER_ID`;这是一个示例集成变量,并非 LibreChat 的内置要求。
+
+Worker 日志在确认（acknowledgment）后仍可能保留敏感数据。运维人员应配置保留策略以及 Redis 的安全性与持久性设置，并在适当时使用 `journal.purge({ sessionId, scope })` 清除日志。删除 LibreChat 账户或会话并不会自动清除 Worker 的日志。示例中的保留时长值并非库的默认值。
+
+## 宿主工具与兼容性 [#host-tools-and-compatibility]
+
+使用匹配的宿主与 worker 桥接版本:每次远程运行都需要传输能力 2;宿主工具还额外需要 `hostTools: 2` 以及兼容的 SDK 4.2.4+ 支持。版本不兼容时,会在构建 worker 图之前直接拒绝。已保存 Agent 的 `protocolVersion` 保持为 1。工厂必须安装 `input.hostTools.toolDefinitions`,并保留所提供的执行处理器。调用会通过宿主的授权工具路径返回,凭据与配置保留在本地,并保留适用的审批控制。未绑定的工具引用、已更改的身份标识以及子 Agent 的执行主体都会被拒绝。远程场景下不支持由调用方执行的函数工具。
+
+Stop 是协作式的。调用取消会立即传达给宿主,但执行所有权仍被占用,直到处理程序实际的异步清理完成。非协作式的工具代码无法被强制停止,也不能如实地报告为已完成清理。当连接和截止时间仍允许送达时,会话刷新会在工具响应之前完成。
+
+审批功能需要提供宿主检查点存储器（checkpointer）；若要在重启后继续执行，则需要持久化的 Mongo 检查点。构建器中的模型设置、文件/制品、引导（steering）、计费和追踪功能不会自动被自定义运行时继承。已保存智能体的远程调度仍会拒绝启用中的模型绑定内容/PII 保护；下文的编程式提供方文本适配器并不会移除该防护。在自定义运行时中使用原生智能体功能之前，请先查看 SDK 兼容性矩阵。
+
+## 宿主提供商文本保护 [#host-provider-text-protection]
+
+通过程序化集成，可以将 `hostServices.providerText` 传递给 `createRemoteSdkRun`，其绑定由 `@librechat/agents` 中的 `createHostProviderTextService` 返回。该绑定应基于已认证的身份信息和受信任的主机策略构建，并设置明确的检查截止时间，同时在多次运行和重新连接之间共享并保留同一个 `ProviderTextAdmission` 配额。这是一个主机集成 API，而不是 YAML 开关，也不会为已保存的 Agent 运行时自动提供保护。
+
+Host 与 worker 均要求 SDK 4.2.7 及桥接能力 `providerText: 1`。worker 工厂必须在其 SDK 图上保留所提供的 `config.providerTextProtection`;不兼容的 worker 或缺失的策略绑定会在模型执行前失败。worker 会为每次完整的模型尝试缓冲输出,以供 host 检查,并且只有经批准的规范文本才会进入常规事件和终态快照。本机制不保护 SDK 之外发起的模型调用,也不提供输入/模型过滤、构建器的模型选择或 host 的提供商凭据保护。
+
+候选检查请求在进入传输队列和恢复日志之前即被加密;主机仅在内存中保存每次执行专用的私钥。日志中保留的是密文和公钥,而不是原始候选文本或主机私钥。签名的执行身份和 TLS 仍然是必需的。密文仍需进行保留、删除和访问控制;与此无关的事件和检查点保留策略保持不变。同一主机上的恢复可以重放请求或已批准的回复,而无需重复检查,但仍不支持主机进程接管。
+
+现有的帧与缓冲限制同样适用于加密信封;编码开销会减小可容纳的候选大小。超大的尝试会以失败关闭的方式拒绝。被取消或超时的检查会在底层工作结束之前保留准入与内存占用;配额是进程本地的。不要为了绕过卡住的工作而替换配额对象。有关设置和推出限制,请参阅 [SDK 集成约定](https://github.com/LibreChat-AI/LibreChat/blob/dev/docs/sdk/agents.md#host-provider-text-service)。
+
+## 发布与回滚 [#rollout-and-rollback]
+
+在注册绑定之前，请先升级所有 API 副本。在降级到不支持绑定的服务器之前，请禁用运行时注册，使用 `sdk_runtime: null` 清除受影响的绑定，并排空依赖的运行。否则，较旧的服务器可能会将已绑定的 Agent 当作原生 Agent 处理。

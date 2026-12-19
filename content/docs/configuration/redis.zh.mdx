@@ -4,7 +4,7 @@ icon: Redis
 description: 在 LibreChat 中设置 Redis 以实现缓存、会话存储和水平扩展
 ---
 
-本指南介绍了如何为 LibreChat 配置 Redis 以实现缓存和会话存储。Redis 可显著提升性能，并且是**水平扩展所必需的**——如果您在负载均衡器后运行多个 LibreChat 实例，Redis 可确保所有实例之间状态的一致性。
+本指南介绍如何在 LibreChat 中配置 Redis 以用于缓存和会话存储。Redis 可显著提升性能,并且是**水平扩展所必需的**:如果您在负载均衡器后运行多个 LibreChat 实例,Redis 可确保所有实例之间的状态保持一致。
 
 ## 目录 [#table-of-contents]
 
@@ -12,9 +12,15 @@ description: 在 LibreChat 中设置 Redis 以实现缓存、会话存储和水�
 - [连接类型](#connection-types)
 - [安全配置](#security-configuration)
 - [高级选项](#advanced-options)
+- [副本故障转移恢复](#replica-failover-recovery)
+- [健康检查](#health-checks)
 - [性能调优](#performance-tuning)
+- [高级连接调优](#advanced-connection-tuning)
 - [配置示例](#configuration-examples)
 - [可恢复流](#resumable-streams)
+- [生成协议兼容性](#generation-protocol-compatibility)
+- [流式增量合并](#stream-delta-coalescing)
+- [MCP Catalog Coordination](#mcp-catalog-coordination)
 
 ## 基本设置 [#basic-setup]
 
@@ -106,7 +112,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**注意**：如果同时提供了用户名/密码变量和 URI，则单独的用户名/密码变量会覆盖 URI 中的凭据。
+**注意**:`REDIS_URI` 中嵌入的凭据优先生效。仅当 URI 中未包含用户名或密码时,才会回退使用 `REDIS_USERNAME` 和 `REDIS_PASSWORD`。
 
 ### TLS 配置 [#tls-configuration]
 
@@ -190,7 +196,7 @@ REDIS_MAX_LISTENERS=40
 
 ### 连接保持 (Connection Keep-Alive) [#connection-keep-alive]
 
-配置 Redis ping 间隔以维持连接：
+配置截止时间限制的 Redis 心跳检测和 TCP keepalive：
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -198,14 +204,69 @@ REDIS_MAX_LISTENERS=40
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **重要提示**：
 
 - 设置 `REDIS_PING_INTERVAL=0` 或省略该项将完全禁用 ping。
 - 仅在遇到连接超时问题时，才设置正数值（以秒为单位）。
-- 该间隔以秒为单位指定，并同时适用于 IoRedis 和 Keyv Redis 客户端。
+- `REDIS_PING_INTERVAL` 以秒为单位指定，用于控制可选的 main ioredis 心跳检测。
+- 专用 pub/sub 订阅者使用其各自默认开启的间隔，因为空闲的死套接字（dead socket）否则可能无法被检测到；设置 `REDIS_SUBSCRIBER_PING_INTERVAL=0` 可禁用该心跳检测。
+- 每个启用的心跳都会使用 `REDIS_PING_TIMEOUT` 作为其响应截止时间，并在 PING 未得到响应时重新连接套接字。
+- `REDIS_KEEP_ALIVE` 在应用层 PING 之外独立配置 ioredis TCP 套接字。
 - 示例值：`300`（5 分钟），`600`（10 分钟），`60`（1 分钟）
+
+### 副本故障转移恢复 [#replica-failover-recovery]
+
+Redis 客户端现在默认会在长时间中断后持续重连:`REDIS_RETRY_MAX_ATTEMPTS=0` 表示无限次重试,取代了之前默认的 `10` 次。显式设置的正整数值仍会限制重试次数;`REDIS_RETRY_MAX_DELAY` 用于限制重连延迟上限(默认为 `3000` 毫秒)。订阅者注册信息在重连后仍会保留,但不确定是否已完成的应用写入操作不会被自动重放。重连操作不会重试失败的用户请求,也不会重新启动 Agent 运行。
+
+在 Sentinel 故障转移期间，降级的 Redis 副本可能会保持现有的套接字连接，同时通过 `READONLY` 拒绝写入。LibreChat 会在非集群 Keyv 客户端上检测到此响应，断开陈旧连接并重新连接，从而在无需重启应用程序的情况下解析出当前的主节点。
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+该间隔会对突发写入失败期间的重连尝试进行去抖动处理。Redis Cluster 客户端不在此列，因为它们使用原生的集群拓扑和重定向处理机制。
+
+### 健康检查 [#health-checks]
+
+LibreChat 提供三个探针端点。只有 `/readyz` 会反映 Redis 的状态:
+
+| 端点 | 返回 `200 OK` | 返回 `503 NOT_READY` |
+| --- | --- | --- |
+| `/livez` | 只要进程正在处理请求 | 从不 |
+| `/health` | 只要进程正在处理请求 | 从不 |
+| `/readyz` | 启动完成后,且在 `USE_REDIS=true` 时,Redis 已连接期间 | 启动完成前、Redis 已启用但未连接期间,或进程正在关闭期间 |
+
+当 Redis 重启、发生故障切换或无法连接的时间超过客户端的重试窗口时,依赖它的请求(登录、会话、速率限制)将会失败,直到连接恢复。在此期间,`/readyz` 返回 `503`,因此负载均衡器或 Kubernetes 就绪探针会停止向该实例转发流量。一旦 Redis 重新连接,它会恢复为 `200`,无需重启。启用 Redis 时,每个 Redis 客户端都必须处于连接状态;对于 Redis Cluster,这包括每个主节点。
+
+将就绪检查指向 `/readyz`,存活检查指向 `/livez`。请勿将 Redis 纳入存活检查:如果存活探针在 Redis 故障期间失败,会导致所有 Pod 同时重启,而这并不能让 Redis 恢复正常。
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` 本身不会等待短暂的重连过程，因此需要使用 `failureThreshold` 来决定在多长时间的故障之后才会撤回流量。
 
 ### 选择性内存缓存 [#selective-in-memory-caching]
 
@@ -213,35 +274,46 @@ REDIS_PING_INTERVAL=300
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+未设置时,默认值为 `CONFIG_STORE,APP_CONFIG`,因此从 `librechat.yaml` 派生的配置会保留在每个容器内。设置此变量会**替换**默认值而不是追加到默认值之后,因此除非您希望将这些命名空间存储在 Redis 中,否则请在列表中包含 `CONFIG_STORE,APP_CONFIG`。将其设置为空字符串可将所有命名空间都路由到 Redis。
 
 有效的缓存键（来自 `librechat-data-provider` 中的 `CacheKeys` 枚举）：
 
-| Key                       | Description               |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | 配置存储                   |
-| `ROLES`                   | 用户角色                   |
-| `PLUGINS`                 | 插件数据                   |
-| `GEN_TITLE`               | 生成的标题                 |
-| `TOOLS`                   | 工具数据                   |
-| `MODELS_CONFIG`           | 模型配置                   |
-| `MODEL_QUERIES`           | 模型查询                   |
-| `STARTUP_CONFIG`          | 启动配置                   |
-| `ENDPOINT_CONFIG`         | endpoint 配置             |
-| `TOKEN_CONFIG`            | 令牌配置                   |
-| `APP_CONFIG`              | 应用程序配置               |
-| `ABORT_KEYS`              | 中止键                     |
-| `BANS`                    | 封禁数据                   |
-| `ENCODED_DOMAINS`         | 编码域名                   |
-| `AUDIO_RUNS`              | 音频处理运行               |
-| `MESSAGES`                | 消息                       |
-| `FLOWS`                   | 流程数据                   |
-| `PENDING_REQ`             | 待处理请求                 |
-| `S3_EXPIRY_INTERVAL`      | S3 过期时间间隔             |
-| `OPENID_EXCHANGED_TOKENS` | OpenID 交换令牌             |
-| `OPENID_SESSION`          | OpenID 会话                |
-| `SAML_SESSION`            | SAML 会话                  |
+| 键 | 描述 |
+| --- | --- |
+| `CONFIG_STORE` | 配置存储 |
+| `TOOL_CACHE` | 工具缓存(插件、MCP 工具、工具定义) |
+| `ROLES` | 用户角色 |
+| `USER_PRINCIPALS` | 用于解析 ACL 主体的组成员关系 |
+| `PROMPT_GROUPS_ACCESS` | 提示词组访问 ID 集合 |
+| `AGENT_LINKED_INSTRUCTIONS` | 智能体关联提示词组的已解析指令 |
+| `SANDBOX_PREWARM` | 每个会话的代码沙箱预热状态 |
+| `GEN_TITLE` | 生成的标题 |
+| `TOOLS` | 工具数据 |
+| `MODELS_CONFIG` | 模型配置 |
+| `MODEL_QUERIES` | 模型查询 |
+| `STARTUP_CONFIG` | 启动配置 |
+| `ENDPOINT_CONFIG` | 端点配置 |
+| `TOKEN_CONFIG` | 令牌配置 |
+| `REASONING_CAPABILITIES` | OpenRouter 端点中每个模型的推理强度 |
+| `PULL_REQUESTS` | 拉取请求查询及 GitHub 速率限制冷却 |
+| `APP_CONFIG` | 应用配置 |
+| `ABORT_KEYS` | 中止键 |
+| `BANS` | 封禁数据 |
+| `ENCODED_DOMAINS` | 编码域名 |
+| `AUDIO_RUNS` | 音频处理任务 |
+| `MESSAGES` | 进行中的消息 |
+| `FLOWS` | 进行中的流程状态 |
+| `PENDING_REQ` | 待处理请求 |
+| `S3_EXPIRY_INTERVAL` | S3 过期间隔 |
+| `OPENID_EXCHANGED_TOKENS` | OpenID 交换令牌 |
+| `AUTH_USER_DOC` | 缓存的已认证用户文档 |
+| `OPENID_SESSION` | OpenID 会话 |
+| `SAML_SESSION` | SAML 会话 |
+| `ADMIN_OAUTH_EXCHANGE` | 管理面板 OAuth 交换码 |
+| `PASSKEY_CHALLENGE` | 待完成的通行密钥验证挑战 |
 
 <Callout type="warn" title="无效的密钥">
   使用无效的键（例如已弃用的 `STATIC_CONFIG`）会导致启动错误。请仅使用上表中的键。
@@ -253,10 +325,11 @@ FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
 
 该应用程序实现了可配置的连接保持活跃（keep-alive）功能：
 
-- Ping 间隔由 `REDIS_PING_INTERVAL` 环境变量控制
-- 默认行为：不进行 ping（推荐用于大多数部署）
-- 启用后，将按指定的时间间隔对 IoRedis 和 Keyv Redis 客户端执行 ping 操作。
-- 在断开连接/关闭事件时自动清除 ping 间隔
+- Main-client PING 由 `REDIS_PING_INTERVAL` 控制，默认情况下处于禁用状态。
+- 专用订阅者 PING 由 `REDIS_SUBSCRIBER_PING_INTERVAL` 控制，默认值为 15 秒
+- Heartbeats 使用 `REDIS_PING_TIMEOUT` 来检测静默死连接并强制重新连接
+- TCP keepalive 使用 `REDIS_KEEP_ALIVE`，独立于应用层心跳机制。
+- 当断开连接或关闭事件发生时，Heartbeat 定时器会被清除。
 
 ### 缓存策略 [#cache-strategy]
 
@@ -264,6 +337,20 @@ FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
 
 - **IoRedis client**: 主要的 Redis 操作，支持自动添加前缀
 - **Keyv Redis 客户端**：`cacheFactory.js` 中带有前缀处理的存储层操作
+
+### 高级连接调优 [#advanced-connection-tuning]
+
+这些可选变量用于调整连接行为和批量缓存操作。默认值适用于大多数部署场景。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | 连接超时时间,单位为毫秒。 |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | 放弃前的最大重连次数。`0` 表示无限重试。 |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | 两次重连尝试之间的最大延迟,单位为毫秒。 |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | 断开连接时将命令加入队列。设置为 `false` 则立即使命令失败。 |
+| `REDIS_SCAN_COUNT` | `1000` | 按模式查找键时,`SCAN` 操作使用的 `COUNT` 提示值。 |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | 批量删除时每批删除的键数量。 |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | MCP 注册表缓存的保留时间,单位为毫秒。跨实例的数据陈旧时间最长可达该值的两倍。`0` 表示禁用本地快照,因此每次读取都会访问 Redis。 |
 
 ### 内存优化 [#memory-optimization]
 
@@ -290,7 +377,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### 集群设置 [#cluster-setup]
@@ -305,33 +392,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## 可恢复流 (Resumable Streams) [#resumable-streams]
 
-Redis 为水平扩展部署启用了 [Resumable Streams](/docs/features/resumable_streams)。启用后，AI 响应可以在不同服务器实例之间无缝重新连接并恢复。
+[Resumable Streams](/docs/features/resumable_streams) 会将每个进行中的响应保存在任务存储中，使客户端能够重新连接并获取已错过的内容。单个 LibreChat 实例将该存储保存在内存中，无需任何配置。当多个实例部署在负载均衡器之后时，重新连接的请求可能会到达与生成响应的实例不同的实例，因此必须通过 Redis 共享该存储。
 
-**重要提示：** 当 `USE_REDIS=true` 时，可恢复流会自动使用 Redis 进行跨实例协调。对于用户可能连接到不同服务器实例的水平扩展部署，这是推荐的配置方式。
+当 `USE_REDIS=true` 时,流会自动使用 Redis。`USE_REDIS_STREAMS` 可以覆盖此行为:将其设置为 `false` 可在 Redis 负责缓存的同时将流保留在内存中;设置为 `true` 则可显式声明使用 Redis。
 
-**注意：** 如果您只运行单个 LibreChat 实例，则用于可恢复流的 Redis 通常是大材小用——内置的内存模式即可正常工作。当您在负载均衡器后拥有多个 LibreChat 实例时，Redis 就变得至关重要，因为用户的重新连接可能会连接到与流开始时不同的服务器。
-
-### 配置 [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### 主要优势（针对水平扩展） [#key-benefits-for-horizontal-scaling]
+使用 Redis 时,流式输出的分块会写入 Redis Streams,任务元数据写入哈希(hashes),实时事件通过 Pub/Sub 传递,因此任意实例都可以处理重连请求。
 
-- **跨实例连续性**：用户可以在一台服务器上开始生成，并在另一台服务器上继续。
-- **滚动部署 (Rolling deployments)**：活动流在服务器重启后依然保持存续
-- **多标签页同步**：在负载均衡环境中，同一对话可在多个浏览器标签页之间同步
-- **连接弹性**：无论哪个服务器处理请求，均可自动重新连接
+需要 Redis 流(Redis streams)的定时智能体运行,如果需要暂停等待工具审批或向用户提问,若未启用 Redis 流,这些运行将失败,并提示你设置 `USE_REDIS_STREAMS=true`。
+
+### 生成协议兼容性 [#generation-protocol-compatibility]
+
+当前的 LibreChat 客户端会自动与每个内置生成存储协商生成协议 v2。无需任何部署设置。现有的带有显式或已存储协议 v1 标记的生成内容，在通过引导、暂停/恢复、重试和恢复直至完成的过程中，将保持其不可变的 v1 行为。
+
+对于滚动升级，每个正在运行的 API 和 worker 镜像都必须包含 v2 兼容性桥接：
+
+- 每个 API 和 worker 镜像均运行 LibreChat `v0.8.8-rc1` 或更高版本。
+- Helm chart `2.0.8` 或更高版本会选择一个兼容的默认镜像；自定义镜像覆盖仍必须满足上述镜像要求。
+
+从旧版本升级时，请执行冷切换：在启动新镜像之前，停止所有旧的 API 和 worker 副本。这可以防止 v2 之前版本和自动 v2 版本的二进制文件在 Redis 中共享生成状态。
+
+<Callout type="warning" title="滚动部署安全性">
+  不要在与当前副本相同的 Redis 生成状态下运行早于 `v0.8.8-rc1` 的版本。在回滚到该兼容性基准以下之前，请先确保当前副本和 protocol-v2 生成已排空。
+</Callout>
+
+内存中生成流也会自动协商 v2 协议，且不会在进程间共享生成状态。
+
+### 流式增量合并 (Stream Delta Coalescing) [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS` 将流式增量按时间窗口合并为 Redis 写入，以便在高 token 速率下减少网络往返。默认值为 `25`（毫秒），设为 `0` 时每个增量都会单独发布，且取值上限为 `1000`。窗口越大，投递延迟最多会增加一个窗口的时长；如果实例在增量仍处于缓冲状态时崩溃，这些增量将会丢失。建议将其保持在流平滑节奏（`streamRate`，默认 25 毫秒）或以下。单个数据块帧仍会与批次一同发布，因此不支持批次的订阅者可以继续正常工作。内存流不受影响。
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### 集群配置 [#cluster-configuration]
 
-对于 Redis Cluster 部署，LibreChat 会自动使用哈希标签（hash-tagged）键，以确保流操作保持在同一个集群槽（cluster slot）内：
+对于 Redis 集群部署,LibreChat 使用哈希标签(hash-tagged)键,以确保同一个流的所有键位于同一个集群槽位(cluster slot)中:
 
 ```bash
 USE_REDIS=true
@@ -340,4 +444,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-有关此功能的更多详细信息，请参阅 [Resumable Streams](/docs/features/resumable_streams)。
+### 故障排除 [#troubleshooting]
+
+如果在多实例部署中,重新连接后响应没有恢复,请检查每个实例的 `USE_REDIS` 和 `USE_REDIS_STREAMS` 值是否一致,并确认它们都能访问 Redis,例如在 LibreChat 主机上执行 `redis-cli ping`。
+
+## MCP Catalog Coordination [#mcp-catalog-coordination]
+
+当启用 Redis 时，LibreChat 会在各个副本之间协调应用层级的 MCP 工具目录。启动发布、重连同步以及 `notifications/tools/list_changed` 更新均使用生成和修订标记，以确保过时的副本不会覆盖较新的目录。
+
+Redis Cluster 部署使用槽位安全的目录键和更新操作，无需单独的 MCP Redis 设置。有关动态目录和 OAuth 就绪行为，请参阅 [MCP 服务器配置](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information)。

@@ -2,18 +2,110 @@
 title: Metrikler
 icon: BarChart3
 description: >-
-  Bu belge, LibreChat için Prometheus'a yönelik bir metrik dışa aktarıcının
-  nasıl ekleneceğini açıklar.
+  LibreChat'i yerleşik Prometheus metrikleri ve isteğe bağlı veritabanı metrik
+  dışa aktarıcısı ile izleyin.
 ---
 
-### Genel [#general]
+## Genel [#general]
 
 ![LibreChat içindeki aktif kullanıcılar](/images/metrics/librechat-metrics-active-users.png)
 
-LibreChat'in aktif kullanımıyla ilgili metrikleri almak için Prometheus veya OpenMetrics uyumlu başka herhangi bir izleme aracını kullanabilirsiniz.
-Bu, token kullanımı gibi teknik bilgilerin yanı sıra, toplam veya aktif kullanıcı sayısı gibi son kullanıcılarla ilgili bilgileri de içerir.
+LibreChat, Prometheus ile uyumlu iki metrik yüzeyi sağlar. API'nin yerleşik `/metrics` endpoint'i, Redis etkinliği ve tarayıcı telemetri proxy sonuçları gibi operasyonel davranışları raporlar. İsteğe bağlı veritabanı dışa aktarıcı (exporter), token toplamları ve aktif kullanıcı sayıları dahil olmak üzere MongoDB'de depolanan kullanım verilerini raporlar.
 
-LibreChat ayrıca `METRICS_SECRET` yapılandırıldığında `/metrics` adresindeki API sunucusundan yerleşik Prometheus metriklerini dışa aktarır. Bunu `Authorization: Bearer <METRICS_SECRET>` ile kazıyın (scrape). Tarayıcı RUM proxy sonuçları, `endpoint` değerinin `traces`, `logs` veya `unknown` olduğu ve `result` değerinin `success`, `auth_drop`, `auth_error`, `bad_request`, `not_configured`, `collector_4xx`, `collector_5xx`, `collector_error` veya `collector_timeout` olabildiği `rum_proxy_requests_total{endpoint,result}` olarak raporlanır.
+## Yerleşik API Metrikleri [#built-in-api-metrics]
+
+LibreChat, Prometheus metriklerini API sunucusundan `/metrics` adresinde sunar. `METRICS_SECRET` değerini ayarlayın ve `Authorization: Bearer <METRICS_SECRET>` başlığı ile endpoint'i tarayın (scrape). Secret ayarlanmadığında, başlık eksik olduğunda veya token eşleşmediğinde endpoint `401` hatası döndürür.
+
+```yaml filename="prometheus.yml"
+scrape_configs:
+  - job_name: librechat-api
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials: your-metrics-secret
+    static_configs:
+      - targets: ['librechat.example.com']
+```
+
+### Süreç, HTTP ve İstek Metrikleri [#process-http-and-request-metrics]
+
+Uç nokta ayrıca `prom-client` tarafından sağlanan varsayılan Node.js ve süreç metriklerini, ayrıca aşağıdaki serileri de sunar.
+
+| Grup | Metrik | Etiketler |
+| --- | --- | --- |
+| HTTP | `http_requests_total`, `http_request_duration_seconds` | `method`, `path`, `status` |
+| HTTP | `http_requests_in_flight`, `http_request_body_bytes` (`Content-Length` değerinden) | `method`, `path` |
+| SSE | `sse_streams_total`, `sse_stream_duration_seconds` | `method`, `path`, `status` |
+| SSE | `sse_streams_in_flight` | `method`, `path` |
+| Yüklemeler | `upload_requests_total`, `upload_request_duration_seconds` | `method`, `path`, `status` |
+| Yüklemeler | `upload_requests_in_flight`, `upload_bytes_total` (`Content-Length` değerinden) | `method`, `path` |
+| OpenID | `openid_user_lookup_total`, `openid_user_lookup_duration_seconds` | `result` |
+| Mongoose | `mongoose_queries_total`, `mongoose_query_duration_seconds` | `model`, `operation`, `status` |
+| Üretim işleri | `generation_jobs_total` | `store`, `result` |
+| Üretim işleri | `generation_jobs_in_flight` | `store` |
+| Üretim akışları | `generation_stream_subscriptions_total` | `store`, `type`, `result` |
+| Üretim akışları | `generation_stream_resume_pending_events_total`, `generation_stream_early_buffer_overflows_total`, `generation_stream_first_attachment_delay_seconds` | `store` |
+| Üretim akışları | `generation_stream_attachment_outcomes_total` | `store`, `outcome` |
+| Üretim akışları | `generation_stream_recoveries_total`, `generation_stream_recovery_duration_seconds`, `generation_stream_recovery_events`, `generation_stream_recovery_content_parts` | `store`, `method`, `outcome` |
+| İçerik filtresi | `content_filter_locator_traversal_failures_total` | `operation`, `reason` |
+| İçerik filtresi | `content_filter_locator_traversal_size` | `operation`, `reason`, `dimension` |
+
+Üretim akışı kurtarma metrikleri, taşmış bir erken olay tamponunun nasıl yeniden oluşturulduğunu açıklar. İçerik filtresi metrikleri ise tamamlanmamış çözümlenmiş dosya konumlayıcı geçişlerini sayar.
+
+### Ajan Başlangıç Metrikleri [#agent-startup-metrics]
+
+İlk Ajan sohbet istekleri iki başlangıç metriği yayar:
+
+- `agent_startup_milestone_duration_seconds{milestone}`, istek girişinden her bir başlangıç aşamasına kadar olan kümülatif gecikmeyi ölçer.
+- `agent_startups_total{result}`, terminal sonucuna göre başlatma denemelerini sayar.
+
+Kilometre taşları; istek kabulünü, iş oluşturma ve onaylamayı, konuşma ve geçmiş yüklemeyi, istemci ve çalışma başlatmayı, akış başlangıcını ve ilk sıraya alınan yanıt veya içerik olayını kapsar. Sonuçlar; sıraya alınan içeriği, içerik deltası olmadan tamamlanmayı, tekilleştirmeyi, reddi, duraklatmayı, değiştirmeyi, iptali ve hatayı birbirinden ayırır.
+
+Etkinleştirildiğinde [backend OpenTelemetry izlemesi](/docs/configuration/dotenv#opentelemetry-traces-and-logs), `librechat.agent.startup` span'ı aynı kilometre taşlarını olaylar olarak raporlar. Toplam başlangıç süresini, kilometre taşı sayısını, son sonucu ve bir tane atandığında oluşturma akış kimliğini (generation stream ID) içerir.
+
+### Redis Metrikleri [#redis-metrics]
+
+Redis destekli önbellekler ve hizmetler iki mantıksal işlem metriği yayar:
+
+- `redis_operations_total{client,use_case,operation,status}` işlemleri sayar.
+- `redis_operation_duration_seconds{client,use_case,operation,status}` gecikmeyi ölçer.
+
+`client`, `keyv` veya `ioredis`'tir ve `status`, `success` veya `error` değerindedir. Sınırlandırılmış `use_case` etiketleri; önbellekler, oturumlar, hız sınırları, eşzamanlılık, ACL sorumluları, devam ettirilebilir akış işleri ve pub/sub, MCP kayıt defteri taramaları ve lider seçimi gibi çalışmaları tanımlar. Bu metrikler, her bir dahili Redis gidiş-dönüş süresi yerine LibreChat'in mantıksal işlemlerini sayar. Bağlantı yaşam döngüsü ping'leri ve genel bakım işlemleri hariç tutulmuştur ve bir ad alanını temizlemek tek bir mantıksal işlem olarak sayılır.
+
+Redis ile ilgili işlemlerini özetlemek için [arka uç OpenTelemetry izlemesi](/docs/configuration/dotenv#opentelemetry-traces-and-logs) etkinleştirildiğinde, her HTTP span'i de şunlarla Redis işlemlerini özetler:
+
+- `librechat.redis.calls`
+- `librechat.redis.duration_ms`
+- `librechat.redis.errors`
+- `librechat.redis.max_call_ms`
+- `librechat.redis.operations`
+- `librechat.redis.use_cases`
+
+En yüksek toplam süreye sahip on kullanım durumu ayrıca `librechat.redis.<use_case>.*` altında `calls`, `duration_ms`, `errors` ve `max_call_ms` özniteliklerini alır. Bu istek düzeyindeki özet, komut düzeyinde Redis aralıkları (spans) gerektirmez; `OTEL_IOREDIS_TRACING_ENABLED` ayarını yalnızca bireysel komut aralıklarına ihtiyaç duyulduğunda etkinleştirin.
+
+### Tarayıcı RUM Proxy Metrikleri [#browser-rum-proxy-metrics]
+
+Tarayıcı RUM proxy sonuçları `rum_proxy_requests_total{endpoint,result}` olarak raporlanır. `endpoint` değeri `traces`, `logs` veya `unknown` olabilir; `result` değeri ise `success`, `auth_drop`, `auth_error`, `bad_request`, `not_configured`, `collector_4xx`, `collector_5xx`, `collector_error` veya `collector_timeout` olabilir.
+
+### Ajan Olay Aktör Metrikleri [#agent-event-actor-metrics]
+
+Durable bound Agent Events, düşük kardinaliteli alım ve kurtarma metriklerini açığa çıkarır:
+
+- `agent_event_actor_receipt_operations_total{operation,outcome,resolution}`, alındı okumalarını, mutabakatı ve eski verilerin geri yüklenmesini (legacy backfill) sayar. `operation` değeri `read`, `settle` veya `backfill` olabilir; `outcome` değeri ise `hit`, `miss`, `success`, `replay` veya `conflict` olabilir.
+- `agent_event_actor_receipts_retained{resolution}`, `checkpoint_verified`, `action_compensated` veya `history_repaired` çözünürlüğü tarafından tutulan tekrar oynatma makbuzlarını raporlar.
+- `agent_event_actor_receipts_expiry_eligible`, 90 günlük MongoDB TTL süresi dolmuş ancak henüz kaldırılmamış olan saklanan makbuzları raporlar.
+- `agent_event_actor_reconciliations_pending`, terminal bir makbuz bekleyen aktif mutabakat işaretçilerini raporlar.
+- `agent_event_actor_oldest_reconciliation_age_seconds`, en eski aktif mutabakatın yaşını raporlar.
+- `agent_event_actor_deliveries{state}`, `retry` veya `dead` durumundaki mevcut teslimat satırlarını raporlar.
+
+Depolama göstergeleri, kimliği doğrulanmış taramalarda toplanır ve 60 saniyeye kadar önbelleğe alınır. Tek bir tarama yerine; sürekli mutabakat yaşı, başarısız teslimatlar veya süresi dolmaya uygun makbuzlar üzerinde uyarı oluşturun.
+
+### Paylaşılan Bağlantı Metrikleri [#shared-link-metrics]
+
+`share_link_rejections_total{operation,code}`, sınırlı oluşturma veya güncelleme hatalarını sayar. `operation` değeri `create` veya `update` olabilir; `code` değeri, seçilen dalın sonu kalıcı hale getirilmediğinde `TARGET_MESSAGE_NOT_FOUND` veya konuşmada kalıcı hale getirilmiş mesaj bulunmadığında `NO_MESSAGES` olur. Metrik, herhangi bir konuşma metni veya kullanıcı kimliği içermez.
+
+## Veritabanı Metrik Dışa Aktarıcı (Database Metrics Exporter) [#database-metrics-exporter]
 
 Metrik dışa aktarıcı (metrics exporter) [virtUOS/librechat_exporter](https://github.com/virtUOS/librechat_exporter) adresinde mevcuttur.
 Bu, LibreChat ile birlikte dağıttığınız ayrı bir araçtır.

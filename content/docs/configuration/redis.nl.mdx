@@ -6,7 +6,7 @@ description: >-
   LibreChat
 ---
 
-Deze handleiding beschrijft hoe je Redis configureert voor caching en sessieopslag in LibreChat. Redis biedt aanzienlijke prestatieverbeteringen en is **vereist voor horizontale schaling**—als je meerdere LibreChat-instanties achter een load balancer draait, zorgt Redis voor een consistente status over alle instanties heen.
+Deze gids beschrijft hoe je Redis configureert voor caching en sessieopslag in LibreChat. Redis zorgt voor aanzienlijke prestatieverbeteringen en is **vereist voor horizontale schaling**: als je meerdere LibreChat-instanties draait achter een load balancer, zorgt Redis voor een consistente status over alle instanties.
 
 ## Inhoudsopgave [#table-of-contents]
 
@@ -14,9 +14,15 @@ Deze handleiding beschrijft hoe je Redis configureert voor caching en sessieopsl
 - [Verbindingstypen](#connection-types)
 - [Beveiligingsconfiguratie](#security-configuration)
 - [Geavanceerde opties](#advanced-options)
+- [Replica Failover Recovery](#replica-failover-recovery)
+- [Gezondheidscontroles](#health-checks)
 - [Performance Tuning](#performance-tuning)
+- [Geavanceerde verbindingsinstellingen](#advanced-connection-tuning)
 - [Configuratievoorbeelden](#configuration-examples)
 - [Resumable Streams](#resumable-streams)
+- [Generation Protocol Compatibility](#generation-protocol-compatibility)
+- [Stream Delta Coalescing](#stream-delta-coalescing)
+- [MCP Catalog Coordination](#mcp-catalog-coordination)
 
 ## Basisconfiguratie [#basic-setup]
 
@@ -108,7 +114,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**Opmerking**: Afzonderlijke variabelen voor gebruikersnaam/wachtwoord overschrijven de inloggegevens in de URI als beide worden verstrekt.
+**Let op**: Inloggegevens die in `REDIS_URI` zijn opgenomen, hebben voorrang. `REDIS_USERNAME` en `REDIS_PASSWORD` worden alleen als terugvaloptie gebruikt wanneer de URI geen gebruikersnaam of wachtwoord bevat.
 
 ### TLS-configuratie [#tls-configuration]
 
@@ -192,7 +198,7 @@ REDIS_MAX_LISTENERS=40
 
 ### Connection Keep-Alive [#connection-keep-alive]
 
-Configureer Redis ping-intervallen om verbindingen te behouden:
+Configureer deadline-gebonden Redis heartbeats en TCP keepalive:
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -200,14 +206,69 @@ Configureer Redis ping-intervallen om verbindingen te behouden:
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **Belangrijk**:
 
 - Het instellen van `REDIS_PING_INTERVAL=0` of het weglaten ervan schakelt pingen volledig uit.
 - Stel alleen een positieve waarde in (in seconden) als je problemen ervaart met time-outs van de verbinding
-- Het interval wordt gespecificeerd in seconden en is van toepassing op zowel IoRedis- als Keyv Redis-clients.
+- `REDIS_PING_INTERVAL` wordt gespecificeerd in seconden en bestuurt de optionele ioredis-heartbeat van de hoofdverbinding
+- Toegewezen pub/sub-abonnees gebruiken hun eigen standaard ingeschakelde interval omdat een inactieve dode socket anders onopgemerkt kan blijven; stel `REDIS_SUBSCRIBER_PING_INTERVAL=0` in om die heartbeat uit te schakelen.
+- Elke ingeschakelde heartbeat gebruikt `REDIS_PING_TIMEOUT` als deadline voor de reactie en verbindt de socket opnieuw wanneer een PING onbeantwoord blijft.
+- `REDIS_KEEP_ALIVE` configureert de ioredis TCP-socket onafhankelijk van PINGs op applicatieniveau
 - Voorbeeldwaarden: `300` (5 minuten), `600` (10 minuten), `60` (1 minuut)
+
+### Replica Failover Herstel [#replica-failover-recovery]
+
+Redis-clients blijven nu standaard na langdurige storingen opnieuw verbinding maken: `REDIS_RETRY_MAX_ATTEMPTS=0` betekent onbeperkte pogingen, ter vervanging van de vorige standaardwaarde `10`. Expliciete positieve waarden beperken nog steeds het aantal pogingen; `REDIS_RETRY_MAX_DELAY` begrenst de vertraging tussen herverbindingspogingen (standaard `3000` ms). Abonnementsregistraties blijven behouden na herverbindingen, maar onzekere applicatieschrijfacties worden niet automatisch opnieuw uitgevoerd. Herverbinding probeert een mislukte gebruikersaanvraag niet opnieuw en start een Agent-run niet opnieuw.
+
+Tijdens een Sentinel-failover kan een gedegradeerde Redis-replica een bestaande socket openhouden terwijl deze schrijfacties weigert met `READONLY`. LibreChat detecteert dit antwoord op de niet-cluster Keyv-client, verbreekt de verouderde verbinding en maakt opnieuw verbinding, zodat de huidige primaire server kan worden opgelost zonder de applicatie opnieuw op te starten.
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+Het interval debounced herverbindingspogingen tijdens een reeks mislukte schrijfacties. Redis Cluster-clients zijn uitgesloten omdat zij gebruikmaken van native cluster-topologie en redirect-afhandeling.
+
+### Health Checks [#health-checks]
+
+LibreChat biedt drie probe-endpoints. Alleen `/readyz` geeft de status van Redis weer:
+
+| Endpoint | Geeft `200 OK` terug | Geeft `503 NOT_READY` terug |
+| --- | --- | --- |
+| `/livez` | Zolang het proces verzoeken beantwoordt | Nooit |
+| `/health` | Zolang het proces verzoeken beantwoordt | Nooit |
+| `/readyz` | Nadat de opstart is voltooid en, met `USE_REDIS=true`, zolang Redis is verbonden | Voordat de opstart is voltooid, terwijl Redis is ingeschakeld maar niet is verbonden, of terwijl het proces wordt afgesloten |
+
+Wanneer Redis opnieuw wordt opgestart, uitvalt of langer dan het hervraagvenster van de client onbereikbaar is, falen verzoeken die ervan afhankelijk zijn (inloggen, sessies, snelheidsbeperkingen) totdat de verbinding terugkeert. Gedurende die tijd antwoordt `/readyz` met `503`, waardoor een load balancer of Kubernetes readiness probe stopt met het doorsturen van verkeer naar de instantie. Het keert terug naar `200` zodra Redis opnieuw verbinding maakt, zonder herstart. Wanneer Redis is ingeschakeld, moet elke Redis-client verbonden zijn; voor een Redis Cluster betekent dit dat elke primaire node verbonden moet zijn.
+
+Richt readiness-controles op `/readyz` en liveness-controles op `/livez`. Houd Redis buiten de liveness-controle: een liveness-probe die faalt tijdens een Redis-storing herstart alle pods tegelijk en kan Redis niet weer herstellen.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` wacht zelf niet tot korte herverbindingen voorbij zijn, dus gebruik `failureThreshold` om te bepalen hoe lang een storing mag duren voordat het verkeer wordt teruggetrokken.
 
 ### Selectieve In-Memory Caching [#selective-in-memory-caching]
 
@@ -215,35 +276,46 @@ Forceer specifieke cache-namespaces om in-memory opslag te gebruiken, zelfs wann
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+Wanneer deze variabele niet is ingesteld, is de standaardwaarde `CONFIG_STORE,APP_CONFIG`, zodat configuratie afgeleid van `librechat.yaml` per container blijft. Het instellen van deze variabele **vervangt** de standaardwaarde in plaats van deze aan te vullen. Neem daarom `CONFIG_STORE,APP_CONFIG` op in je lijst, tenzij je die namespaces in Redis wilt hebben. Stel de variabele in op een lege string om elke namespace via Redis te laten lopen.
 
 Geldige cache-keys (uit de `CacheKeys` enum in `librechat-data-provider`):
 
-| Sleutel                   | Beschrijving              |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | Configuratie-opslag       |
-| `ROLES`                   | Gebruikersrollen          |
-| `PLUGINS`                 | Plugins-gegevens          |
-| `GEN_TITLE`               | Gegenereerde titels       |
-| `TOOLS`                   | Tools-gegevens            |
-| `MODELS_CONFIG`           | Modellenconfiguratie      |
-| `MODEL_QUERIES`           | Model-queries             |
-| `STARTUP_CONFIG`          | Opstartconfiguratie       |
-| `ENDPOINT_CONFIG`         | endpoint-configuratie     |
-| `TOKEN_CONFIG`            | Token-configuratie        |
-| `APP_CONFIG`              | Applicatieconfiguratie    |
-| `ABORT_KEYS`              | Afbreek-sleutels          |
-| `BANS`                    | Ban-gegevens              |
-| `ENCODED_DOMAINS`         | Gecodeerde domeinen       |
-| `AUDIO_RUNS`              | Audioverwerkingsruns      |
-| `MESSAGES`                | Berichten                 |
-| `FLOWS`                   | Flows-gegevens            |
-| `PENDING_REQ`             | Lopende verzoeken         |
-| `S3_EXPIRY_INTERVAL`      | S3-verloopintervallen     |
-| `OPENID_EXCHANGED_TOKENS` | OpenID uitgewisselde tokens |
-| `OPENID_SESSION`          | OpenID-sessies            |
-| `SAML_SESSION`            | SAML-sessies              |
+| Sleutel | Beschrijving |
+| --- | --- |
+| `CONFIG_STORE` | Configuratieopslag |
+| `TOOL_CACHE` | Toolcache (plugins, MCP-tools, tooldefinities) |
+| `ROLES` | Gebruikersrollen |
+| `USER_PRINCIPALS` | Groepslidmaatschappen die worden gebruikt om ACL-principals op te lossen |
+| `PROMPT_GROUPS_ACCESS` | Sets met toegangs-ID's voor promptgroepen |
+| `AGENT_LINKED_INSTRUCTIONS` | Opgeloste instructies van de gekoppelde promptgroepen van een agent |
+| `SANDBOX_PREWARM` | Status van het vooraf opwarmen van de codesandbox per gesprek |
+| `GEN_TITLE` | Gegenereerde titels |
+| `TOOLS` | Gegevens van tools |
+| `MODELS_CONFIG` | Modelconfiguratie |
+| `MODEL_QUERIES` | Modelquery's |
+| `STARTUP_CONFIG` | Startconfiguratie |
+| `ENDPOINT_CONFIG` | Endpointconfiguratie |
+| `TOKEN_CONFIG` | Tokenconfiguratie |
+| `REASONING_CAPABILITIES` | Redeneerinspanning per model voor OpenRouter-endpoints |
+| `PULL_REQUESTS` | Opzoekingen van pull requests en cooldowns vanwege GitHub-ratelimieten |
+| `APP_CONFIG` | Applicatieconfiguratie |
+| `ABORT_KEYS` | Afbreeksleutels |
+| `BANS` | Gegevens over bans |
+| `ENCODED_DOMAINS` | Gecodeerde domeinen |
+| `AUDIO_RUNS` | Audioverwerkingsruns |
+| `MESSAGES` | Berichten die in behandeling zijn |
+| `FLOWS` | Flowstatussen die in behandeling zijn |
+| `PENDING_REQ` | Openstaande verzoeken |
+| `S3_EXPIRY_INTERVAL` | Vervalintervallen voor S3 |
+| `OPENID_EXCHANGED_TOKENS` | Uitgewisselde OpenID-tokens |
+| `AUTH_USER_DOC` | Gecachete geauthenticeerde gebruikersdocumenten |
+| `OPENID_SESSION` | OpenID-sessies |
+| `SAML_SESSION` | SAML-sessies |
+| `ADMIN_OAUTH_EXCHANGE` | OAuth-uitwisselingscodes van het beheerderspaneel |
+| `PASSKEY_CHALLENGE` | Openstaande passkey-ceremonieuze uitdagingen |
 
 <Callout type="warn" title="Ongeldige sleutels">
   Het gebruik van een ongeldige sleutel (bijv. de verouderde `STATIC_CONFIG`) zal een opstartfout veroorzaken. Gebruik alleen sleutels uit de bovenstaande tabel.
@@ -255,10 +327,11 @@ Geldige cache-keys (uit de `CacheKeys` enum in `librechat-data-provider`):
 
 De applicatie implementeert configureerbare connection keep-alive:
 
-- Ping-intervallen worden beheerd door de `REDIS_PING_INTERVAL` omgevingsvariabele
-- Standaardgedrag: Geen pinging (aanbevolen voor de meeste implementaties)
-- Wanneer ingeschakeld, pingt dit zowel de IoRedis- als de Keyv Redis-clients met het opgegeven interval
-- Wist automatisch ping-intervallen bij disconnect/close-events
+- Main-client PINGs worden beheerd door `REDIS_PING_INTERVAL` en zijn standaard uitgeschakeld
+- Toegewezen abonnee-PINGs worden beheerd door `REDIS_SUBSCRIBER_PING_INTERVAL` en staan standaard op 15 seconden.
+- Heartbeats gebruiken `REDIS_PING_TIMEOUT` om stilletjes verbroken sockets te detecteren en een herverbinding af te dwingen
+- TCP keepalive gebruikt `REDIS_KEEP_ALIVE`, onafhankelijk van heartbeats op applicatieniveau
+- Heartbeat-timers worden gewist bij disconnect- of close-events.
 
 ### Cache-strategie [#cache-strategy]
 
@@ -266,6 +339,20 @@ De applicatie maakt gebruik van een dual-client benadering:
 
 - **IoRedis client**: Primaire Redis-bewerkingen met automatische prefixing
 - **Keyv Redis client**: Store-layer operaties met prefix-afhandeling in `cacheFactory.js`
+
+### Geavanceerde verbindingsinstellingen [#advanced-connection-tuning]
+
+Deze optionele variabelen stellen het verbindingsgedrag en de bulk-cachebewerkingen bij. De standaardwaarden zijn geschikt voor de meeste implementaties.
+
+| Variabele | Standaard | Beschrijving |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | Verbindingstimeout in milliseconden. |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | Maximaal aantal pogingen om opnieuw verbinding te maken voordat wordt opgegeven. `0` probeert oneindig opnieuw. |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | Maximale wachttijd tussen pogingen om opnieuw verbinding te maken, in milliseconden. |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | Zet commando's in de wachtrij terwijl er geen verbinding is. Stel in op `false` om ze direct te laten mislukken. |
+| `REDIS_SCAN_COUNT` | `1000` | `COUNT`-hint voor `SCAN`-bewerkingen bij het zoeken naar sleutels op patroon. |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | Aantal sleutels dat per batch wordt verwijderd bij bulkverwijderingen. |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | Aantal milliseconden dat MCP-registercaches worden bewaard. Verouderde gegevens tussen instanties kunnen maximaal twee keer deze waarde bereiken. `0` schakelt de lokale snapshot uit, waardoor elke lees­actie naar Redis gaat. |
 
 ### Geheugenoptimalisatie [#memory-optimization]
 
@@ -292,7 +379,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### Cluster-configuratie [#cluster-setup]
@@ -307,33 +394,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## Hervatbare Streams [#resumable-streams]
 
-Redis maakt [Resumable Streams](/docs/features/resumable_streams) mogelijk voor horizontaal geschaalde implementaties. Wanneer dit is ingeschakeld, kunnen AI-antwoorden naadloos opnieuw verbinding maken en worden hervat over serverinstanties heen.
+[Hervatbare streams](/docs/features/resumable_streams) bewaren elk lopend antwoord in een taakopslag, zodat een client opnieuw verbinding kan maken en de gemiste inhoud kan inhalen. Een enkele LibreChat-instantie bewaart die opslag in het geheugen en vereist geen configuratie. Met meerdere instanties achter een load balancer kan een nieuwe verbinding bij een andere instantie terechtkomen dan de instantie die het antwoord genereert, daarom moet de opslag via Redis worden gedeeld.
 
-**Belangrijk:** Wanneer `USE_REDIS=true` is ingesteld, gebruiken hervatbare streams automatisch Redis voor coördinatie tussen instanties. Dit is de aanbevolen configuratie voor horizontaal geschaalde implementaties waarbij gebruikers verbinding kunnen maken met verschillende serverinstanties.
+Streams gebruiken Redis automatisch wanneer `USE_REDIS=true`. `USE_REDIS_STREAMS` overschrijft dat: stel het in op `false` om streams in het geheugen te houden terwijl Redis de caches bedient, of op `true` om dit expliciet aan te geven.
 
-**Opmerking:** Als je een enkel LibreChat-exemplaar draait, is Redis voor hervatbare streams meestal overbodig—de ingebouwde in-memory modus werkt prima. Redis wordt essentieel wanneer je meerdere LibreChat-exemplaren achter een load balancer hebt, waarbij de herverbinding van een gebruiker bij een andere server terecht kan komen dan waar de stream oorspronkelijk is gestart.
-
-### Configuratie [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### Belangrijkste voordelen (voor horizontale schaling) [#key-benefits-for-horizontal-scaling]
+Met Redis worden streamchunks geschreven naar Redis Streams, jobmetadata naar hashes en live-gebeurtenissen lopen via Pub/Sub, zodat elke instantie een herverbinding kan afhandelen.
 
-- **Continuïteit tussen instanties**: Gebruikers kunnen een generatie op de ene server starten en op een andere hervatten
-- **Rolling deployments**: Actieve streams overleven serverherstarts
-- **Multi-tab sync**: Dezelfde conversatie synchroniseert over meerdere browsertabbladen in een load-balanced omgeving
-- **Verbindingsveerkracht**: Automatische herverbinding, ongeacht welke server het verzoek afhandelt
+Geplande agent-runs die kunnen pauzeren voor goedkeuring van een tool of een vraag aan de gebruiker, vereisen Redis streams; zonder deze lopen die runs vast met een foutmelding waarin je wordt gevraagd `USE_REDIS_STREAMS=true` in te stellen.
+
+### Compatibiliteit met het generatieprotocol [#generation-protocol-compatibility]
+
+Huidige LibreChat-clients onderhandelen automatisch over generatieprotocol v2 met elke ingebouwde generatie-store. Er is geen implementatie-instelling vereist. Bestaande generaties met een expliciete of opgeslagen protocol-v1-markering behouden hun onveranderlijke v1-gedrag via sturing, pauzeren/hervatten, opnieuw proberen en herstel totdat ze zijn voltooid.
+
+Voor een rolling upgrade moet elke draaiende API- en worker-image de v2 compatibility bridge bevatten:
+
+- Elke API- en worker-image draait LibreChat `v0.8.8-rc1` of nieuwer.
+- Helm chart `2.0.8` of nieuwer selecteert een compatibele standaard image; een aangepaste image-override moet nog steeds voldoen aan de bovenstaande image-vereiste.
+
+Bij het upgraden vanaf een oudere release moet je een 'cold handoff' uitvoeren: stop elke oude API- en worker-replica voordat je de nieuwe image start. Dit voorkomt dat pre-v2 en automatic-v2 binaries de generatiestatus in Redis delen.
+
+<Callout type="warning" title="Veiligheid bij rolling deployment">
+  Draai geen release ouder dan `v0.8.8-rc1` tegen dezelfde Redis-generatiestatus als de huidige replica's. Voordat je terugrolt naar een versie onder deze compatibiliteitsgrens, moet je er eerst voor zorgen dat de huidige replica's en protocol-v2-generaties zijn leeggemaakt.
+</Callout>
+
+In-memory generatiestreams onderhandelen ook automatisch over protocol v2 en delen de generatiestatus niet tussen processen.
+
+### Stream Delta Coalescing [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS` groepeert gestreamde deltas in vensters van vaste duur tot gebundelde Redis-schrijfacties, om het aantal round trips bij hoge tokensnelheden te verminderen. De standaardwaarde is `25` (milliseconden), `0` publiceert elke delta afzonderlijk, en waarden worden begrensd op `1000`. Een groter venster voegt maximaal één venster aan vertraging bij de levering toe, en deltas die nog gebufferd zijn wanneer een instantie crasht, gaan verloren. Houd de waarde op of onder de cadans van de streamverzachting (`streamRate`, standaard 25 ms). Afzonderlijke chunkframes worden nog steeds naast de batches gepubliceerd, zodat abonnees die batches niet begrijpen blijven werken. In-memory streams worden niet beïnvloed.
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### Clusterconfiguratie [#cluster-configuration]
 
-Voor Redis Cluster-implementaties gebruikt LibreChat automatisch hash-tagged keys om ervoor te zorgen dat stream-bewerkingen binnen dezelfde cluster-slot blijven:
+Voor Redis Cluster-implementaties gebruikt LibreChat sleutels met hash-tags, zodat de sleutels van een stream in dezelfde clusterslot blijven:
 
 ```bash
 USE_REDIS=true
@@ -342,4 +446,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-Zie [Resumable Streams](/docs/features/resumable_streams) voor meer details over deze functie.
+### Probleemoplossing [#troubleshooting]
+
+Als antwoorden niet hervatten na een herverbinding in een deployment met meerdere instanties, controleer dan of elke instantie dezelfde waarden voor `USE_REDIS` en `USE_REDIS_STREAMS` heeft en of Redis bereikbaar is, bijvoorbeeld met `redis-cli ping` vanaf de LibreChat-host.
+
+## MCP Catalog Coördinatie [#mcp-catalog-coordination]
+
+Wanneer Redis is ingeschakeld, coördineert LibreChat MCP-toolcatalogi op applicatieniveau over replica's heen. Publicatie bij het opstarten, synchronisatie bij opnieuw verbinden en `notifications/tools/list_changed` updates gebruiken generatie- en revisiemarkeringen, zodat een verouderde replica geen nieuwere catalogus kan overschrijven.
+
+Redis Cluster-deployments gebruiken slot-veilige catalogussleutels en updatebewerkingen; er is geen afzonderlijke MCP Redis-instelling vereist. Zie [MCP-serverconfiguratie](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information) voor het gedrag van dynamische catalogus en OAuth-gereedheid.

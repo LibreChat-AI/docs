@@ -6,7 +6,7 @@ description: >-
   chiều ngang trong LibreChat
 ---
 
-Hướng dẫn này bao gồm cách cấu hình Redis để lưu trữ bộ nhớ đệm (caching) và phiên làm việc (session) trong LibreChat. Redis mang lại những cải thiện đáng kể về hiệu suất và là **yêu cầu bắt buộc để mở rộng theo chiều ngang**—nếu bạn đang chạy nhiều instance LibreChat phía sau một bộ cân bằng tải (load balancer), Redis sẽ đảm bảo trạng thái nhất quán trên tất cả các instance.
+Hướng dẫn này trình bày cách cấu hình Redis để lưu trữ bộ nhớ đệm (caching) và phiên làm việc (session) trong LibreChat. Redis mang lại cải thiện hiệu năng đáng kể và **bắt buộc để mở rộng theo chiều ngang**: nếu bạn đang chạy nhiều instance LibreChat phía sau bộ cân bằng tải (load balancer), Redis đảm bảo trạng thái nhất quán giữa tất cả các instance.
 
 ## Mục lục [#table-of-contents]
 
@@ -14,9 +14,15 @@ Hướng dẫn này bao gồm cách cấu hình Redis để lưu trữ bộ nh�
 - [Các loại kết nối](#connection-types)
 - [Cấu hình bảo mật](#security-configuration)
 - [Tùy chọn nâng cao](#advanced-options)
+- [Khôi phục sau lỗi chuyển đổi dự phòng bản sao](#replica-failover-recovery)
+- [Kiểm tra tình trạng hoạt động](#health-checks)
 - [Tối ưu hóa hiệu năng](#performance-tuning)
+- [Tinh chỉnh kết nối nâng cao](#advanced-connection-tuning)
 - [Các ví dụ về cấu hình](#configuration-examples)
 - [Luồng có thể tiếp tục](#resumable-streams)
+- [Khả năng tương thích với giao thức tạo (Generation Protocol Compatibility)](#generation-protocol-compatibility)
+- [Hợp nhất Stream Delta](#stream-delta-coalescing)
+- [Điều phối Danh mục MCP](#mcp-catalog-coordination)
 
 ## Thiết lập cơ bản [#basic-setup]
 
@@ -108,7 +114,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**Lưu ý**: Các biến tên người dùng/mật khẩu riêng biệt sẽ ghi đè lên thông tin xác thực trong URI nếu cả hai đều được cung cấp.
+**Lưu ý**: Thông tin xác thực (credentials) được nhúng trong `REDIS_URI` sẽ được ưu tiên sử dụng. `REDIS_USERNAME` và `REDIS_PASSWORD` chỉ được dùng như phương án dự phòng khi URI không có tên người dùng hoặc mật khẩu.
 
 ### Cấu hình TLS [#tls-configuration]
 
@@ -192,7 +198,7 @@ REDIS_MAX_LISTENERS=40
 
 ### Connection Keep-Alive [#connection-keep-alive]
 
-Cấu hình khoảng thời gian ping Redis để duy trì kết nối:
+Cấu hình heartbeat Redis giới hạn thời gian và TCP keepalive:
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -200,14 +206,69 @@ Cấu hình khoảng thời gian ping Redis để duy trì kết nối:
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **Quan trọng**:
 
 - Việc đặt `REDIS_PING_INTERVAL=0` hoặc bỏ qua nó sẽ vô hiệu hóa hoàn toàn tính năng ping.
 - Chỉ đặt giá trị dương (tính bằng giây) nếu bạn gặp sự cố hết thời gian chờ kết nối
-- Khoảng thời gian được chỉ định bằng giây và áp dụng cho cả hai client IoRedis và Keyv Redis.
+- `REDIS_PING_INTERVAL` được chỉ định bằng giây và kiểm soát nhịp tim ioredis chính tùy chọn
+- Các trình đăng ký pub/sub chuyên dụng sử dụng khoảng thời gian mặc định của riêng chúng vì một socket chết ở trạng thái nhàn rỗi có thể không bị phát hiện; hãy đặt `REDIS_SUBSCRIBER_PING_INTERVAL=0` để tắt nhịp tim (heartbeat) đó.
+- Mỗi heartbeat được kích hoạt sẽ sử dụng `REDIS_PING_TIMEOUT` làm thời hạn phản hồi và thực hiện kết nối lại socket khi một PING không nhận được phản hồi.
+- `REDIS_KEEP_ALIVE` cấu hình socket TCP của ioredis một cách độc lập với các PING ở cấp độ ứng dụng.
 - Các giá trị ví dụ: `300` (5 phút), `600` (10 phút), `60` (1 phút)
+
+### Khôi phục chuyển đổi dự phòng bản sao (Replica Failover Recovery) [#replica-failover-recovery]
+
+Các client Redis giờ đây sẽ tiếp tục kết nối lại sau những lần mất kết nối kéo dài theo mặc định: `REDIS_RETRY_MAX_ATTEMPTS=0` nghĩa là số lần thử không giới hạn, thay cho giá trị mặc định trước đây là `10`. Các giá trị dương tường minh vẫn giới hạn số lần thử lại; `REDIS_RETRY_MAX_DELAY` giới hạn độ trễ kết nối lại (mặc định `3000` ms). Các đăng ký subscriber vẫn được giữ nguyên sau khi kết nối lại, nhưng các thao tác ghi ứng dụng chưa xác định sẽ không được tự động phát lại. Việc kết nối lại không thử lại một yêu cầu người dùng bị lỗi và cũng không khởi động lại một lượt chạy Agent.
+
+Trong quá trình chuyển đổi dự phòng (failover) của Sentinel, một bản sao Redis bị hạ cấp có thể vẫn giữ kết nối socket hiện có trong khi từ chối các lệnh ghi với thông báo `READONLY`. LibreChat phát hiện phản hồi này trên client Keyv không thuộc cluster, ngắt kết nối cũ và kết nối lại để có thể phân giải primary hiện tại mà không cần khởi động lại ứng dụng.
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+Khoảng thời gian này giúp debounce (chống rung) các nỗ lực kết nối lại trong một đợt ghi thất bại. Các client Redis Cluster được loại trừ vì chúng sử dụng cấu trúc liên kết cụm (cluster topology) và cơ chế xử lý chuyển hướng (redirect handling) gốc.
+
+### Kiểm tra tình trạng hoạt động (Health Checks) [#health-checks]
+
+LibreChat cung cấp ba endpoint probe. Chỉ `/readyz` phản ánh trạng thái của Redis:
+
+| Endpoint | Trả về `200 OK` | Trả về `503 NOT_READY` |
+| --- | --- | --- |
+| `/livez` | Bất cứ khi nào tiến trình đang phục vụ các yêu cầu | Không bao giờ |
+| `/health` | Bất cứ khi nào tiến trình đang phục vụ các yêu cầu | Không bao giờ |
+| `/readyz` | Sau khi quá trình khởi động hoàn tất và, khi `USE_REDIS=true`, trong khi Redis đang được kết nối | Trước khi quá trình khởi động hoàn tất, khi Redis được bật nhưng chưa kết nối, hoặc khi tiến trình đang tắt |
+
+Khi Redis khởi động lại, chuyển đổi dự phòng (failover) hoặc không thể truy cập trong khoảng thời gian dài hơn cửa sổ thử lại (retry window) của client, các yêu cầu phụ thuộc vào Redis (đăng nhập, phiên làm việc, giới hạn tần suất) sẽ thất bại cho đến khi kết nối được khôi phục. Trong thời gian đó, `/readyz` trả về `503`, do đó load balancer hoặc readiness probe của Kubernetes sẽ ngừng định tuyến lưu lượng đến instance. Endpoint này trả về `200` ngay khi Redis kết nối lại, mà không cần khởi động lại. Khi Redis được bật, mọi Redis client phải được kết nối; đối với Redis Cluster, điều này bao gồm tất cả các node primary.
+
+Hướng dẫn kiểm tra tính sẵn sàng (readiness) tới `/readyz` và kiểm tra tính sống (liveness) tới `/livez`. Không đưa Redis vào kiểm tra liveness: nếu probe liveness thất bại khi Redis gặp sự cố, mọi pod sẽ bị khởi động lại cùng lúc và điều đó không thể khôi phục Redis.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` không tự chờ qua các lần kết nối lại ngắn hạn, vì vậy hãy dùng `failureThreshold` để quyết định một sự cố kéo dài bao lâu trước khi lưu lượng bị rút khỏi.
 
 ### Bộ nhớ đệm trong bộ nhớ có chọn lọc (Selective In-Memory Caching) [#selective-in-memory-caching]
 
@@ -215,35 +276,46 @@ Buộc các namespace bộ nhớ đệm cụ thể sử dụng bộ nhớ trong 
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+Khi không được thiết lập, giá trị mặc định là `CONFIG_STORE,APP_CONFIG`, vì vậy cấu hình lấy từ `librechat.yaml` sẽ được lưu riêng cho từng container. Thiết lập biến này sẽ **thay thế** giá trị mặc định thay vì bổ sung thêm vào, vì vậy hãy đưa `CONFIG_STORE,APP_CONFIG` vào danh sách của bạn trừ khi bạn muốn các namespace đó được lưu trong Redis. Đặt giá trị thành chuỗi rỗng để định tuyến tất cả các namespace qua Redis.
 
 Các khóa cache hợp lệ (từ enum `CacheKeys` trong `librechat-data-provider`):
 
-| Key                       | Description               |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | Lưu trữ cấu hình          |
-| `ROLES`                   | Vai trò người dùng        |
-| `PLUGINS`                 | Dữ liệu plugin            |
-| `GEN_TITLE`               | Tiêu đề được tạo          |
-| `TOOLS`                   | Dữ liệu công cụ           |
-| `MODELS_CONFIG`           | Cấu hình model            |
-| `MODEL_QUERIES`           | Truy vấn model            |
-| `STARTUP_CONFIG`          | Cấu hình khởi động        |
-| `ENDPOINT_CONFIG`         | Cấu hình endpoint         |
-| `TOKEN_CONFIG`            | Cấu hình token            |
-| `APP_CONFIG`              | Cấu hình ứng dụng         |
-| `ABORT_KEYS`              | Phím hủy                  |
-| `BANS`                    | Dữ liệu cấm               |
-| `ENCODED_DOMAINS`         | Tên miền đã mã hóa        |
-| `AUDIO_RUNS`              | Các lần xử lý âm thanh    |
-| `MESSAGES`                | Tin nhắn                  |
-| `FLOWS`                   | Dữ liệu luồng             |
-| `PENDING_REQ`             | Yêu cầu đang chờ xử lý    |
-| `S3_EXPIRY_INTERVAL`      | Khoảng thời gian hết hạn S3 |
-| `OPENID_EXCHANGED_TOKENS` | Token trao đổi OpenID     |
-| `OPENID_SESSION`          | Phiên OpenID              |
-| `SAML_SESSION`            | Phiên SAML                |
+| Key | Mô tả |
+| --- | --- |
+| `CONFIG_STORE` | Kho lưu trữ cấu hình |
+| `TOOL_CACHE` | Bộ nhớ đệm công cụ (plugin, công cụ MCP, định nghĩa công cụ) |
+| `ROLES` | Vai trò người dùng |
+| `USER_PRINCIPALS` | Tư cách thành viên nhóm được dùng để xác định các principal ACL |
+| `PROMPT_GROUPS_ACCESS` | Tập hợp ID quyền truy cập nhóm prompt |
+| `AGENT_LINKED_INSTRUCTIONS` | Hướng dẫn đã được phân giải của các nhóm prompt được liên kết với một agent |
+| `SANDBOX_PREWARM` | Trạng thái khởi động sẵn sandbox mã theo từng cuộc hội thoại |
+| `GEN_TITLE` | Tiêu đề được tạo tự động |
+| `TOOLS` | Dữ liệu công cụ |
+| `MODELS_CONFIG` | Cấu hình mô hình |
+| `MODEL_QUERIES` | Truy vấn mô hình |
+| `STARTUP_CONFIG` | Cấu hình khởi động |
+| `ENDPOINT_CONFIG` | Cấu hình endpoint |
+| `TOKEN_CONFIG` | Cấu hình token |
+| `REASONING_CAPABILITIES` | Mức độ suy luận cho từng mô hình trên endpoint OpenRouter |
+| `PULL_REQUESTS` | Tra cứu pull request và thời gian chờ giới hạn tốc độ GitHub |
+| `APP_CONFIG` | Cấu hình ứng dụng |
+| `ABORT_KEYS` | Khóa hủy |
+| `BANS` | Dữ liệu cấm truy cập |
+| `ENCODED_DOMAINS` | Tên miền đã mã hóa |
+| `AUDIO_RUNS` | Các lượt xử lý âm thanh |
+| `MESSAGES` | Tin nhắn đang xử lý |
+| `FLOWS` | Trạng thái luồng đang xử lý |
+| `PENDING_REQ` | Yêu cầu đang chờ xử lý |
+| `S3_EXPIRY_INTERVAL` | Khoảng thời gian hết hạn S3 |
+| `OPENID_EXCHANGED_TOKENS` | Token OpenID đã trao đổi |
+| `AUTH_USER_DOC` | Tài liệu người dùng đã xác thực được lưu trong bộ nhớ đệm |
+| `OPENID_SESSION` | Phiên OpenID |
+| `SAML_SESSION` | Phiên SAML |
+| `ADMIN_OAUTH_EXCHANGE` | Mã trao đổi OAuth của bảng quản trị |
+| `PASSKEY_CHALLENGE` | Thử thách nghi thức passkey đang chờ xử lý |
 
 <Callout type="warn" title="Các khóa không hợp lệ">
   Việc sử dụng một khóa không hợp lệ (ví dụ: `STATIC_CONFIG` đã bị loại bỏ) sẽ gây ra lỗi khởi động. Chỉ sử dụng các khóa từ bảng trên.
@@ -255,10 +327,11 @@ Các khóa cache hợp lệ (từ enum `CacheKeys` trong `librechat-data-provide
 
 Ứng dụng triển khai tính năng duy trì kết nối (keep-alive) có thể cấu hình:
 
-- Các khoảng thời gian ping được kiểm soát bởi biến môi trường `REDIS_PING_INTERVAL`
-- Hành vi mặc định: Không ping (được khuyến nghị cho hầu hết các triển khai)
-- Khi được bật, sẽ thực hiện ping cả hai client IoRedis và Keyv Redis theo khoảng thời gian được chỉ định
-- Tự động xóa các khoảng thời gian ping khi xảy ra sự kiện ngắt kết nối/đóng.
+- Các PING của main-client được kiểm soát bởi `REDIS_PING_INTERVAL` và bị vô hiệu hóa theo mặc định
+- Các PING của người đăng ký chuyên dụng được kiểm soát bởi `REDIS_SUBSCRIBER_PING_INTERVAL` và mặc định là 15 giây.
+- Heartbeats sử dụng `REDIS_PING_TIMEOUT` để phát hiện các socket bị chết âm thầm và buộc phải kết nối lại
+- TCP keepalive sử dụng `REDIS_KEEP_ALIVE`, độc lập với các heartbeat ở cấp độ ứng dụng
+- Các bộ đếm thời gian heartbeat sẽ bị xóa khi xảy ra sự kiện ngắt kết nối hoặc đóng kết nối.
 
 ### Chiến lược bộ nhớ đệm (Cache Strategy) [#cache-strategy]
 
@@ -266,6 +339,20 @@ Các khóa cache hợp lệ (từ enum `CacheKeys` trong `librechat-data-provide
 
 - **IoRedis client**: Các thao tác Redis chính với tiền tố tự động
 - **Keyv Redis client**: Các thao tác lớp lưu trữ với xử lý tiền tố trong `cacheFactory.js`
+
+### Điều chỉnh kết nối nâng cao [#advanced-connection-tuning]
+
+Các biến tùy chọn này điều chỉnh hành vi kết nối và các thao tác cache hàng loạt. Giá trị mặc định phù hợp với hầu hết các triển khai.
+
+| Biến | Mặc định | Mô tả |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | Thời gian chờ kết nối, tính bằng mili giây. |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | Số lần thử kết nối lại tối đa trước khi từ bỏ. `0` nghĩa là thử lại vô thời hạn. |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | Độ trễ tối đa giữa các lần thử kết nối lại, tính bằng mili giây. |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | Xếp hàng các lệnh khi mất kết nối. Đặt thành `false` để các lệnh thất bại ngay lập tức. |
+| `REDIS_SCAN_COUNT` | `1000` | Gợi ý `COUNT` cho các thao tác `SCAN` khi tìm khóa theo mẫu. |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | Số khóa được xóa mỗi lô trong các thao tác xóa hàng loạt. |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | Thời gian, tính bằng mili giây, mà bộ nhớ đệm registry MCP được giữ lại. Độ lỗi thời giữa các instance có thể lên tới gấp đôi giá trị này. `0` tắt bản snapshot cục bộ, do đó mọi lần đọc đều truy vấn Redis. |
 
 ### Tối ưu hóa bộ nhớ [#memory-optimization]
 
@@ -292,7 +379,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### Thiết lập Cluster [#cluster-setup]
@@ -307,33 +394,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## Luồng có thể tiếp tục (Resumable Streams) [#resumable-streams]
 
-Redis cho phép [Resumable Streams](/docs/features/resumable_streams) đối với các triển khai mở rộng theo chiều ngang. Khi được bật, các phản hồi AI có thể kết nối lại và tiếp tục một cách liền mạch trên các instance máy chủ.
+[Luồng có thể tiếp tục](/docs/features/resumable_streams) lưu từng phản hồi đang xử lý vào một kho công việc (job store) để client có thể kết nối lại và bắt kịp nội dung. Một instance LibreChat đơn lẻ lưu kho này trong bộ nhớ và không cần cấu hình gì thêm. Khi có nhiều instance đặt sau một load balancer, lần kết nối lại có thể rơi vào một instance khác với instance đang tạo phản hồi, vì vậy kho này cần được chia sẻ thông qua Redis.
 
-**Quan trọng:** Khi `USE_REDIS=true`, các luồng có thể tiếp tục (resumable streams) sẽ tự động sử dụng Redis để điều phối giữa các instance. Đây là thiết lập được khuyến nghị cho các triển khai mở rộng theo chiều ngang (horizontally scaled), nơi người dùng có thể kết nối với các instance máy chủ khác nhau.
+Stream tự động sử dụng Redis khi `USE_REDIS=true`. `USE_REDIS_STREAMS` ghi đè hành vi đó: đặt thành `false` để giữ stream trong bộ nhớ trong khi Redis phục vụ các bộ nhớ đệm, hoặc đặt thành `true` để khai báo rõ ràng.
 
-**Lưu ý:** Nếu bạn đang chạy một instance LibreChat đơn lẻ, Redis cho các luồng có thể tiếp tục (resumable streams) thường là không cần thiết—chế độ in-memory tích hợp sẵn đã hoạt động tốt. Redis trở nên cần thiết khi bạn có nhiều instance LibreChat phía sau bộ cân bằng tải (load balancer), nơi việc kết nối lại của người dùng có thể rơi vào một máy chủ khác với máy chủ nơi luồng của họ bắt đầu.
-
-### Cấu hình [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### Các lợi ích chính (cho việc mở rộng theo chiều ngang) [#key-benefits-for-horizontal-scaling]
+Với Redis, các đoạn stream được ghi vào Redis Streams, metadata của job được ghi vào hashes, và các sự kiện trực tiếp được truyền qua Pub/Sub, nên bất kỳ instance nào cũng có thể phục vụ việc kết nối lại.
 
-- **Tính liên tục giữa các instance**: Người dùng có thể bắt đầu tạo phản hồi trên một máy chủ và tiếp tục trên một máy chủ khác
-- **Rolling deployments**: Các luồng đang hoạt động vẫn tồn tại sau khi khởi động lại máy chủ
-- **Đồng bộ hóa đa tab**: Cùng một cuộc trò chuyện được đồng bộ hóa trên nhiều tab trình duyệt trong môi trường cân bằng tải
-- **Khả năng phục hồi kết nối**: Tự động kết nối lại bất kể máy chủ nào xử lý yêu cầu
+Các lần chạy agent theo lịch có thể tạm dừng để chờ phê duyệt công cụ hoặc câu hỏi từ người dùng yêu cầu Redis streams; nếu không có Redis streams, các lần chạy đó sẽ thất bại với thông báo lỗi yêu cầu bạn đặt `USE_REDIS_STREAMS=true`.
+
+### Khả năng tương thích với Giao thức Tạo (Generation Protocol) [#generation-protocol-compatibility]
+
+Các client LibreChat hiện tại tự động thương lượng giao thức tạo v2 với mọi kho lưu trữ tạo nội dung tích hợp sẵn. Không cần cài đặt triển khai nào. Các nội dung đã tạo trước đó có đánh dấu protocol-v1 rõ ràng hoặc được lưu trữ sẽ giữ nguyên hành vi v1 bất biến của chúng thông qua việc điều hướng, tạm dừng/tiếp tục, thử lại và khôi phục cho đến khi hoàn tất.
+
+Để thực hiện nâng cấp luân phiên (rolling upgrade), mọi image API và worker đang chạy phải bao gồm v2 compatibility bridge:
+
+- Mọi image API và worker đều chạy LibreChat `v0.8.8-rc1` hoặc mới hơn.
+- Helm chart `2.0.8` hoặc mới hơn sẽ chọn một image mặc định tương thích; việc ghi đè image tùy chỉnh vẫn phải đáp ứng yêu cầu về image ở trên.
+
+Khi nâng cấp từ một bản phát hành cũ hơn, hãy thực hiện chuyển giao nguội (cold handoff): dừng mọi bản sao API và worker cũ trước khi khởi chạy image mới. Điều này giúp ngăn chặn các tệp nhị phân tiền-v2 và tự động-v2 chia sẻ trạng thái thế hệ trong Redis.
+
+<Callout type="warning" title="An toàn triển khai cuốn chiếu">
+  Không chạy phiên bản cũ hơn `v0.8.8-rc1` với cùng trạng thái thế hệ Redis như các bản sao (replica) hiện tại. Trước khi quay lui (rollback) xuống dưới ngưỡng tương thích đó, hãy đảm bảo rằng các bản sao hiện tại và các thế hệ protocol-v2 đã được giải phóng (drain).
+</Callout>
+
+Các luồng tạo nội dung trong bộ nhớ (in-memory generation streams) cũng tự động thương lượng giao thức v2 và không chia sẻ trạng thái tạo nội dung giữa các tiến trình.
+
+### Hợp nhất Stream Delta [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS` nhóm các delta được stream thành các lần ghi Redis theo cửa sổ thời gian để giảm số vòng lặp mạng khi tốc độ token cao. Mặc định là `25` (mili giây), giá trị `0` sẽ publish từng delta riêng lẻ, và giá trị tối đa là `1000`. Cửa sổ càng lớn thì độ trễ truyền tải càng tăng thêm tối đa một cửa sổ, và các delta còn đang được đệm khi một instance gặp sự cố sẽ bị mất. Nên giữ giá trị này ở mức bằng hoặc thấp hơn nhịp làm mượt stream (`streamRate`, mặc định 25 ms). Các khung chunk riêng lẻ vẫn được publish song song với các batch, nên các subscriber không hiểu batch vẫn hoạt động bình thường. Các stream trong bộ nhớ (in-memory) không bị ảnh hưởng.
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### Cấu hình Cluster [#cluster-configuration]
 
-Đối với các triển khai Redis Cluster, LibreChat tự động sử dụng các khóa có gắn thẻ băm (hash-tagged keys) để đảm bảo các thao tác luồng (stream operations) luôn nằm trong cùng một slot của cluster:
+Đối với các triển khai Redis Cluster, LibreChat sử dụng các khóa có hash-tag để các khóa của một stream luôn nằm trong cùng một slot của cluster:
 
 ```bash
 USE_REDIS=true
@@ -342,4 +446,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-Xem [Resumable Streams](/docs/features/resumable_streams) để biết thêm chi tiết về tính năng này.
+### Khắc phục sự cố [#troubleshooting]
+
+Nếu phản hồi không tiếp tục sau khi kết nối lại trong môi trường triển khai nhiều instance, hãy kiểm tra xem mọi instance có cùng giá trị `USE_REDIS` và `USE_REDIS_STREAMS` hay không, và có thể kết nối tới Redis hay không, ví dụ bằng `redis-cli ping` từ máy chủ LibreChat.
+
+## Điều phối MCP Catalog [#mcp-catalog-coordination]
+
+Khi Redis được bật, LibreChat điều phối các danh mục công cụ MCP ở cấp ứng dụng trên các bản sao (replicas). Việc công bố khi khởi động, đồng bộ hóa khi kết nối lại và các bản cập nhật `notifications/tools/list_changed` sử dụng các đánh dấu thế hệ và phiên bản để đảm bảo một bản sao cũ không thể ghi đè lên một danh mục mới hơn.
+
+Các triển khai Redis Cluster sử dụng khóa catalog an toàn theo slot và các thao tác cập nhật; không cần thiết lập Redis riêng cho MCP. Xem [Cấu hình máy chủ MCP](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information) để biết hành vi catalog động và trạng thái sẵn sàng OAuth.

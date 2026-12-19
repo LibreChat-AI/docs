@@ -6,7 +6,7 @@ description: >-
   delle sessioni e lo scaling orizzontale in LibreChat
 ---
 
-Questa guida illustra come configurare Redis per la memorizzazione nella cache e delle sessioni in LibreChat. Redis offre significativi miglioramenti delle prestazioni ed è **necessario per lo scaling orizzontale**: se stai eseguendo più istanze di LibreChat dietro un bilanciatore di carico, Redis garantisce uno stato coerente tra tutte le istanze.
+Questa guida illustra come configurare Redis per la cache e l'archiviazione delle sessioni in LibreChat. Redis offre miglioramenti significativi delle prestazioni ed è **obbligatorio per il ridimensionamento orizzontale**: se esegui più istanze di LibreChat dietro un bilanciatore di carico, Redis garantisce uno stato coerente tra tutte le istanze.
 
 ## Indice [#table-of-contents]
 
@@ -14,9 +14,15 @@ Questa guida illustra come configurare Redis per la memorizzazione nella cache e
 - [Tipi di connessione](#connection-types)
 - [Configurazione di sicurezza](#security-configuration)
 - [Opzioni avanzate](#advanced-options)
+- [Ripristino dopo failover della replica](#replica-failover-recovery)
+- [Controlli di integrità](#health-checks)
 - [Ottimizzazione delle prestazioni](#performance-tuning)
+- [Ottimizzazione avanzata della connessione](#advanced-connection-tuning)
 - [Esempi di configurazione](#configuration-examples)
 - [Flussi riprendibili](#resumable-streams)
+- [Compatibilità del protocollo di generazione](#generation-protocol-compatibility)
+- [Stream Delta Coalescing](#stream-delta-coalescing)
+- [Coordinamento del catalogo MCP](#mcp-catalog-coordination)
 
 ## Configurazione di base [#basic-setup]
 
@@ -108,7 +114,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**Nota**: Le variabili separate per nome utente/password sovrascrivono le credenziali nell'URI se vengono fornite entrambe.
+**Nota**: Le credenziali incluse in `REDIS_URI` hanno la precedenza. `REDIS_USERNAME` e `REDIS_PASSWORD` vengono utilizzate solo come alternativa quando l'URI non contiene un nome utente o una password.
 
 ### Configurazione TLS [#tls-configuration]
 
@@ -192,7 +198,7 @@ REDIS_MAX_LISTENERS=40
 
 ### Connection Keep-Alive [#connection-keep-alive]
 
-Configura gli intervalli di ping di Redis per mantenere le connessioni:
+Configura gli heartbeat Redis con limite di tempo e il TCP keepalive:
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -200,14 +206,69 @@ Configura gli intervalli di ping di Redis per mantenere le connessioni:
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **Importante**:
 
 - Impostare `REDIS_PING_INTERVAL=0` o ometterlo disabilita completamente il ping.
 - Imposta un valore positivo (in secondi) solo se riscontri problemi di timeout della connessione
-- L'intervallo è specificato in secondi e si applica sia ai client IoRedis che a quelli Keyv Redis
+- `REDIS_PING_INTERVAL` è specificato in secondi e controlla l'heartbeat opzionale del client ioredis principale
+- I subscriber pub/sub dedicati utilizzano il proprio intervallo predefinito, poiché un socket inattivo e non più funzionante potrebbe altrimenti rimanere non rilevato; imposta `REDIS_SUBSCRIBER_PING_INTERVAL=0` per disabilitare tale heartbeat.
+- Ogni heartbeat abilitato utilizza `REDIS_PING_TIMEOUT` come scadenza per la risposta e riconnette il socket quando un PING rimane senza risposta
+- `REDIS_KEEP_ALIVE` configura il socket TCP di ioredis indipendentemente dai PING a livello di applicazione
 - Valori di esempio: `300` (5 minuti), `600` (10 minuti), `60` (1 minuto)
+
+### Ripristino da Failover della Replica [#replica-failover-recovery]
+
+I client Redis ora continuano a riconnettersi per impostazione predefinita dopo interruzioni prolungate: `REDIS_RETRY_MAX_ATTEMPTS=0` significa tentativi illimitati, sostituendo il precedente valore predefinito di `10`. I valori positivi espliciti limitano ancora i tentativi; `REDIS_RETRY_MAX_DELAY` definisce il limite massimo del ritardo di riconnessione (valore predefinito `3000` ms). Le registrazioni dei subscriber sopravvivono alle riconnessioni, ma le scritture applicative incerte non vengono riproposte automaticamente. La riconnessione non riprova una richiesta utente non riuscita né riavvia un'esecuzione di un Agent.
+
+Durante un failover di Sentinel, una replica Redis declassata può mantenere aperto un socket esistente rifiutando al contempo le scritture con `READONLY`. LibreChat rileva questa risposta sul client Keyv non-cluster, interrompe la connessione obsoleta e si riconnette in modo che il primary corrente possa essere risolto senza riavviare l'applicazione.
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+L'intervallo esegue il debounce dei tentativi di riconnessione durante un picco di scritture fallite. I client Redis Cluster sono esclusi perché utilizzano la topologia cluster nativa e la gestione dei reindirizzamenti.
+
+### Controlli di integrità [#health-checks]
+
+LibreChat espone tre endpoint di probe. Solo `/readyz` riflette lo stato di Redis:
+
+| Endpoint | Restituisce `200 OK` | Restituisce `503 NOT_READY` |
+| --- | --- | --- |
+| `/livez` | Ogni volta che il processo è in grado di gestire le richieste | Mai |
+| `/health` | Ogni volta che il processo è in grado di gestire le richieste | Mai |
+| `/readyz` | Dopo il completamento dell'avvio e, con `USE_REDIS=true`, mentre Redis è connesso | Prima del completamento dell'avvio, mentre Redis è abilitato ma disconnesso, oppure durante la chiusura del processo |
+
+Quando Redis si riavvia, va in failover o diventa irraggiungibile per un periodo superiore alla finestra di nuovi tentativi del client, le richieste che ne dipendono (accesso, sessioni, limiti di frequenza) falliscono finché la connessione non viene ripristinata. Durante questo intervallo, `/readyz` risponde con `503`, quindi un load balancer o una sonda di readiness di Kubernetes interrompe l'instradamento del traffico verso l'istanza. Torna a `200` non appena Redis si riconnette, senza bisogno di un riavvio. Con Redis abilitato, ogni client Redis deve essere connesso; per un Redis Cluster, questo include ogni nodo primario.
+
+Indirizza i controlli di readiness a `/readyz` e i controlli di liveness a `/livez`. Escludi Redis dal controllo di liveness: una probe di liveness che fallisce durante un'interruzione di Redis riavvia tutti i pod contemporaneamente e non può riportare Redis in funzione.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` non attende da solo le riconnessioni brevi, quindi usa `failureThreshold` per decidere quanto deve durare un'interruzione prima che il traffico venga ritirato.
 
 ### Caching selettivo in memoria [#selective-in-memory-caching]
 
@@ -215,35 +276,46 @@ Forza specifici namespace di cache a utilizzare l'archiviazione in-memory anche 
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+Quando non impostato, il valore predefinito è `CONFIG_STORE,APP_CONFIG`, in modo che la configurazione derivata da `librechat.yaml` rimanga per ogni container. Impostare questa variabile **sostituisce** il valore predefinito anziché aggiungervisi, quindi includi `CONFIG_STORE,APP_CONFIG` nell'elenco a meno che tu non voglia che questi namespace vengano salvati in Redis. Impostala su una stringa vuota per instradare tutti i namespace tramite Redis.
 
 Chiavi di cache valide (dall'enum `CacheKeys` in `librechat-data-provider`):
 
-| Chiave                    | Descrizione               |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | Archivio di configurazione |
-| `ROLES`                   | Ruoli utente              |
-| `PLUGINS`                 | Dati dei plugin           |
-| `GEN_TITLE`               | Titoli generati           |
-| `TOOLS`                   | Dati degli strumenti      |
-| `MODELS_CONFIG`           | Configurazione dei modelli |
-| `MODEL_QUERIES`           | Query dei modelli         |
-| `STARTUP_CONFIG`          | Configurazione di avvio   |
-| `ENDPOINT_CONFIG`         | Configurazione endpoint   |
-| `TOKEN_CONFIG`            | Configurazione dei token  |
-| `APP_CONFIG`              | Configurazione dell'applicazione |
-| `ABORT_KEYS`              | Chiavi di interruzione    |
-| `BANS`                    | Dati sui ban              |
-| `ENCODED_DOMAINS`         | Domini codificati         |
-| `AUDIO_RUNS`              | Esecuzioni di elaborazione audio |
-| `MESSAGES`                | Messaggi                  |
-| `FLOWS`                   | Dati dei flussi           |
-| `PENDING_REQ`             | Richieste in sospeso      |
-| `S3_EXPIRY_INTERVAL`      | Intervalli di scadenza S3 |
-| `OPENID_EXCHANGED_TOKENS` | Token scambiati OpenID    |
-| `OPENID_SESSION`          | Sessioni OpenID           |
-| `SAML_SESSION`            | Sessioni SAML             |
+| Chiave | Descrizione |
+| --- | --- |
+| `CONFIG_STORE` | Archivio di configurazione |
+| `TOOL_CACHE` | Cache degli strumenti (plugin, strumenti MCP, definizioni degli strumenti) |
+| `ROLES` | Ruoli utente |
+| `USER_PRINCIPALS` | Appartenenze ai gruppi utilizzate per risolvere i principal ACL |
+| `PROMPT_GROUPS_ACCESS` | Insiemi di ID per l'accesso ai gruppi di prompt |
+| `AGENT_LINKED_INSTRUCTIONS` | Istruzioni risolte dei gruppi di prompt collegati a un agente |
+| `SANDBOX_PREWARM` | Stato di preriscaldamento della sandbox di codice per conversazione |
+| `GEN_TITLE` | Titoli generati |
+| `TOOLS` | Dati degli strumenti |
+| `MODELS_CONFIG` | Configurazione dei modelli |
+| `MODEL_QUERIES` | Query dei modelli |
+| `STARTUP_CONFIG` | Configurazione di avvio |
+| `ENDPOINT_CONFIG` | Configurazione degli endpoint |
+| `TOKEN_CONFIG` | Configurazione dei token |
+| `REASONING_CAPABILITIES` | Sforzo di ragionamento per modello per gli endpoint OpenRouter |
+| `PULL_REQUESTS` | Ricerche di pull request e periodi di raffreddamento per i limiti di frequenza di GitHub |
+| `APP_CONFIG` | Configurazione dell'applicazione |
+| `ABORT_KEYS` | Chiavi di interruzione |
+| `BANS` | Dati dei ban |
+| `ENCODED_DOMAINS` | Domini codificati |
+| `AUDIO_RUNS` | Esecuzioni di elaborazione audio |
+| `MESSAGES` | Messaggi in corso |
+| `FLOWS` | Stati dei flussi in corso |
+| `PENDING_REQ` | Richieste in sospeso |
+| `S3_EXPIRY_INTERVAL` | Intervalli di scadenza S3 |
+| `OPENID_EXCHANGED_TOKENS` | Token OpenID scambiati |
+| `AUTH_USER_DOC` | Documenti utente autenticati in cache |
+| `OPENID_SESSION` | Sessioni OpenID |
+| `SAML_SESSION` | Sessioni SAML |
+| `ADMIN_OAUTH_EXCHANGE` | Codici di scambio OAuth del pannello di amministrazione |
+| `PASSKEY_CHALLENGE` | Sfide delle cerimonie passkey in attesa |
 
 <Callout type="warn" title="Chiavi non valide">
   L'utilizzo di una chiave non valida (ad esempio, la deprecata `STATIC_CONFIG`) causerà un errore all'avvio. Utilizzare solo le chiavi presenti nella tabella sopra.
@@ -255,10 +327,11 @@ Chiavi di cache valide (dall'enum `CacheKeys` in `librechat-data-provider`):
 
 L'applicazione implementa un keep-alive della connessione configurabile:
 
-- Gli intervalli di ping sono controllati dalla variabile d'ambiente `REDIS_PING_INTERVAL`
-- Comportamento predefinito: Nessun ping (consigliato per la maggior parte delle distribuzioni)
-- Quando abilitato, esegue il ping sia dei client IoRedis che Keyv Redis all'intervallo specificato
-- Cancella automaticamente gli intervalli di ping in caso di eventi di disconnessione/chiusura
+- I PING del main-client sono controllati da `REDIS_PING_INTERVAL` e sono disabilitati per impostazione predefinita
+- I PING dei sottoscrittori dedicati sono controllati da `REDIS_SUBSCRIBER_PING_INTERVAL` e sono impostati per impostazione predefinita a 15 secondi
+- I Heartbeat utilizzano `REDIS_PING_TIMEOUT` per rilevare socket silenziosamente interrotti e forzare la riconnessione
+- Il TCP keepalive utilizza `REDIS_KEEP_ALIVE`, indipendentemente dagli heartbeat a livello di applicazione
+- I timer heartbeat vengono cancellati in caso di eventi di disconnessione o chiusura
 
 ### Strategia di cache [#cache-strategy]
 
@@ -266,6 +339,20 @@ L'applicazione utilizza un approccio a doppio client:
 
 - **Client IoRedis**: Operazioni Redis primarie con prefisso automatico
 - **Client Keyv Redis**: Operazioni a livello di archivio con gestione dei prefissi in `cacheFactory.js`
+
+### Ottimizzazione Avanzata della Connessione [#advanced-connection-tuning]
+
+Queste variabili opzionali regolano il comportamento delle connessioni e le operazioni di cache in blocco. I valori predefiniti sono adatti alla maggior parte delle installazioni.
+
+| Variabile | Predefinito | Descrizione |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | Timeout di connessione in millisecondi. |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | Numero massimo di tentativi di riconnessione prima di rinunciare. `0` riprova indefinitamente. |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | Ritardo massimo tra i tentativi di riconnessione, in millisecondi. |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | Accoda i comandi quando la connessione è assente. Impostare su `false` per farli fallire immediatamente. |
+| `REDIS_SCAN_COUNT` | `1000` | Suggerimento `COUNT` per le operazioni `SCAN` quando si cercano chiavi per pattern. |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | Numero di chiavi eliminate per batch nelle eliminazioni in blocco. |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | Millisecondi per cui vengono mantenute le cache del registro MCP. La obsolescenza tra istanze può arrivare fino al doppio di questo valore. `0` disabilita lo snapshot locale, quindi ogni lettura va a Redis. |
 
 ### Ottimizzazione della memoria [#memory-optimization]
 
@@ -292,7 +379,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### Configurazione del Cluster [#cluster-setup]
@@ -307,33 +394,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## Stream riprendibili [#resumable-streams]
 
-Redis abilita [Resumable Streams](/docs/features/resumable_streams) per distribuzioni scalate orizzontalmente. Quando abilitato, le risposte dell'AI possono riconnettersi e riprendere senza interruzioni tra le istanze del server.
+[Flussi ripristinabili](/docs/features/resumable_streams) mantengono ogni risposta in corso in un archivio di job, così un client può riconnettersi e recuperare ciò che si è perso. Una singola istanza di LibreChat conserva questo archivio in memoria e non richiede alcuna configurazione. Con più istanze dietro un load balancer, una riconnessione può raggiungere un'istanza diversa da quella che sta generando la risposta, quindi l'archivio deve essere condiviso tramite Redis.
 
-**Importante:** Quando `USE_REDIS=true`, i flussi riprendibili utilizzano automaticamente Redis per il coordinamento tra le istanze. Questa è la configurazione consigliata per distribuzioni scalate orizzontalmente in cui gli utenti potrebbero connettersi a diverse istanze del server.
+Gli stream utilizzano Redis automaticamente quando `USE_REDIS=true`. `USE_REDIS_STREAMS` sovrascrive questo comportamento: impostalo a `false` per mantenere gli stream in memoria mentre Redis gestisce le cache, oppure a `true` per dichiararlo esplicitamente.
 
-**Nota:** Se stai eseguendo una singola istanza di LibreChat, Redis per i flussi riprendibili è solitamente eccessivo: la modalità in-memory integrata funziona correttamente. Redis diventa essenziale quando si hanno più istanze di LibreChat dietro un bilanciatore di carico, dove la riconnessione di un utente potrebbe colpire un server diverso da quello in cui è iniziato il suo flusso.
-
-### Configurazione [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### Vantaggi chiave (per lo scaling orizzontale) [#key-benefits-for-horizontal-scaling]
+Con Redis, i blocchi dello stream vengono scritti in Redis Streams, i metadati dei job in hash e gli eventi in tempo reale passano tramite Pub/Sub, così qualsiasi istanza può gestire una riconnessione.
 
-- **Continuità tra istanze**: Gli utenti possono avviare una generazione su un server e riprenderla su un altro
-- **Rolling deployments**: I flussi attivi sopravvivono ai riavvii del server
-- **Sincronizzazione multi-scheda**: la stessa conversazione si sincronizza tra più schede del browser in un ambiente con bilanciamento del carico
-- **Resilienza della connessione**: Riconnessione automatica indipendentemente dal server che gestisce la richiesta
+Le esecuzioni pianificate degli agenti che possono mettersi in pausa per l'approvazione di uno strumento o per una domanda all'utente richiedono gli stream di Redis; senza di essi, tali esecuzioni falliscono con un errore che chiede di impostare `USE_REDIS_STREAMS=true`.
+
+### Compatibilità del Protocollo di Generazione [#generation-protocol-compatibility]
+
+I client LibreChat attuali negoziano automaticamente il protocollo di generazione v2 con ogni archivio di generazione integrato. Non è richiesta alcuna impostazione di distribuzione. Le generazioni esistenti con un marcatore di protocollo v1 esplicito o memorizzato mantengono il loro comportamento v1 immutabile attraverso steering, pausa/ripresa, riprova e ripristino fino al completamento.
+
+Per un aggiornamento progressivo (rolling upgrade), ogni immagine API e worker in esecuzione deve includere il bridge di compatibilità v2:
+
+- Ogni immagine API e worker esegue LibreChat `v0.8.8-rc1` o versioni successive.
+- Il Helm chart `2.0.8` o versioni successive seleziona un'immagine predefinita compatibile; un override dell'immagine personalizzata deve comunque soddisfare il requisito dell'immagine sopra indicato.
+
+Quando si esegue l'aggiornamento da una versione precedente, eseguire un cold handoff: arrestare ogni vecchia replica dell'API e del worker prima di avviare la nuova immagine. Questo impedisce ai binari pre-v2 e automatic-v2 di condividere lo stato di generazione in Redis.
+
+<Callout type="warning" title="Sicurezza del deployment progressivo">
+  Non eseguire una release precedente alla `v0.8.8-rc1` con lo stesso stato di generazione Redis delle repliche attuali. Prima di eseguire il rollback a una versione inferiore a questo limite di compatibilità, assicurarsi innanzitutto che le repliche attuali e le generazioni protocol-v2 siano state svuotate.
+</Callout>
+
+I flussi di generazione in-memory negoziano automaticamente anche il protocollo v2 e non condividono lo stato di generazione tra i processi.
+
+### Stream Delta Coalescing [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS` raggruppa i delta in streaming in scritture Redis a finestra temporale per ridurre i round trip con alti ritmi di token. Il valore predefinito è `25` (millisecondi), `0` pubblica ogni delta singolarmente, e i valori sono limitati a `1000`. Una finestra più ampia aggiunge fino a una finestra di latenza di consegna, e i delta ancora in buffer quando un'istanza si arresta in modo anomalo vanno persi. Mantienilo al di sotto o uguale alla cadenza di smoothing dello streaming (`streamRate`, 25 ms per impostazione predefinita). I singoli frame di chunk continuano a essere pubblicati insieme ai batch, così i subscriber che non comprendono i batch continuano a funzionare. Gli stream in memoria non sono interessati.
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### Configurazione del Cluster [#cluster-configuration]
 
-Per le distribuzioni Redis Cluster, LibreChat utilizza automaticamente chiavi con hash-tag per garantire che le operazioni di stream rimangano all'interno dello stesso slot del cluster:
+Per le implementazioni di Redis Cluster, LibreChat utilizza chiavi con hash tag in modo che le chiavi di uno stream rimangano nello stesso slot del cluster:
 
 ```bash
 USE_REDIS=true
@@ -342,4 +446,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-Vedi [Resumable Streams](/docs/features/resumable_streams) per ulteriori dettagli su questa funzionalità.
+### Risoluzione dei problemi [#troubleshooting]
+
+Se le risposte non riprendono dopo una riconnessione in un deployment multi-istanza, verifica che ogni istanza abbia gli stessi valori di `USE_REDIS` e `USE_REDIS_STREAMS` e che possa raggiungere Redis, ad esempio con `redis-cli ping` dall'host di LibreChat.
+
+## Coordinamento del catalogo MCP [#mcp-catalog-coordination]
+
+Quando Redis è abilitato, LibreChat coordina i cataloghi degli strumenti MCP a livello di applicazione tra le repliche. La pubblicazione all'avvio, la sincronizzazione alla riconnessione e gli aggiornamenti `notifications/tools/list_changed` utilizzano marcatori di generazione e revisione, in modo che una replica obsoleta non possa sovrascrivere un catalogo più recente.
+
+I deployment Redis Cluster utilizzano chiavi del catalogo e operazioni di aggiornamento compatibili con gli slot; non è richiesta alcuna impostazione Redis separata per MCP. Per il comportamento del catalogo dinamico e della prontezza OAuth, consulta [Configurazione dei server MCP](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information).

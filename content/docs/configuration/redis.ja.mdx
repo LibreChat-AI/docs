@@ -4,7 +4,7 @@ icon: Redis
 description: LibreChatにおけるキャッシュ、セッションストレージ、および水平スケーリングのためのRedisの設定
 ---
 
-このガイドでは、LibreChatでキャッシュおよびセッションストレージとしてRedisを設定する方法を説明します。Redisはパフォーマンスを大幅に向上させ、**水平スケーリングに必須**です。ロードバランサーの背後で複数のLibreChatインスタンスを実行している場合、Redisを使用することで全インスタンス間で一貫した状態が保たれます。
+このガイドでは、LibreChatでキャッシュとセッションストレージのためのRedisを設定する方法を説明します。Redisは大幅なパフォーマンス向上をもたらし、**水平スケーリングに必須**です。ロードバランサーの背後で複数のLibreChatインスタンスを実行している場合、Redisにより全インスタンス間で一貫した状態が保証されます。
 
 ## 目次 [#table-of-contents]
 
@@ -12,9 +12,15 @@ description: LibreChatにおけるキャッシュ、セッションストレー�
 - [接続タイプ](#connection-types)
 - [セキュリティ設定](#security-configuration)
 - [高度なオプション](#advanced-options)
+- [レプリカフェイルオーバーリカバリ](#replica-failover-recovery)
+- [ヘルスチェック](#health-checks)
 - [パフォーマンスチューニング](#performance-tuning)
+- [詳細な接続チューニング](#advanced-connection-tuning)
 - [設定例](#configuration-examples)
 - [再開可能なストリーム](#resumable-streams)
+- [Generation Protocol Compatibility](#generation-protocol-compatibility)
+- [ストリームデルタの結合](#stream-delta-coalescing)
+- [MCP Catalog Coordination](#mcp-catalog-coordination)
 
 ## 基本セットアップ [#basic-setup]
 
@@ -106,7 +112,7 @@ REDIS_USERNAME=your_redis_username
 REDIS_PASSWORD=your_redis_password
 ```
 
-**注**: ユーザー名とパスワードの両方の変数が提供されている場合、それらはURI内の認証情報を上書きします。
+**注意**: `REDIS_URI` に埋め込まれた認証情報が優先されます。`REDIS_USERNAME` と `REDIS_PASSWORD` は、URI にユーザー名またはパスワードが含まれていない場合にのみフォールバックとして使用されます。
 
 ### TLS 設定 [#tls-configuration]
 
@@ -190,7 +196,7 @@ REDIS_MAX_LISTENERS=40
 
 ### Connection Keep-Alive [#connection-keep-alive]
 
-Redisのping間隔を設定して接続を維持します：
+期限付きのRedisハートビートとTCPキープアライブを設定します：
 
 ```bash
 # Redis ping interval in seconds (default: 0 = disabled)
@@ -198,14 +204,69 @@ Redisのping間隔を設定して接続を維持します：
 # When unset or 0, no pinging is performed (recommended for most use cases)
 # Example: 300 = ping every 5 minutes
 REDIS_PING_INTERVAL=300
+
+# Maximum time an enabled heartbeat PING may go unanswered (default: 5000 ms)
+REDIS_PING_TIMEOUT=5000
+
+# Dedicated pub/sub subscriber heartbeat (default: 15 seconds, 0 = disabled)
+REDIS_SUBSCRIBER_PING_INTERVAL=15
+
+# TCP keepalive idle delay for ioredis sockets (default: 10000 ms, 0 = kernel default)
+REDIS_KEEP_ALIVE=10000
 ```
 
 **重要**:
 
 - `REDIS_PING_INTERVAL=0` を設定するか、省略すると、pingの送信が完全に無効になります。
 - 接続タイムアウトの問題が発生する場合にのみ、正の値（秒単位）を設定してください。
-- 間隔は秒単位で指定され、IoRedisとKeyv Redisの両方のクライアントに適用されます。
+- `REDIS_PING_INTERVAL` は秒単位で指定され、オプションのメイン ioredis ハートビートを制御します。
+- 専用のpub/subサブスクライバーは、アイドル状態のデッドソケットが検出されないままになるのを防ぐため、独自のデフォルトオンの間隔を使用します。このハートビートを無効にするには、`REDIS_SUBSCRIBER_PING_INTERVAL=0` を設定してください。
+- 有効化されたすべてのハートビートは、応答の期限として `REDIS_PING_TIMEOUT` を使用し、PING が応答されない場合にソケットを再接続します。
+- `REDIS_KEEP_ALIVE` は、アプリケーションレベルの PING とは独立して ioredis の TCP ソケットを設定します。
 - 設定値の例: `300` (5分), `600` (10分), `60` (1分)
+
+### レプリカフェイルオーバーリカバリ [#replica-failover-recovery]
+
+Redisクライアントは、長時間の障害後も既定で再接続を続けるようになりました。`REDIS_RETRY_MAX_ATTEMPTS=0` は無制限の試行を意味し、従来の既定値 `10` に代わります。明示的な正の値を指定した場合は、引き続き再試行回数の上限として機能します。`REDIS_RETRY_MAX_DELAY` は再接続遅延の上限を設定します(既定値は `3000` ms)。サブスクライバーの登録は再接続後も維持されますが、結果が不確実なアプリケーションの書き込みは自動的には再実行されません。再接続では、失敗したユーザーリクエストの再試行や、Agent の実行の再開は行われません。
+
+Sentinelのフェイルオーバー中、降格したRedisレプリカは既存のソケットを開いたまま、`READONLY`で書き込みを拒否することがあります。LibreChatは非クラスターのKeyvクライアントでこの応答を検出し、古い接続を破棄して再接続を行うことで、アプリケーションを再起動することなく現在のプライマリを解決します。
+
+```bash
+# Minimum interval between forced recovery attempts, in milliseconds
+# Default: 5000
+REDIS_READONLY_RECOVERY_INTERVAL=5000
+```
+
+この間隔は、書き込み失敗が連続して発生した際の再接続試行をデバウンス（抑制）します。Redis Clusterクライアントは、ネイティブのクラスター・トポロジーとリダイレクト処理を使用するため、対象外となります。
+
+### ヘルスチェック [#health-checks]
+
+LibreChat は 3 つのプローブ用エンドポイントを提供します。Redis の状態を反映するのは `/readyz` のみです。
+
+| エンドポイント | `200 OK` を返す場合 | `503 NOT_READY` を返す場合 |
+| --- | --- | --- |
+| `/livez` | プロセスがリクエストを処理している間はいつでも | なし |
+| `/health` | プロセスがリクエストを処理している間はいつでも | なし |
+| `/readyz` | 起動処理が完了した後、かつ `USE_REDIS=true` の場合は Redis に接続されている間 | 起動処理が完了する前、Redis が有効でも切断されている間、またはプロセスがシャットダウン中の間 |
+
+Redisが再起動、フェイルオーバー、またはクライアントの再試行期間を超えて到達不能になると、Redisに依存するリクエスト(サインイン、セッション、レート制限)は、接続が復旧するまで失敗します。この間、`/readyz`は`503`を返すため、ロードバランサーやKubernetesのreadinessプローブはそのインスタンスへのトラフィックのルーティングを停止します。Redisに再接続されると、再起動なしで直ちに`200`に戻ります。Redisが有効な場合、すべてのRedisクライアントが接続されている必要があります。Redis Clusterの場合、これにはすべてのプライマリノードが含まれます。
+
+readiness チェックは `/readyz`、liveness チェックは `/livez` に向けてください。liveness チェックには Redis を含めないでください。Redis の障害中に liveness プローブが失敗すると、すべての Pod が同時に再起動されてしまい、Redis を復旧させることはできません。
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+`/readyz` は短時間の再接続を自動的には待機しないため、トラフィックを切り離すまでの障害継続時間は `failureThreshold` によって決定してください。
 
 ### 選択的インメモリキャッシング [#selective-in-memory-caching]
 
@@ -213,35 +274,46 @@ Redisが有効な場合でも、特定のキャッシュ名前空間でインメ
 
 ```bash
 # Comma-separated list of cache keys
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES
 ```
+
+未設定の場合、デフォルトは `CONFIG_STORE,APP_CONFIG` となり、`librechat.yaml` から派生した設定はコンテナごとに保持されます。この変数を設定すると、デフォルトに**追加される**のではなく**置き換えられる**ため、これらの名前空間を Redis に保存したくない場合は、リストに `CONFIG_STORE,APP_CONFIG` を含めてください。空の文字列を設定すると、すべての名前空間が Redis 経由になります。
 
 有効なキャッシュキー（`librechat-data-provider` 内の `CacheKeys` enum より）:
 
-| Key                       | Description               |
-| ------------------------- | ------------------------- |
-| `CONFIG_STORE`            | 設定ストア                |
-| `ROLES`                   | ユーザーロール            |
-| `PLUGINS`                 | プラグインデータ          |
-| `GEN_TITLE`               | 生成されたタイトル        |
-| `TOOLS`                   | ツールデータ              |
-| `MODELS_CONFIG`           | モデル設定                |
-| `MODEL_QUERIES`           | モデルクエリ              |
-| `STARTUP_CONFIG`          | 起動設定                  |
-| `ENDPOINT_CONFIG`         | endpoint設定              |
-| `TOKEN_CONFIG`            | トークン設定              |
-| `APP_CONFIG`              | アプリケーション設定      |
-| `ABORT_KEYS`              | 中断キー                  |
-| `BANS`                    | 禁止データ                |
-| `ENCODED_DOMAINS`         | エンコードされたドメイン  |
-| `AUDIO_RUNS`              | 音声処理実行              |
-| `MESSAGES`                | メッセージ                |
-| `FLOWS`                   | フローデータ              |
-| `PENDING_REQ`             | 保留中のリクエスト        |
-| `S3_EXPIRY_INTERVAL`      | S3有効期限間隔            |
-| `OPENID_EXCHANGED_TOKENS` | OpenID交換トークン        |
-| `OPENID_SESSION`          | OpenIDセッション          |
-| `SAML_SESSION`            | SAMLセッション            |
+| Key | Description |
+| --- | --- |
+| `CONFIG_STORE` | 設定ストア |
+| `TOOL_CACHE` | ツールキャッシュ(プラグイン、MCPツール、ツール定義) |
+| `ROLES` | ユーザーロール |
+| `USER_PRINCIPALS` | ACLプリンシパルの解決に使用されるグループメンバーシップ |
+| `PROMPT_GROUPS_ACCESS` | プロンプトグループへのアクセスIDセット |
+| `AGENT_LINKED_INSTRUCTIONS` | エージェントにリンクされたプロンプトグループの解決済みインストラクション |
+| `SANDBOX_PREWARM` | 会話ごとのコードサンドボックスのプリウォーム状態 |
+| `GEN_TITLE` | 生成されたタイトル |
+| `TOOLS` | ツールデータ |
+| `MODELS_CONFIG` | モデル設定 |
+| `MODEL_QUERIES` | モデルクエリ |
+| `STARTUP_CONFIG` | 起動設定 |
+| `ENDPOINT_CONFIG` | エンドポイント設定 |
+| `TOKEN_CONFIG` | トークン設定 |
+| `REASONING_CAPABILITIES` | OpenRouterエンドポイント向けのモデルごとの推論努力レベル |
+| `PULL_REQUESTS` | プルリクエストの検索およびGitHubレート制限のクールダウン |
+| `APP_CONFIG` | アプリケーション設定 |
+| `ABORT_KEYS` | 中断キー |
+| `BANS` | BANデータ |
+| `ENCODED_DOMAINS` | エンコード済みドメイン |
+| `AUDIO_RUNS` | 音声処理の実行 |
+| `MESSAGES` | 処理中のメッセージ |
+| `FLOWS` | 処理中のフロー状態 |
+| `PENDING_REQ` | 保留中のリクエスト |
+| `S3_EXPIRY_INTERVAL` | S3の有効期限間隔 |
+| `OPENID_EXCHANGED_TOKENS` | OpenIDの交換済みトークン |
+| `AUTH_USER_DOC` | キャッシュされた認証済みユーザードキュメント |
+| `OPENID_SESSION` | OpenIDセッション |
+| `SAML_SESSION` | SAMLセッション |
+| `ADMIN_OAUTH_EXCHANGE` | 管理パネルのOAuth交換コード |
+| `PASSKEY_CHALLENGE` | 保留中のパスキーセレモニーのチャレンジ |
 
 <Callout type="warn" title="無効なキー">
   無効なキー（例：非推奨の `STATIC_CONFIG`）を使用すると、起動時にエラーが発生します。上記の表にあるキーのみを使用してください。
@@ -253,10 +325,11 @@ FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
 
 本アプリケーションは、設定可能な接続キープアライブを実装しています：
 
-- Ping間隔は `REDIS_PING_INTERVAL` 環境変数によって制御されます。
-- デフォルトの動作: Pingなし（ほとんどのデプロイメントで推奨）
-- 有効にすると、指定された間隔でIoRedisとKeyv Redisの両方のクライアントにpingを送信します。
-- 切断/終了イベント時にping間隔を自動的にクリアします
+- メインクライアントのPINGは `REDIS_PING_INTERVAL` によって制御されており、デフォルトでは無効になっています。
+- 専用のサブスクライバーPINGは `REDIS_SUBSCRIBER_PING_INTERVAL` によって制御され、デフォルトは15秒です。
+- Heartbeatsは `REDIS_PING_TIMEOUT` を使用して、応答のないデッドソケットを検出し、強制的に再接続を行います。
+- TCP keepaliveは、アプリケーションレベルのハートビートとは独立して `REDIS_KEEP_ALIVE` を使用します。
+- 切断またはクローズイベントが発生すると、Heartbeatタイマーはクリアされます。
 
 ### キャッシュ戦略 [#cache-strategy]
 
@@ -264,6 +337,20 @@ FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
 
 - **IoRedis client**: 自動プレフィックス機能を備えた主要なRedis操作
 - **Keyv Redis client**: `cacheFactory.js` におけるプレフィックス処理を伴うストア層の操作
+
+### 高度な接続チューニング [#advanced-connection-tuning]
+
+これらのオプション変数は、接続の動作と一括キャッシュ操作を調整します。ほとんどの環境では、デフォルト値で問題ありません。
+
+| 変数 | デフォルト | 説明 |
+| --- | --- | --- |
+| `REDIS_CONNECT_TIMEOUT` | `10000` | 接続タイムアウト(ミリ秒)。 |
+| `REDIS_RETRY_MAX_ATTEMPTS` | `10` | 再接続を諦めるまでの最大試行回数。`0` を指定すると無期限に再試行します。 |
+| `REDIS_RETRY_MAX_DELAY` | `3000` | 再接続試行の間隔の最大値(ミリ秒)。 |
+| `REDIS_ENABLE_OFFLINE_QUEUE` | `true` | 切断中のコマンドをキューに保持します。`false` に設定すると、コマンドは即座に失敗します。 |
+| `REDIS_SCAN_COUNT` | `1000` | パターンによるキー検索時の `SCAN` 操作に渡す `COUNT` のヒント値。 |
+| `REDIS_DELETE_CHUNK_SIZE` | `1000` | 一括削除時に1バッチで削除するキーの数。 |
+| `MCP_REGISTRY_CACHE_TTL` | `5000` | MCP レジストリのキャッシュを保持する時間(ミリ秒)。インスタンス間の古いデータの残存時間は、この値の最大2倍に達する可能性があります。`0` を指定するとローカルのスナップショットが無効になり、すべての読み取りが Redis に送られます。 |
 
 ### メモリの最適化 [#memory-optimization]
 
@@ -290,7 +377,7 @@ REDIS_CA=/etc/ssl/redis-ca.pem
 REDIS_KEY_PREFIX_VAR=DEPLOYMENT_ID
 REDIS_MAX_LISTENERS=100
 REDIS_PING_INTERVAL=300
-FORCED_IN_MEMORY_CACHE_NAMESPACES=ROLES,MESSAGES
+FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG,ROLES,MESSAGES
 ```
 
 ### クラスター設定 [#cluster-setup]
@@ -305,33 +392,50 @@ REDIS_KEY_PREFIX=librechat-cluster
 
 ## 再開可能なストリーム [#resumable-streams]
 
-Redisは、水平スケーリングされたデプロイメントにおいて[Resumable Streams](/docs/features/resumable_streams)を有効にします。これを有効にすると、AIの応答がサーバーインスタンスをまたいでシームレスに再接続および再開できるようになります。
+[Resumable Streams](/docs/features/resumable_streams) は、進行中の各レスポンスをジョブストアに保持し、クライアントが再接続して途中からの内容を受け取れるようにします。単一の LibreChat インスタンスでは、このストアはメモリ内に保持され、追加の設定は不要です。ロードバランサーの背後に複数のインスタンスがある場合、再接続が、レスポンスを生成していたインスタンスとは別のインスタンスに届くことがあるため、ストアは Redis を通じて共有する必要があります。
 
-**重要:** `USE_REDIS=true` の場合、再開可能なストリームはインスタンス間調整のために自動的にRedisを使用します。これは、ユーザーが異なるサーバーインスタンスに接続する可能性がある水平スケーリングされたデプロイメントにおいて推奨される設定です。
+ストリームは `USE_REDIS=true` の場合、自動的に Redis を使用します。`USE_REDIS_STREAMS` を設定するとこの動作を上書きできます。`false` に設定するとストリームはメモリ内に保持され、キャッシュには引き続き Redis が使用されます。`true` に設定すると、その動作を明示的に指定できます。
 
-**注:** LibreChat インスタンスを単一で実行している場合、再開可能なストリームのための Redis は通常過剰な構成であり、組み込みのインメモリモードで問題なく動作します。Redis が不可欠となるのは、ロードバランサーの背後に複数の LibreChat インスタンスを配置しており、ユーザーの再接続先がストリームを開始したサーバーとは異なるサーバーになる可能性がある場合です。
-
-### 設定 [#configuration]
-
-```bash
-# Redis enabled = resumable streams automatically use Redis
+```bash filename=".env"
 USE_REDIS=true
 REDIS_URI=redis://127.0.0.1:6379
 
-# Optional: explicitly control resumable streams behavior
-# USE_REDIS_STREAMS=true  # Enabled by default when USE_REDIS=true
+# Optional: defaults to the value of USE_REDIS
+# USE_REDIS_STREAMS=true
 ```
 
-### 主な利点（水平スケーリング向け） [#key-benefits-for-horizontal-scaling]
+Redisを使用する場合、ストリームのチャンクはRedis Streamsに書き込まれ、ジョブのメタデータはハッシュに保存され、ライブイベントはPub/Subを経由するため、どのインスタンスでも再接続に対応できます。
 
-- **インスタンス間での継続性**: ユーザーは1つのサーバーで生成を開始し、別のサーバーで再開することができます
-- **ローリングデプロイ**: サーバー再起動後もアクティブなストリームが維持されます
-- **マルチタブ同期**: ロードバランシング環境において、同一の会話が複数のブラウザタブ間で同期されます
-- **接続の回復性**: リクエストを処理するサーバーに関係なく、自動的に再接続を行います。
+ツール承認やユーザーへの質問で一時停止する可能性のあるスケジュール実行のエージェントには、Redis ストリームが必要です。Redis ストリームがない場合、これらの実行は `USE_REDIS_STREAMS=true` の設定を求めるエラーで失敗します。
+
+### Generation Protocol Compatibility [#generation-protocol-compatibility]
+
+現在のLibreChatクライアントは、すべての組み込み生成ストアと自動的に生成プロトコルv2をネゴシエートします。デプロイメント設定は不要です。明示的または保存されたprotocol-v1マーカーを持つ既存の生成は、完了するまで、ステアリング、一時停止/再開、再試行、およびリカバリを通じて、不変のv1動作を維持します。
+
+ローリングアップグレードを行うには、実行中のすべてのAPIおよびworkerイメージにv2互換ブリッジが含まれている必要があります：
+
+- すべてのAPIおよびワーカーイメージは、LibreChat `v0.8.8-rc1` 以降を実行しています。
+- Helm chart `2.0.8` 以降では互換性のあるデフォルトイメージが選択されますが、カスタムイメージで上書きする場合は、上記のイメージ要件を依然として満たす必要があります。
+
+古いリリースからアップグレードする場合は、コールドハンドオフを実行してください。新しいイメージを起動する前に、すべての古いAPIおよびワーカーレプリカを停止します。これにより、v2以前のバイナリと自動v2バイナリがRedis内の生成状態を共有することを防ぎます。
+
+<Callout type="warning" title="ローリングデプロイの安全性">
+  現在のレプリカと同じRedis生成状態に対して、`v0.8.8-rc1` より古いリリースを実行しないでください。その互換性の下限より前にロールバックする場合は、まず現在のレプリカとprotocol-v2の世代がドレイン（排出）されていることを確認してください。
+</Callout>
+
+インメモリ生成ストリームもプロトコルv2を自動的にネゴシエートし、プロセス間で生成状態を共有しません。
+
+### ストリームデルタの結合 (Stream Delta Coalescing) [#stream-delta-coalescing]
+
+`STREAM_DELTA_COALESCE_MS` は、ストリーミングされたデルタを一定時間のウィンドウ単位にまとめて Redis への書き込みを行い、高いトークンレートでのラウンドトリップ数を削減します。デフォルト値は `25`(ミリ秒)です。`0` を指定すると、すべてのデルタを個別に公開します。値の上限は `1000` です。ウィンドウを大きくすると、最大でウィンドウ1つ分の配信遅延が追加され、インスタンスがクラッシュした時点でバッファに残っているデルタは失われます。値は、ストリームのスムージング間隔(`streamRate`、デフォルトは 25 ms)以下に保ってください。個々のチャンクフレームはバッチと並行して引き続き公開されるため、バッチを理解しないサブスクライバーも引き続き動作します。インメモリストリームはこの影響を受けません。
+
+```bash filename=".env"
+STREAM_DELTA_COALESCE_MS=25
+```
 
 ### クラスター設定 [#cluster-configuration]
 
-Redis Clusterのデプロイメントにおいて、LibreChatはストリーム操作が同一のクラスタスロット内に留まるよう、自動的にハッシュタグ付きキーを使用します。
+For Redis Cluster deployments, LibreChat uses hash-tagged keys so that a stream's keys stay in the same cluster slot:
 
 ```bash
 USE_REDIS=true
@@ -340,4 +444,12 @@ USE_REDIS_CLUSTER=true
 REDIS_URI=redis://node1:7001,redis://node2:7002,redis://node3:7003
 ```
 
-この機能の詳細については、[Resumable Streams](/docs/features/resumable_streams) を参照してください。
+### トラブルシューティング [#troubleshooting]
+
+If responses do not resume after a reconnect in a multi-instance deployment, check that every instance has the same `USE_REDIS` and `USE_REDIS_STREAMS` values and can reach Redis, for example with `redis-cli ping` from the LibreChat host.
+
+## MCP Catalog Coordination [#mcp-catalog-coordination]
+
+Redisが有効な場合、LibreChatはレプリカ間でアプリケーションレベルのMCPツールカタログを調整します。起動時のパブリケーション、再接続時の同期、および `notifications/tools/list_changed` の更新には世代およびリビジョンマーカーが使用されるため、古いレプリカが新しいカタログを上書きすることはありません。
+
+Redis Cluster のデプロイでは、スロット対応のカタログキーと更新操作が使用されるため、別途 MCP Redis の設定は必要ありません。動的カタログおよび OAuth の準備状態の動作については、[MCP サーバー設定](/docs/configuration/librechat_yaml/object_structure/mcp_servers#additional-information)を参照してください。
