@@ -20,12 +20,14 @@ import type { ScriptedReply } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
 import chatting from './guides/chatting'
 import gettingStarted from './guides/getting-started'
+import prompts from './guides/prompts'
 import settings from './guides/settings'
 import integrations from './guides/integrations'
 import toolApproval from './guides/tool-approval'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
+  prompts,
   settings,
   integrations,
   'tool-approval': toolApproval,

@@ -7,6 +7,7 @@ pnpm guide-shots getting-started
 pnpm guide-shots settings
 pnpm guide-shots integrations
 pnpm guide-shots tool-approval
+pnpm guide-shots prompts
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -67,6 +68,8 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
    | `OPENAI_REVERSE_PROXY`, `OPENAI_MODELS` | an OpenAI-compatible stub, `gpt-4o-mini`                                       | Answers the first turn with an `update_ticket` call |
 
    `fixtures/tool-approval/` has all three: `librechat.yaml` (replace `${HELPDESK_MCP_SCRIPT}` with the absolute path of `mcp-helpdesk.mjs`, copied into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`), `mcp-helpdesk.mjs`, and `mock-openai.mjs` (`MOCK_PORT=4999 node mock-openai.mjs`, then `OPENAI_REVERSE_PROXY=http://127.0.0.1:4999/v1`).
+
+   The `prompts` target shoots the Prompts panel for the [Prompts](/docs/features/prompts) page. It creates five demo prompts through the API and needs no extra settings.
 
 Then run:
 
