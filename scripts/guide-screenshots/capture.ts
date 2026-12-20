@@ -8,18 +8,30 @@
 import { chromium } from 'playwright'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { DESKTOP, DEVICE_SCALE_FACTOR, MailSink, createShooter, hideDevOverlays } from './lib'
+import {
+  DESKTOP,
+  DEVICE_SCALE_FACTOR,
+  MailSink,
+  ModelStandIn,
+  createShooter,
+  hideDevOverlays,
+} from './lib'
+import type { ScriptedReply } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
+import chatting from './guides/chatting'
 import gettingStarted from './guides/getting-started'
+import prompts from './guides/prompts'
 import settings from './guides/settings'
 import integrations from './guides/integrations'
 import toolApproval from './guides/tool-approval'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
+  prompts,
   settings,
   integrations,
   'tool-approval': toolApproval,
+  chatting,
 }
 
 function env(name: string, fallback?: string): string {
@@ -41,6 +53,7 @@ async function main() {
   const baseURL = env('GUIDE_BASE_URL', 'http://localhost:3080').replace(/\/+$/, '')
   const mongoURI = env('GUIDE_MONGO_URI')
   const smtpPort = Number(env('GUIDE_SMTP_PORT', '2525'))
+  const modelPort = Number(env('GUIDE_MODEL_PORT', '4010'))
 
   const mail = new MailSink()
   await mail.start(smtpPort)
@@ -59,7 +72,12 @@ async function main() {
   await context.addInitScript(hideDevOverlays)
   const page = await context.newPage()
   const { shoot, written } = createShooter(page, guide)
-  const ctx: GuideContext = { page, baseURL, mongoURI, mail, shoot }
+  let model: ModelStandIn | undefined
+  const startModel = async (replies: ScriptedReply[]) => {
+    model = new ModelStandIn(replies)
+    await model.start(modelPort)
+  }
+  const ctx: GuideContext = { page, baseURL, mongoURI, mail, shoot, startModel }
 
   console.log(`Capturing "${guide}" from ${baseURL}`)
   try {
@@ -78,6 +96,7 @@ async function main() {
   } finally {
     await browser.close()
     await mail.stop()
+    await model?.stop()
   }
   console.log(`Wrote ${written.length} images.`)
 }
