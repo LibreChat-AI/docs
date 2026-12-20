@@ -1,6 +1,8 @@
 import { createHmac } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http'
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { resolve } from 'node:path'
@@ -197,6 +199,168 @@ export class MailSink {
       }
     })
     socket.on('error', () => socket.destroy())
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Model stand-in: a minimal OpenAI-compatible chat completions server, so a
+// guide can send messages and get streamed answers without a real API key
+// ---------------------------------------------------------------------------
+
+export interface ScriptedReply {
+  /** Matched against the latest user message. */
+  match: RegExp
+  /** Answers in turn; regenerating moves to the next one. */
+  answers: string[]
+  /** The conversation title the server asks for after the first answer. */
+  title: string
+  /** Delay between streamed words, for a reply slow enough to stop. */
+  wordDelayMs?: number
+}
+
+const FALLBACK_REPLY: ScriptedReply = {
+  match: /[\s\S]*/,
+  answers: ['Happy to help. Could you tell me a little more about what you need?'],
+  title: 'New conversation',
+}
+
+type ChatMessage = { role: string; content: unknown }
+
+function messageText(message: ChatMessage | undefined): string {
+  const content = message?.content
+  if (typeof content === 'string') {
+    return content
+  }
+  if (Array.isArray(content)) {
+    return content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+  }
+  return ''
+}
+
+export class ModelStandIn {
+  private server: HttpServer | undefined
+  private served = new Map<ScriptedReply, number>()
+
+  constructor(private readonly replies: ScriptedReply[]) {}
+
+  async start(port: number): Promise<void> {
+    this.server = createHttpServer((req, res) => {
+      this.handle(req, res).catch(() => res.destroy())
+    })
+    await new Promise<void>((done, fail) => {
+      this.server!.once('error', fail)
+      this.server!.listen(port, '127.0.0.1', done)
+    })
+  }
+
+  async stop(): Promise<void> {
+    this.server?.closeAllConnections()
+    await new Promise<void>((done) => (this.server ? this.server.close(() => done()) : done()))
+  }
+
+  private find(text: string): ScriptedReply {
+    return this.replies.find((reply) => reply.match.test(text)) ?? FALLBACK_REPLY
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let raw = ''
+    for await (const chunk of req) {
+      raw += chunk
+    }
+    if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+      res.writeHead(req.url?.endsWith('/models') ? 200 : 404, {
+        'content-type': 'application/json',
+      })
+      res.end(JSON.stringify({ object: 'list', data: [] }))
+      return
+    }
+    const body = JSON.parse(raw || '{}')
+    const messages: ChatMessage[] = body.messages ?? []
+    const model = String(body.model ?? 'gpt-4o')
+    const all = messages.map(messageText).join('\n')
+
+    // Title requests carry the whole conversation in one prompt.
+    if (/concise.*title|title.*5 words/i.test(all)) {
+      const reply = this.find(all)
+      if (body.tools?.length) {
+        const name = body.tools[0].function?.name ?? 'extract'
+        const args = JSON.stringify({ language: 'English', title: reply.title })
+        return this.complete(res, body.stream, model, '', { name, args })
+      }
+      const content = body.response_format
+        ? JSON.stringify({ language: 'English', title: reply.title })
+        : reply.title
+      return this.complete(res, body.stream, model, content)
+    }
+
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+    const reply = this.find(messageText(lastUser))
+    const count = this.served.get(reply) ?? 0
+    this.served.set(reply, count + 1)
+    const answer = reply.answers[count % reply.answers.length]
+    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs)
+  }
+
+  private async complete(
+    res: ServerResponse,
+    stream: boolean | undefined,
+    model: string,
+    content: string,
+    tool?: { name: string; args: string },
+    wordDelayMs = 25,
+  ): Promise<void> {
+    const id = `chatcmpl-guide-${Date.now()}`
+    const created = Math.floor(Date.now() / 1000)
+    const finish = tool ? 'tool_calls' : 'stop'
+    const toolCalls = tool
+      ? [
+          {
+            index: 0,
+            id: 'call_guide',
+            type: 'function',
+            function: { name: tool.name, arguments: tool.args },
+          },
+        ]
+      : undefined
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id,
+          object: 'chat.completion',
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: tool ? null : content, tool_calls: toolCalls },
+              finish_reason: finish,
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 40, total_tokens: 60 },
+        }),
+      )
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+    const send = (delta: object, finish_reason: string | null = null) =>
+      res.write(
+        `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`,
+      )
+    send({ role: 'assistant', content: '' })
+    if (toolCalls) {
+      send({ tool_calls: toolCalls })
+    }
+    for (const word of content.match(/\S+\s*/g) ?? []) {
+      if (res.destroyed) {
+        return
+      }
+      send({ content: word })
+      await new Promise((r) => setTimeout(r, wordDelayMs))
+    }
+    send({}, finish)
+    res.write('data: [DONE]\n\n')
+    res.end()
   }
 }
 

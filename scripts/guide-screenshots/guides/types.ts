@@ -1,5 +1,5 @@
 import type { Page } from 'playwright'
-import type { MailSink, ShotOptions } from '../lib'
+import type { MailSink, ScriptedReply, ShotOptions } from '../lib'
 
 export interface GuideContext {
   page: Page
@@ -10,6 +10,11 @@ export interface GuideContext {
   mail: MailSink
   /** Saves `<name>-light.webp` and `<name>-dark.webp` for the guide. */
   shoot: (name: string, options?: ShotOptions) => Promise<void>
+  /**
+   * Starts the model stand-in on `GUIDE_MODEL_PORT`, answering with these replies. The server
+   * reaches it through `OPENAI_REVERSE_PROXY` (see the README).
+   */
+  startModel: (replies: ScriptedReply[]) => Promise<void>
 }
 
 export type GuideRunner = (ctx: GuideContext) => Promise<void>
