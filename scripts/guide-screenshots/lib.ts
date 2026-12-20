@@ -231,8 +231,8 @@ export const hideDevOverlays = `document.addEventListener('DOMContentLoaded', ()
 })`
 
 export interface ShotOptions {
-  /** Crop to this element (plus padding) instead of the whole viewport. */
-  clip?: Locator
+  /** Crop to this element, or the box around all of them (plus padding), not the whole viewport. */
+  clip?: Locator | Locator[]
   /** CSS pixels of page around `clip`. */
   padding?: number
   /** Cuts the shot off this many CSS pixels below its top, to drop empty space. */
@@ -255,6 +255,16 @@ async function applyTheme(page: Page, theme: Theme): Promise<void> {
   await page.waitForTimeout(400)
 }
 
+type Box = { x: number; y: number; width: number; height: number }
+
+function unionBox(boxes: Box[]): Box {
+  const x = Math.min(...boxes.map((one) => one.x))
+  const y = Math.min(...boxes.map((one) => one.y))
+  const right = Math.max(...boxes.map((one) => one.x + one.width))
+  const bottom = Math.max(...boxes.map((one) => one.y + one.height))
+  return { x, y, width: right - x, height: bottom - y }
+}
+
 export function createShooter(page: Page, guide: string) {
   mkdirSync(imageDir(guide), { recursive: true })
   const written: string[] = []
@@ -265,10 +275,12 @@ export function createShooter(page: Page, guide: string) {
       await applyTheme(page, theme)
       let png: Buffer
       if (options.clip) {
-        const box = await options.clip.boundingBox()
-        if (!box) {
+        const targets = Array.isArray(options.clip) ? options.clip : [options.clip]
+        const boxes = await Promise.all(targets.map((target) => target.boundingBox()))
+        if (boxes.length === 0 || boxes.some((one) => !one)) {
           throw new Error(`${name}: element to crop to is not visible`)
         }
+        const box = unionBox(boxes as NonNullable<(typeof boxes)[number]>[])
         const viewport = page.viewportSize() ?? DESKTOP
         const x = Math.max(0, box.x - padding)
         const y = Math.max(0, box.y - padding)

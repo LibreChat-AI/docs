@@ -1,0 +1,397 @@
+/**
+ * Integrations: Settings > Integrations, each provider's dialog, and an agent's Slack connection.
+ *
+ * GitHub, GitLab, Linear, Langfuse, Discord and Webhooks are the real screens, served by the
+ * server's own config (see the README). Slack workspaces, personal account links and the
+ * agent's Slack connection need a registered Slack app on a public HTTPS URL, so the browser
+ * answers those few reads with demo data in the shapes LibreChat's own end-to-end tests use.
+ * The Langfuse connection test is answered the same way: the guide run has no Langfuse project.
+ */
+import type { Page, Route } from 'playwright'
+import type { GuideContext } from './types'
+import {
+  blurActive,
+  freshDemoAccount,
+  openSettings,
+  settingsContentHeight,
+  settingsPanel,
+} from './account'
+
+const topDialog = (page: Page) => page.locator('[role="dialog"][data-state="open"]').last()
+
+/** A public-looking origin for every URL the screens print. */
+const PUBLIC_ORIGIN = 'https://chat.example.com'
+const DEMO_SECRET = 'whsec_demo_0000_not_a_real_secret'
+
+const workspace = {
+  workspaceId: 'demo-workspace',
+  appId: 'A0DEMO0001',
+  appName: 'Support Bot',
+  teamId: 'T0DEMO0001',
+  teamName: 'Example Team',
+  botUserId: 'U0DEMO0001',
+  canManageBot: true,
+  status: 'active',
+  revision: 'demo-r1',
+  scopes: [],
+}
+
+const agentNames: Record<string, string> = {
+  agent_demo_support: 'Support agent',
+  agent_demo_research: 'Research agent',
+}
+
+const slackLinks = [
+  {
+    linkId: 'demo-s1',
+    revision: 'demo-s1-r1',
+    scopeType: 'agent',
+    agentId: 'agent_demo_support',
+    actorHandle: 'U0DEMO0002',
+    workspaceName: 'Example Team',
+    state: 'active',
+    expiresAtMs: Date.UTC(2027, 5, 30),
+  },
+  {
+    linkId: 'demo-s2',
+    revision: 'demo-s2-r1',
+    scopeType: 'agent',
+    agentId: 'agent_demo_research',
+    actorHandle: 'U0DEMO0002',
+    workspaceName: 'Example Team',
+    state: 'active',
+    expiresAtMs: Date.UTC(2027, 5, 30),
+  },
+]
+
+const discordLinks = [
+  {
+    linkId: 'demo-d1',
+    revision: 'demo-d1-r1',
+    scopeType: 'channel',
+    workspaceName: 'Example Server',
+    channelName: 'support',
+    state: 'active',
+    expiresAtMs: Date.UTC(2027, 5, 30),
+  },
+]
+
+async function settle(page: Page): Promise<void> {
+  await blurActive(page)
+  await page.mouse.move(1, 1)
+  await page.waitForTimeout(500)
+}
+
+/** Every printed URL and input value names the public demo origin, never the local server. */
+async function publicOrigin(page: Page): Promise<void> {
+  await page.evaluate((origin) => {
+    const local = /https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/g
+    for (const input of Array.from(document.querySelectorAll('input'))) {
+      const value = input.value.replaceAll(local, origin)
+      if (value !== input.value) input.value = value
+    }
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.nodeValue?.replaceAll(local, origin)
+      if (text != null && text !== node.nodeValue) node.nodeValue = text
+    }
+  }, PUBLIC_ORIGIN)
+}
+
+/** Demo answers for the reads that need a real Slack app; `links` turns personal links on. */
+async function routeDemoData(page: Page, state: { links: boolean; agentId?: string }) {
+  await page.route('**/api/channels/workspaces**', (route: Route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/apps')) {
+      return route.fulfill({
+        json: {
+          configured: true,
+          canManage: true,
+          apps: [
+            {
+              appId: workspace.appId,
+              clientId: '1000000000.2000000000',
+              name: 'Support Bot',
+              revision: 'demo-app-r1',
+            },
+          ],
+          setup: {
+            redirectUri: `${PUBLIC_ORIGIN}/api/channels/slack/oauth/callback`,
+            eventsBaseUrl: `${PUBLIC_ORIGIN}/api/channels/slack/events`,
+            interactionsBaseUrl: `${PUBLIC_ORIGIN}/api/channels/slack/interactions`,
+          },
+        },
+      })
+    }
+    if (path.endsWith(`/${workspace.workspaceId}`)) {
+      return route.fulfill({ json: { configured: true, canManage: true, workspace } })
+    }
+    return route.fulfill({ json: { configured: true, canManage: true, workspaces: [workspace] } })
+  })
+
+  await page.route('**/api/channels/links**', (route: Route) => {
+    const url = new URL(route.request().url())
+    const parts = url.pathname.split('/').slice(4)
+    const on = state.links
+    if (parts[0] === 'summary') {
+      const providers = on
+        ? [
+            {
+              provider: 'slack',
+              activeCount: 2,
+              attentionCount: 0,
+              totalCount: 2,
+              status: 'active',
+            },
+            {
+              provider: 'discord',
+              activeCount: 1,
+              attentionCount: 0,
+              totalCount: 1,
+              status: 'active',
+            },
+          ]
+        : []
+      return route.fulfill({ json: { providers } })
+    }
+    if (parts.length === 0) return route.fulfill({ json: [] })
+    const provider = parts[0]
+    const byProvider: Record<string, unknown[]> = { slack: slackLinks, discord: discordLinks }
+    const items = on ? (byProvider[provider] ?? []) : []
+    return route.fulfill({ json: { provider, items, nextCursor: null } })
+  })
+
+  await page.route('**/api/agents/agent_demo_*', (route: Route) => {
+    const id = new URL(route.request().url()).pathname.split('/').pop() ?? ''
+    if (!agentNames[id]) return route.fulfill({ status: 404, json: {} })
+    return route.fulfill({
+      json: { id, name: agentNames[id], provider: 'openAI', model: 'gpt-4o' },
+    })
+  })
+
+  /** Saving verifies the keys with Langfuse; the demo keys are fake, so the browser answers. */
+  let saved: Record<string, unknown> | undefined
+  await page.route('**/api/admin/langfuse/connection', async (route: Route) => {
+    const request = route.request()
+    if (request.method() === 'PUT') {
+      const body = request.postDataJSON() as {
+        enabled: boolean
+        destination: string
+        publicKey: string
+      }
+      saved = {
+        configured: true,
+        enabled: body.enabled,
+        destination: body.destination,
+        publicKey: body.publicKey,
+        secretKeyPreview: 'sk-lf-...-key',
+        updatedAt: new Date().toISOString(),
+      }
+    }
+    const response = await route.fetch({ method: 'GET', postData: undefined })
+    const json = (await response.json()) as Record<string, unknown>
+    return route.fulfill({ response, json: { ...json, ...saved } })
+  })
+  await page.route('**/api/admin/langfuse/connection/test', (route: Route) =>
+    route.fulfill({ json: { success: true } }),
+  )
+}
+
+/** The agent's Slack connection: an active per-user connection on the demo workspace. */
+async function routeAgentChannel(page: Page, agentId: string, userId: string) {
+  const now = Date.now()
+  const channel = {
+    channelId: 'demo-connection-0001',
+    agentId,
+    createdBy: userId,
+    type: 'slack',
+    credentialMode: 'per_user',
+    workspaceId: workspace.workspaceId,
+    status: 'active',
+    revision: 'demo-channel-r1',
+    slack: { teamId: workspace.teamId, appId: workspace.appId },
+    lastMessageAt: new Date(now - 12 * 60 * 1000).toISOString(),
+  }
+  await page.route(`**/api/agents/${agentId}/channels**`, (route: Route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/workspace-routes')) {
+      return route.fulfill({
+        json: url.searchParams.has('target')
+          ? {
+              canReplace: true,
+              occupied: true,
+              assignedToThisChannel: true,
+              revision: 'demo-route',
+            }
+          : { routes: [{ revision: 'demo-route' }] },
+      })
+    }
+    if (url.pathname.endsWith('/channels')) return route.fulfill({ json: [channel] })
+    return route.fulfill({ json: channel })
+  })
+}
+
+async function openRow(page: Page, id: string) {
+  await settingsPanel(page).getByTestId(id).click()
+  await page.waitForTimeout(1500)
+}
+
+async function closeDialog(page: Page) {
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(600)
+}
+
+export default async function integrations(ctx: GuideContext) {
+  const { page, shoot } = ctx
+  const state: { links: boolean } = { links: false }
+  await routeDemoData(page, state)
+  await freshDemoAccount(ctx)
+  await page.setViewportSize({ width: 1280, height: 1100 })
+
+  // The tab, connected and available providers.
+  await openSettings(page, 'Integrations')
+  await page.waitForTimeout(2500)
+  await settle(page)
+  await shoot('integrations-overview', {
+    clip: settingsPanel(page),
+    padding: 0,
+    maxHeight: await settingsContentHeight(page),
+  })
+
+  for (const [id, name] of [
+    ['integration-github', 'integrations-github'],
+    ['integration-gitlab', 'integrations-gitlab'],
+  ] as const) {
+    await openRow(page, id)
+    await settle(page)
+    await shoot(name, { clip: topDialog(page), padding: 0 })
+    await closeDialog(page)
+  }
+
+  // Slack workspaces: the Manage button on the Slack row.
+  const panel = settingsPanel(page)
+  await panel
+    .getByLabel('Slack', { exact: true })
+    .getByRole('button', { name: 'Manage', exact: true })
+    .click()
+  await page.waitForTimeout(1500)
+  await publicOrigin(page)
+  await settle(page)
+  await shoot('integrations-slack', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+
+  // Discord applications.
+  await panel.getByRole('button', { name: 'Manage Discord applications', exact: true }).click()
+  await page.waitForTimeout(1500)
+  await settle(page)
+  await shoot('integrations-discord', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+
+  // Langfuse: saved and tested.
+  await openRow(page, 'integration-langfuse')
+  let dialog = topDialog(page)
+  await dialog.getByTestId('langfuse-destination').click()
+  await page.getByRole('option').first().click()
+  await dialog.locator('#langfuse-public-token').fill('pk-lf-demo-0000-not-a-real-key')
+  await dialog.locator('#langfuse-private-token').fill('sk-lf-demo-0000-not-a-real-key')
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByTestId('langfuse-connection-status').filter({ hasText: 'Connected' }).waitFor()
+  await page.waitForTimeout(5000)
+  await settle(page)
+  await shoot('integrations-langfuse-connected', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+
+  // Webhooks: add one and show the one-time secret.
+  await openRow(page, 'integration-webhook')
+  await settle(page)
+  await page.getByRole('button', { name: 'Add webhook' }).first().click()
+  await page.waitForTimeout(800)
+  dialog = topDialog(page)
+  await dialog.getByRole('textbox').first().fill('Build alerts')
+  await settle(page)
+  await shoot('integrations-webhook-add', { clip: topDialog(page), padding: 0 })
+  await topDialog(page).getByRole('button', { name: 'Add', exact: true }).click()
+  await page.getByText('Signing secret').first().waitFor()
+  await page.waitForTimeout(1000)
+  await publicOrigin(page)
+  await page.evaluate((secret) => {
+    const label = Array.from(document.querySelectorAll('label')).find(
+      (el) => el.textContent?.trim() === 'Signing secret',
+    )
+    const input = label?.htmlFor
+      ? (document.getElementById(label.htmlFor) as HTMLInputElement)
+      : null
+    if (input) input.value = secret
+  }, DEMO_SECRET)
+  await settle(page)
+  await shoot('integrations-webhook-secret', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+  await closeDialog(page)
+
+  // The tab once everything above is connected, with personal links listed.
+  state.links = true
+  await page.reload()
+  await openSettings(page, 'Integrations')
+  await page.waitForTimeout(2500)
+  await settle(page)
+  await shoot('integrations-connected', {
+    clip: settingsPanel(page),
+    padding: 0,
+    maxHeight: await settingsContentHeight(page),
+  })
+  await settingsPanel(page)
+    .getByRole('button', { name: /Slack/ })
+    .filter({ hasText: /Manage|View/ })
+    .first()
+    .click()
+  await page.waitForTimeout(1500)
+  await settle(page)
+  await shoot('integrations-linked-slack', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+  await closeDialog(page)
+
+  // Agent builder > Channels > Slack.
+  const session = await page.evaluate(async () => {
+    const res = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+    return (await res.json()) as { token: string; user: { id?: string; _id?: string } }
+  })
+  const userId = session.user.id ?? session.user._id ?? ''
+  const agent = await page.evaluate(async (token) => {
+    const res = await fetch('/api/agents', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Support agent',
+        description: 'Answers questions from the support channel.',
+        instructions: 'Answer briefly and link to the help center.',
+        provider: 'openAI',
+        model: 'gpt-4o',
+      }),
+    })
+    return (await res.json()) as { id: string }
+  }, session.token)
+  await routeAgentChannel(page, agent.id, userId)
+  await page.goto(`${ctx.baseURL}/c/new`)
+  const builder = page.getByRole('button', { name: 'Agent Builder' })
+  await builder.click()
+  const form = page.getByRole('form', { name: 'Agent configuration form' })
+  await form.waitFor()
+  await form.getByRole('combobox', { name: 'Agent', exact: true }).click()
+  await page.getByRole('option', { name: 'Support agent', exact: true }).click()
+  const manage = form.getByRole('button', { name: 'Manage connection', exact: true })
+  await manage.scrollIntoViewIfNeeded()
+  await page.waitForTimeout(1000)
+  const channels = form
+    .locator('section')
+    .filter({ has: page.getByRole('button', { name: 'Manage connection', exact: true }) })
+    .last()
+  await settle(page)
+  await shoot('agent-channels', { clip: channels, padding: 12 })
+  await manage.click()
+  await page.waitForTimeout(1500)
+  await page.getByRole('button', { name: 'Connection details', exact: true }).hover()
+  await page.getByText('Connection ID').waitFor()
+  await page.waitForTimeout(600)
+  const card = page.locator('[data-radix-popper-content-wrapper]').last()
+  await shoot('agent-channel-details', { clip: [topDialog(page), card], padding: 0 })
+}
