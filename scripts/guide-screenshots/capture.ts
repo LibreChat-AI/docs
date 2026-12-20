@@ -12,10 +12,12 @@ import { DESKTOP, DEVICE_SCALE_FACTOR, MailSink, createShooter, hideDevOverlays 
 import type { GuideContext, GuideRunner } from './guides/types'
 import gettingStarted from './guides/getting-started'
 import settings from './guides/settings'
+import integrations from './guides/integrations'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
   settings,
+  integrations,
 }
 
 function env(name: string, fallback?: string): string {

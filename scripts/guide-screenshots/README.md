@@ -5,6 +5,7 @@ Captures the screenshots for the end-user guides in `content/docs/user_guides/` 
 ```bash
 pnpm guide-shots getting-started
 pnpm guide-shots settings
+pnpm guide-shots integrations
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -45,6 +46,16 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
    | `memory` in `librechat.yaml` | `disabled: false`, any agent | Shows the **Memories** tab           |
 
    A Chromium virtual authenticator answers the passkey prompt, so no security key is needed. The seed makes the demo account a regular user (the first account on a server is an admin), adds saved memories and two archived chats, and lets regular users create Agent API keys. Generated API keys are swapped for an `sk-demo` placeholder before each shot.
+
+   The `integrations` guide keeps the demo account an admin and needs these `librechat.yaml` keys, with obvious placeholder values in the referenced environment variables (no real app is contacted):
+
+   | Key                             | Value                                                                 | Shows                                    |
+   | ------------------------------- | --------------------------------------------------------------------- | ---------------------------------------- |
+   | `endpoints.agents.events`       | `enabled: true`, a `github` app, a `linear` app, all connection kinds | **GitHub**, **Linear** and **Webhooks**  |
+   | `endpoints.agents.pullRequests` | `provider: gitlab` with an `oauth` client                             | **GitLab**                               |
+   | `endpoints.agents.channels`     | `enabled: true`, `slackApp.enabled: true`, `discord.enabled: true`    | **Discord** and the agent's **Channels** |
+
+   Slack workspaces, personal Slack and Discord links, and an agent's Slack connection need a Slack app on a public HTTPS URL, so the browser answers those reads with demo data (the shapes LibreChat's own end-to-end tests use). Langfuse's connection test is answered the same way, since the demo keys are fake. Printed URLs are rewritten to `https://chat.example.com` and the webhook signing secret is swapped for a `whsec_demo` placeholder before each shot.
 
 Then run:
 
