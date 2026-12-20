@@ -1,0 +1,69 @@
+# User guide screenshots
+
+Captures the screenshots for the end-user guides in `content/docs/user_guides/` from a running LibreChat, one command per guide:
+
+```bash
+pnpm guide-shots getting-started
+```
+
+Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
+
+To write a new guide, copy `TEMPLATE.mdx` into `content/docs/user_guides/`, add the page to `meta.json`, and run `pnpm sync:locale-meta`.
+
+## What the run needs
+
+The script drives a real LibreChat in Chromium. It creates a neutral demo account (**Alex Demo**, `alex@example.com`) and seeds a few generic conversations, so point it at a disposable instance, never one with real users.
+
+1. **A LibreChat dev instance** on current `dev`, started the usual way (`lc` in a LibreChat worktree), with these server settings on top of the defaults:
+
+   | Setting                                             | Value                                | Why                                                                  |
+   | --------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------- |
+   | `ALLOW_REGISTRATION`                                | `true`                               | The guide signs up through the UI                                    |
+   | `ALLOW_EMAIL_LOGIN`                                 | `true`                               | Email and password sign-in                                           |
+   | `ALLOW_SOCIAL_LOGIN`                                | `false`                              | Keeps sign-in shots free of provider buttons                         |
+   | `EMAIL_HOST` / `EMAIL_PORT`                         | `127.0.0.1` / `2525`                 | Sends verification and reset mail to the script's built-in mail sink |
+   | `EMAIL_FROM`                                        | `noreply@example.com`                | Required for email to be enabled                                     |
+   | `ENFORCE_TWO_FACTOR_AUTHENTICATION`                 | `true`                               | Shows the two-factor setup screens on first sign-in                  |
+   | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_KEY` | `user_provided`                      | Lists the providers in the model picker without real keys            |
+   | `OPENAI_MODELS`                                     | `gpt-4o,gpt-4o-mini,gpt-4.1`         | Public model names only                                              |
+   | `ANTHROPIC_MODELS`                                  | `claude-sonnet-4-5,claude-haiku-4-5` | Public model names only                                              |
+   | `GOOGLE_MODELS`                                     | `gemini-2.5-flash,gemini-2.5-pro`    | Public model names only                                              |
+
+   No `librechat.yaml` is needed. Leave the account theme on its default (System): the script switches light and dark through the browser's color scheme.
+
+2. **`mongosh`** on `PATH`, for `seed.js`.
+
+3. **Chromium** from `pnpm exec playwright install chromium`, or an installed one passed as `GUIDE_BROWSER_PATH`.
+
+Then run:
+
+```bash
+GUIDE_BASE_URL=<librechat-client-url> \
+GUIDE_MONGO_URI=<mongo-uri-with-db-name> \
+pnpm guide-shots getting-started
+```
+
+| Variable             | Default               | Purpose                                                         |
+| -------------------- | --------------------- | --------------------------------------------------------------- |
+| `GUIDE_BASE_URL`     | LibreChat's default   | The LibreChat client (the Vite port when running a dev server)  |
+| `GUIDE_MONGO_URI`    | required              | The same database the server uses, including the database name  |
+| `GUIDE_SMTP_PORT`    | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
+| `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
+
+Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
+
+## Reviewing a refresh
+
+Look at every image before committing, in both themes. Check that nothing private slipped in: only the demo name and `example.com` addresses, generic conversation titles, public model names, and no hostnames, ports, or paths. The TanStack Query devtools button that a dev build renders is hidden automatically.
+
+The QR code, setup key, and backup codes in the two-factor shots belong to the throwaway demo account and change every run.
+
+## When a run fails
+
+The script writes `screenshot-diagnostics/<guide>-failure.png`, the page HTML, and every email the sink received. Most failures are a renamed button or heading after a UI change: update the selector in `guides/<guide>.ts`. The flow uses visible text and roles where it can, so the selectors read like the steps in the guide.
+
+## Adding a guide
+
+1. Add `guides/<guide>.ts` exporting a function that receives `{ page, baseURL, mongoURI, mail, shoot }`. Call `shoot('<step>')` for a full window, or `shoot('<step>', { clip })` to crop to an element.
+2. Register it in `GUIDES` in `capture.ts`.
+3. Run `pnpm guide-shots <guide>` and reference the images from the page.

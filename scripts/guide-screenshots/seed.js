@@ -1,0 +1,168 @@
+/**
+ * Resets or seeds the guide demo account. Runs under mongosh:
+ *
+ *   mongosh "$GUIDE_MONGO_URI" --eval 'GUIDE_EMAIL="alex@example.com"; ACTION="reset"' seed.js
+ *
+ * ACTION:
+ *   reset   delete the account and everything it owns, so sign-up can run again
+ *   seed    add the demo conversations shown in the interface tour
+ *
+ * Assistant replies are written directly, so no model is called.
+ */
+
+/* global db, GUIDE_EMAIL, ACTION, print, quit */
+
+const SEED_TAG = 'docs-guide-seed'
+
+if (typeof GUIDE_EMAIL === 'undefined' || !GUIDE_EMAIL) {
+  print('ERROR: pass GUIDE_EMAIL')
+  quit(1)
+}
+
+const user = db.users.findOne({ email: GUIDE_EMAIL })
+
+if (ACTION === 'reset') {
+  if (!user) {
+    print('nothing to reset')
+    quit(0)
+  }
+  const id = user._id
+  const userId = String(id)
+  for (const name of ['conversations', 'messages', 'presets', 'files', 'sharedlinks']) {
+    db.getCollection(name).deleteMany({ user: userId })
+  }
+  for (const name of ['sessions', 'tokens', 'balances', 'keys', 'pluginauths']) {
+    db.getCollection(name).deleteMany({
+      $or: [{ user: id }, { userId: id }, { email: GUIDE_EMAIL }],
+    })
+  }
+  db.users.deleteOne({ _id: id })
+  print(`reset ${GUIDE_EMAIL}`)
+  quit(0)
+}
+
+if (ACTION !== 'seed') {
+  print('ERROR: ACTION must be "reset" or "seed"')
+  quit(1)
+}
+if (!user) {
+  print(`ERROR: no user ${GUIDE_EMAIL}`)
+  quit(1)
+}
+
+const userId = String(user._id)
+db.messages.deleteMany({
+  user: userId,
+  conversationId: {
+    $in: db.conversations
+      .find({ user: userId, tags: SEED_TAG }, { conversationId: 1 })
+      .toArray()
+      .map((c) => c.conversationId),
+  },
+})
+db.conversations.deleteMany({ user: userId, tags: SEED_TAG })
+
+const CHATS = [
+  {
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    title: 'Plan a team offsite',
+    user: 'Help me plan a one-day offsite for a team of eight.',
+    assistant:
+      'Here is a simple plan:\n\n1. **Morning:** a short kickoff and a review of the last quarter.\n2. **Midday:** lunch somewhere walkable, then a hands-on workshop.\n3. **Afternoon:** two breakout sessions on next quarter’s goals.\n4. **Wrap-up:** agree on three action items and owners.\n\nWant me to draft the invitation too?',
+  },
+  {
+    endpoint: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    title: 'Summarize meeting notes',
+    user: 'Summarize these notes in three bullet points.',
+    assistant: 'Sure. Paste the notes and I will keep it to three bullets.',
+  },
+  {
+    endpoint: 'google',
+    model: 'gemini-2.5-flash',
+    title: 'Draft a welcome email',
+    user: 'Draft a short welcome email for a new teammate.',
+    assistant: 'Welcome aboard! We are glad you are here...',
+  },
+  {
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    title: 'Explain SQL joins',
+    user: 'Explain inner and left joins with an example.',
+    assistant: 'An inner join keeps only matching rows...',
+  },
+  {
+    endpoint: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    title: 'Weekly meal plan',
+    user: 'Suggest a simple vegetarian meal plan for the week.',
+    assistant: 'Here is a balanced plan for seven days...',
+  },
+  {
+    endpoint: 'google',
+    model: 'gemini-2.5-flash',
+    title: 'Ideas for a blog post',
+    user: 'Give me five blog post ideas about remote work.',
+    assistant: '1. Building rituals across time zones...',
+  },
+]
+
+const now = new Date()
+const HOUR = 60 * 60 * 1000
+const conversations = []
+const messages = []
+
+for (const [index, chat] of CHATS.entries()) {
+  // The first chat is the most recent; the rest step back so the sidebar shows date groups.
+  const at = new Date(now.getTime() - (index === 0 ? 0.1 : index * 20) * HOUR)
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  conversations.push({
+    conversationId,
+    title: chat.title,
+    user: userId,
+    endpoint: chat.endpoint,
+    model: chat.model,
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  messages.push(
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: chat.user,
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: crypto.randomUUID(),
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender: chat.endpoint === 'openAI' ? 'GPT-4o' : 'Assistant',
+      text: chat.assistant,
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      endpoint: chat.endpoint,
+      model: chat.model,
+      createdAt: new Date(at.getTime() + 5000),
+      updatedAt: new Date(at.getTime() + 5000),
+    },
+  )
+}
+
+db.conversations.insertMany(conversations)
+db.messages.insertMany(messages)
+print(`seeded ${conversations.length} conversations`)
+print(`FIRST_CONVERSATION=${conversations[0].conversationId}`)
