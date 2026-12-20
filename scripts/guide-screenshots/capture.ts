@@ -11,9 +11,11 @@ import { resolve } from 'node:path'
 import { DESKTOP, DEVICE_SCALE_FACTOR, MailSink, createShooter, hideDevOverlays } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
 import gettingStarted from './guides/getting-started'
+import settings from './guides/settings'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
+  settings,
 }
 
 function env(name: string, fallback?: string): string {

@@ -7,10 +7,15 @@
  *   reset   delete the account and everything it owns, so sign-up can run again
  *   seed    add the demo conversations shown in the interface tour
  *
+ * Optional with seed:
+ *   ROLE="USER"      set the account's role (the first account on a server is ADMIN)
+ *   EXTRAS="1"       also add saved memories and two archived chats, and let
+ *                    regular users create Agent API keys
+ *
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 
@@ -31,7 +36,16 @@ if (ACTION === 'reset') {
   for (const name of ['conversations', 'messages', 'presets', 'files', 'sharedlinks']) {
     db.getCollection(name).deleteMany({ user: userId })
   }
-  for (const name of ['sessions', 'tokens', 'balances', 'keys', 'pluginauths']) {
+  for (const name of [
+    'sessions',
+    'tokens',
+    'balances',
+    'keys',
+    'pluginauths',
+    'memoryentries',
+    'passkeys',
+    'agentapikeys',
+  ]) {
     db.getCollection(name).deleteMany({
       $or: [{ user: id }, { userId: id }, { email: GUIDE_EMAIL }],
     })
@@ -61,6 +75,11 @@ db.messages.deleteMany({
   },
 })
 db.conversations.deleteMany({ user: userId, tags: SEED_TAG })
+
+if (typeof ROLE !== 'undefined' && ROLE) {
+  db.users.updateOne({ _id: user._id }, { $set: { role: ROLE } })
+}
+const withExtras = typeof EXTRAS !== 'undefined' && EXTRAS === '1'
 
 const CHATS = [
   {
@@ -108,12 +127,32 @@ const CHATS = [
   },
 ]
 
+const ARCHIVED = [
+  {
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    title: 'Trip packing list',
+    user: 'Make a packing list for a three-day hiking trip.',
+    assistant: 'Here is a compact list, grouped by category...',
+  },
+  {
+    endpoint: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    title: 'Book club questions',
+    user: 'Suggest five discussion questions for a book club.',
+    assistant: '1. Which character changed the most, and why?...',
+  },
+]
+
 const now = new Date()
 const HOUR = 60 * 60 * 1000
 const conversations = []
 const messages = []
 
-for (const [index, chat] of CHATS.entries()) {
+const all = withExtras
+  ? [...CHATS, ...ARCHIVED.map((chat) => ({ ...chat, archived: true }))]
+  : CHATS
+for (const [index, chat] of all.entries()) {
   // The first chat is the most recent; the rest step back so the sidebar shows date groups.
   const at = new Date(now.getTime() - (index === 0 ? 0.1 : index * 20) * HOUR)
   const conversationId = crypto.randomUUID()
@@ -127,6 +166,7 @@ for (const [index, chat] of CHATS.entries()) {
     messages: [],
     tags: [SEED_TAG],
     isTemporary: false,
+    isArchived: chat.archived === true,
     createdAt: at,
     updatedAt: at,
   })
@@ -164,5 +204,27 @@ for (const [index, chat] of CHATS.entries()) {
 
 db.conversations.insertMany(conversations)
 db.messages.insertMany(messages)
+if (withExtras) {
+  db.roles.updateOne(
+    { name: 'USER' },
+    { $set: { 'permissions.REMOTE_AGENTS.USE': true, 'permissions.REMOTE_AGENTS.CREATE': true } },
+  )
+  db.memoryentries.deleteMany({ userId: user._id })
+  const MEMORIES = [
+    ['preferences', 'Prefers short answers with bullet points.'],
+    ['work', 'Works as a product designer on a team of eight.'],
+    ['personal', 'Is learning Spanish and practices on weekends.'],
+  ]
+  db.memoryentries.insertMany(
+    MEMORIES.map(([key, value], index) => ({
+      userId: user._id,
+      key,
+      value,
+      tokenCount: 8 + index * 2,
+      updated_at: new Date(now.getTime() - index * 26 * HOUR),
+    })),
+  )
+}
+
 print(`seeded ${conversations.length} conversations`)
 print(`FIRST_CONVERSATION=${conversations[0].conversationId}`)

@@ -4,6 +4,7 @@ Captures the screenshots for the end-user guides in `content/docs/user_guides/` 
 
 ```bash
 pnpm guide-shots getting-started
+pnpm guide-shots settings
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -34,6 +35,16 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
 2. **`mongosh`** on `PATH`, for `seed.js`.
 
 3. **Chromium** from `pnpm exec playwright install chromium`, or an installed one passed as `GUIDE_BROWSER_PATH`.
+
+   The `settings` guide needs a few more server settings, and does not need `ENFORCE_TWO_FACTOR_AUTHENTICATION` (it turns two-factor on from **Account** instead):
+
+   | Setting                      | Value                        | Why                                  |
+   | ---------------------------- | ---------------------------- | ------------------------------------ |
+   | `ALLOW_PASSKEY_LOGIN`        | `true`                       | Shows **Passkeys** under **Account** |
+   | `PASSKEY_ORIGINS`            | the LibreChat client origin  | Lets the browser register a passkey  |
+   | `memory` in `librechat.yaml` | `disabled: false`, any agent | Shows the **Memories** tab           |
+
+   A Chromium virtual authenticator answers the passkey prompt, so no security key is needed. The seed makes the demo account a regular user (the first account on a server is an admin), adds saved memories and two archived chats, and lets regular users create Agent API keys. Generated API keys are swapped for an `sk-demo` placeholder before each shot.
 
 Then run:
 
