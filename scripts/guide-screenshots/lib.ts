@@ -235,6 +235,8 @@ export interface ShotOptions {
   clip?: Locator
   /** CSS pixels of page around `clip`. */
   padding?: number
+  /** Cuts the shot off this many CSS pixels below its top, to drop empty space. */
+  maxHeight?: number
 }
 
 /**
@@ -275,7 +277,11 @@ export function createShooter(page: Page, guide: string) {
             x,
             y,
             width: Math.min(viewport.width - x, box.width + padding * 2),
-            height: Math.min(viewport.height - y, box.height + padding * 2),
+            height: Math.min(
+              viewport.height - y,
+              box.height + padding * 2,
+              options.maxHeight ?? Number.POSITIVE_INFINITY,
+            ),
           },
         })
       } else {
