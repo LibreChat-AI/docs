@@ -13,11 +13,13 @@ import type { GuideContext, GuideRunner } from './guides/types'
 import gettingStarted from './guides/getting-started'
 import settings from './guides/settings'
 import integrations from './guides/integrations'
+import toolApproval from './guides/tool-approval'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
   settings,
   integrations,
+  'tool-approval': toolApproval,
 }
 
 function env(name: string, fallback?: string): string {
