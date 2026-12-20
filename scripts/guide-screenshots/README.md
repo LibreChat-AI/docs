@@ -82,8 +82,24 @@ pnpm guide-shots getting-started
 | `GUIDE_MONGO_URI`    | required              | The same database the server uses, including the database name  |
 | `GUIDE_SMTP_PORT`    | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
 | `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
+| `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
+
+## The `chatting` guide
+
+`pnpm guide-shots chatting` sends real messages, so it needs answers without a real API key. The script starts a small OpenAI-compatible stand-in on `GUIDE_MODEL_PORT` that streams scripted replies and conversation titles. Start the server for this guide with these settings instead of the email and two-factor ones above:
+
+| Setting                                    | Value                              | Why                                                          |
+| ------------------------------------------ | ---------------------------------- | ------------------------------------------------------------ |
+| `ALLOW_REGISTRATION` / `ALLOW_EMAIL_LOGIN` | `true`                             | The guide signs up and signs in through the UI               |
+| `ALLOW_SOCIAL_LOGIN`                       | `false`                            | No provider buttons                                          |
+| `OPENAI_API_KEY`                           | any placeholder, such as `sk-demo` | The stand-in accepts any key                                 |
+| `OPENAI_REVERSE_PROXY`                     | `http://127.0.0.1:4010/v1`         | Sends OpenAI requests to the stand-in                        |
+| `OPENAI_MODELS`                            | `gpt-4o,gpt-4o-mini,gpt-4.1`       | Public model names only; the guide chats with `gpt-4o`       |
+| `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
+
+Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are.
 
 ## Reviewing a refresh
 
