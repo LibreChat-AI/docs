@@ -23,6 +23,7 @@ import gettingStarted from './guides/getting-started'
 import prompts from './guides/prompts'
 import settings from './guides/settings'
 import integrations from './guides/integrations'
+import models from './guides/models'
 import toolApproval from './guides/tool-approval'
 
 const GUIDES: Record<string, GuideRunner> = {
@@ -32,6 +33,7 @@ const GUIDES: Record<string, GuideRunner> = {
   integrations,
   'tool-approval': toolApproval,
   chatting,
+  models,
 }
 
 function env(name: string, fallback?: string): string {
