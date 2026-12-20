@@ -11,12 +11,14 @@ import { resolve } from 'node:path'
 import { DESKTOP, DEVICE_SCALE_FACTOR, MailSink, createShooter, hideDevOverlays } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
 import gettingStarted from './guides/getting-started'
+import prompts from './guides/prompts'
 import settings from './guides/settings'
 import integrations from './guides/integrations'
 import toolApproval from './guides/tool-approval'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
+  prompts,
   settings,
   integrations,
   'tool-approval': toolApproval,
