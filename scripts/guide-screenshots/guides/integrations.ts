@@ -6,6 +6,9 @@
  * agent's Slack connection need a registered Slack app on a public HTTPS URL, so the browser
  * answers those few reads with demo data in the shapes LibreChat's own end-to-end tests use.
  * The Langfuse connection test is answered the same way: the guide run has no Langfuse project.
+ * GitHub sign-in (`integrations.github`) needs an OAuth App on github.com, so the browser also
+ * answers the integrations list with demo GitHub accounts, one of them backing an event
+ * connection, in the shapes LibreChat's own tests use.
  */
 import type { Page, Route } from 'playwright'
 import type { GuideContext } from './types'
@@ -76,6 +79,52 @@ const discordLinks = [
   },
 ]
 
+/** GitHub sign-in through an OAuth App, offering pull requests (once `pulls` is on) and events. */
+const githubProvider = {
+  provider: 'github',
+  host: 'github.com',
+  client: 'oauth_app',
+  features: ['pulls', 'events'],
+}
+
+const githubAccount = (
+  id: string,
+  login: string,
+  options: { status?: string; pullsDefault?: boolean } = {},
+) => ({
+  id,
+  user: 'demo-user',
+  provider: 'github',
+  host: 'github.com',
+  account: { id: `${id}-gh`, login, name: login },
+  client: 'oauth_app',
+  scopes: ['admin:repo_hook', 'admin:org_hook'],
+  features: { pulls: true, events: true, tools: false },
+  defaults: { pulls: options.pullsDefault === true, events: false, tools: false },
+  status: options.status ?? 'active',
+  ...(options.status === 'reconnect' ? { reason: 'invalid_grant' } : {}),
+  missing: {},
+})
+
+const githubAccounts = [
+  githubAccount('demo-gh-1', 'alex-demo', { pullsDefault: true }),
+  githubAccount('demo-gh-2', 'example-org-bot'),
+  githubAccount('demo-gh-3', 'alex-archive', { status: 'reconnect' }),
+]
+
+/** The event connection the first account backs: GitHub events reach agents through it. */
+const backedConnection = {
+  id: 'demo-connection-gh-1',
+  provider: 'github',
+  kind: 'github_token',
+  installation: 'demo-token-1',
+  account: { id: 'demo-gh-1-gh', name: 'alex-demo' },
+  status: 'active',
+  createdBy: 'demo-user',
+  integration: 'demo-gh-1',
+  hooks: [{ target: 'example-org/website', events: ['pull_request', 'push'], status: 'active' }],
+}
+
 async function settle(page: Page): Promise<void> {
   await blurActive(page)
   await page.mouse.move(1, 1)
@@ -99,7 +148,38 @@ async function publicOrigin(page: Page): Promise<void> {
 }
 
 /** Demo answers for the reads that need a real Slack app; `links` turns personal links on. */
-async function routeDemoData(page: Page, state: { links: boolean; agentId?: string }) {
+async function routeDemoData(
+  page: Page,
+  state: { links: boolean; pulls: boolean; github: boolean; agentId?: string },
+) {
+  await page.route(/\/api\/integrations(\?.*)?$/, (route: Route) => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({
+      json: {
+        providers: [
+          {
+            ...githubProvider,
+            features: state.pulls ? githubProvider.features : ['events'],
+          },
+        ],
+        accounts: state.github ? githubAccounts : [],
+      },
+    })
+  })
+
+  await page.route(/\/api\/agents\/events\/setup\/connections(\?.*)?$/, async (route: Route) => {
+    if (route.request().method() !== 'GET' || !state.github) return route.fallback()
+    const response = await route.fetch()
+    const json = (await response.json()) as { connections?: unknown[] }
+    return route.fulfill({
+      response,
+      json: { ...json, connections: [...(json.connections ?? []), backedConnection] },
+    })
+  })
+  await page.route(`**/api/agents/events/setup/connections/${backedConnection.id}/usage`, (route) =>
+    route.fulfill({ json: { subscriptions: 2, watches: 1 } }),
+  )
+
   await page.route('**/api/channels/workspaces**', (route: Route) => {
     const path = new URL(route.request().url()).pathname
     if (path.endsWith('/apps')) {
@@ -243,7 +323,7 @@ async function closeDialog(page: Page) {
 
 export default async function integrations(ctx: GuideContext) {
   const { page, shoot } = ctx
-  const state: { links: boolean } = { links: false }
+  const state = { links: false, pulls: false, github: false }
   await routeDemoData(page, state)
   await freshDemoAccount(ctx)
   await page.setViewportSize({ width: 1280, height: 1100 })
@@ -258,15 +338,39 @@ export default async function integrations(ctx: GuideContext) {
     maxHeight: await settingsContentHeight(page),
   })
 
-  for (const [id, name] of [
-    ['integration-github', 'integrations-github'],
-    ['integration-gitlab', 'integrations-gitlab'],
-  ] as const) {
-    await openRow(page, id)
-    await settle(page)
-    await shoot(name, { clip: topDialog(page), padding: 0 })
-    await closeDialog(page)
-  }
+  // GitLab is the pull request sign-in here, so GitHub offers events only, as the server would.
+  await openRow(page, 'integration-gitlab')
+  await settle(page)
+  await shoot('integrations-gitlab', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+
+  // GitHub sign-in for pull requests and events, before any account is added.
+  state.pulls = true
+  await page.reload()
+  await openSettings(page, 'Integrations')
+  await page.waitForTimeout(2500)
+  await openRow(page, 'integration-github')
+  await settle(page)
+  await shoot('integrations-github', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
+
+  // GitHub accounts: one backing an event connection, one to choose, one to reconnect.
+  state.github = true
+  await page.reload()
+  await openSettings(page, 'Integrations')
+  await page.waitForTimeout(2500)
+  await openRow(page, 'integration-github')
+  await topDialog(page).getByText('@example-org-bot').waitFor()
+  await settle(page)
+  await shoot('integrations-github-accounts', { clip: topDialog(page), padding: 0 })
+  await topDialog(page).getByRole('button', { name: 'Disconnect @alex-demo', exact: true }).click()
+  const confirm = page.getByRole('alertdialog')
+  await confirm.getByText('Event subscriptions that stop').waitFor()
+  await settle(page)
+  await shoot('integrations-github-disconnect', { clip: confirm, padding: 0 })
+  await confirm.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.waitForTimeout(600)
+  await closeDialog(page)
 
   // Slack workspaces: the Manage button on the Slack row.
   const panel = settingsPanel(page)
