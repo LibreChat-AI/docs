@@ -50,6 +50,13 @@ const nonPermanentRedirects = [
   ['/docs/user_guides/artifacts', '/docs/features/artifacts'],
   ['/docs/user_guides/fork', '/docs/features/fork'],
   ['/docs/user_guides/presets', '/docs/user_guides/models#presets'],
+  // The translated Presets pages were folded into the English-only models guide, so
+  // localized links go straight to it (a localized models URL would redirect again
+  // and drop the anchor).
+  [
+    '/:lang(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/user_guides/presets',
+    '/docs/user_guides/models#presets',
+  ],
   ['/docs/configuration/channel_gateway', '/docs/features/agent_channels/deployment'],
   [
     '/docs/configuration/channel_gateway_reference',
