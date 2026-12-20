@@ -65,7 +65,7 @@ async function settle(page: Page, ms = 500): Promise<void> {
   await page.waitForTimeout(ms)
 }
 
-async function signUp(page: Page, baseURL: string): Promise<void> {
+export async function signUp(page: Page, baseURL: string): Promise<void> {
   await page.goto(`${baseURL}/register`)
   await page.getByTestId('name').fill(DEMO_USER.name)
   await page.getByTestId('username').fill(DEMO_USER.username)
@@ -84,7 +84,7 @@ async function signUp(page: Page, baseURL: string): Promise<void> {
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
 }
 
-async function send(page: Page, text: string): Promise<void> {
+export async function send(page: Page, text: string): Promise<void> {
   const input = page.getByTestId('text-input')
   await input.click()
   await input.fill(text)
@@ -92,7 +92,7 @@ async function send(page: Page, text: string): Promise<void> {
 }
 
 /** Waits until the latest reply has finished streaming and shows its actions. */
-async function waitForReply(page: Page): Promise<void> {
+export async function waitForReply(page: Page): Promise<void> {
   await page.getByTestId('copy-response-button').last().waitFor({ timeout: 60_000 })
   await page.waitForTimeout(800)
 }

@@ -8,6 +8,8 @@ pnpm guide-shots settings
 pnpm guide-shots integrations
 pnpm guide-shots tool-approval
 pnpm guide-shots prompts
+pnpm guide-shots chatting
+pnpm guide-shots models
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -103,6 +105,10 @@ Every run starts by deleting the demo account, so it can be repeated. Run it aga
 | `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
 
 Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are.
+
+## The `models` guide
+
+`pnpm guide-shots models` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with one change: add `o4-mini` to `OPENAI_MODELS` (`gpt-4o,gpt-4o-mini,gpt-4.1,o4-mini`), so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API Key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
 
 ## Reviewing a refresh
 

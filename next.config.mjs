@@ -49,6 +49,7 @@ const nonPermanentRedirects = [
   ['/docs/configuration/azure', '/docs/configuration/librechat_yaml/ai_endpoints/azure'],
   ['/docs/user_guides/artifacts', '/docs/features/artifacts'],
   ['/docs/user_guides/fork', '/docs/features/fork'],
+  ['/docs/user_guides/presets', '/docs/user_guides/models#presets'],
   ['/docs/configuration/channel_gateway', '/docs/features/agent_channels/deployment'],
   [
     '/docs/configuration/channel_gateway_reference',
