@@ -144,6 +144,32 @@ export default async function chatting({
   await snapshot(page, 'conversation')
   await shoot('conversation')
 
+  // --- Earlier context reloaded notice -------------------------------------
+  // Mark the generated reply with the server's promptCacheReset metadata, reload
+  // so LibreChat renders the notice, capture it, then clear it before later shots.
+  mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'mark-context-reloaded',
+  })
+  await page.reload()
+  await waitForReply(page)
+  const reloadNotice = page.getByText('Earlier context was reloaded; the next reply may be slower.')
+  await reloadNotice.waitFor({ timeout: 30_000 })
+  const reloadLastTip = page.locator('main ol').last()
+  const reloadToolbar = replyToolbar(page)
+  await settle(page, 300)
+  await snapshot(page, 'context-reloaded')
+  await shoot('context-reloaded', {
+    clip: [reloadLastTip, reloadNotice, reloadToolbar],
+    padding: 24,
+  })
+  mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'clear-context-reloaded',
+  })
+  await page.reload()
+  await waitForReply(page)
+
   // --- Message actions ------------------------------------------------------
   // The latest reply keeps its actions visible, so no hover (and no tooltip) is needed.
   const toolbar = replyToolbar(page)
