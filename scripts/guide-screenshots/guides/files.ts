@@ -107,7 +107,7 @@ async function writeFixtures(): Promise<Fixtures> {
  * Answers LibreChat's RAG API calls, so "Upload for File Search" completes
  * without a vector database. `/embed` confirms the file it was sent.
  */
-async function startRagStandIn(port: number): Promise<Server> {
+export async function startRagStandIn(port: number): Promise<Server> {
   const server = createServer((req, res) => {
     let raw = ''
     req.on('data', (chunk) => (raw += chunk.toString('latin1')))
