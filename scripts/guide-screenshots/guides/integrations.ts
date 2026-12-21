@@ -24,7 +24,7 @@ const topDialog = (page: Page) => page.locator('[role="dialog"][data-state="open
 
 /** A public-looking origin for every URL the screens print. */
 const PUBLIC_ORIGIN = 'https://chat.example.com'
-const DEMO_SECRET = 'whsec_demo_0000_not_a_real_secret'
+const DEMO_SECRET = 'whsec_demo_0000_not_a_real_secret_0123456789abcdef0123456789abcdef'
 
 const workspace = {
   workspaceId: 'demo-workspace',
@@ -399,7 +399,7 @@ export default async function integrations(ctx: GuideContext) {
   await dialog.locator('#langfuse-public-token').fill('pk-lf-demo-0000-not-a-real-key')
   await dialog.locator('#langfuse-private-token').fill('sk-lf-demo-0000-not-a-real-key')
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
-  await page.getByTestId('langfuse-connection-status').filter({ hasText: 'Connected' }).waitFor()
+  await dialog.getByRole('status').filter({ hasText: 'Connected' }).waitFor({ state: 'attached' })
   await page.waitForTimeout(5000)
   await settle(page)
   await shoot('integrations-langfuse-connected', { clip: topDialog(page), padding: 0 })
@@ -425,7 +425,10 @@ export default async function integrations(ctx: GuideContext) {
     const input = label?.htmlFor
       ? (document.getElementById(label.htmlFor) as HTMLInputElement)
       : null
-    if (input) input.value = secret
+    if (input) {
+      input.value = secret
+      input.scrollLeft = 0
+    }
   }, DEMO_SECRET)
   await settle(page)
   await shoot('integrations-webhook-secret', { clip: topDialog(page), padding: 0 })
