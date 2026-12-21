@@ -61,7 +61,7 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
    | `endpoints.agents.pullRequests` | `provider: gitlab` with an `oauth` client                             | **GitLab**                               |
    | `endpoints.agents.channels`     | `enabled: true`, `slackApp.enabled: true`, `discord.enabled: true`    | **Discord** and the agent's **Channels** |
 
-   Slack workspaces, personal Slack and Discord links, and an agent's Slack connection need a Slack app on a public HTTPS URL, so the browser answers those reads with demo data (the shapes LibreChat's own end-to-end tests use). Langfuse's connection test is answered the same way, since the demo keys are fake. GitHub sign-in (`integrations.github`) needs an OAuth App on github.com, so the integrations list is answered with demo GitHub accounts too, one of them backing an event connection; GitHub offers events only while GitLab's dialog is shot, as the server would with `provider: gitlab`, and pull requests after. Printed URLs are rewritten to `https://chat.example.com` and the webhook signing secret is swapped for a `whsec_demo` placeholder before each shot.
+   Slack workspaces (including the workspace status checks, routing table, channel picker, bot access, Edit app, and Add workspace views), personal Slack and Discord links, and an agent's Slack connection need a Slack app on a public HTTPS URL, so the browser answers those reads with demo data (using generic names such as `acme-demo` and `#general`, in the shapes LibreChat's own end-to-end tests use). Langfuse's connection test is answered the same way, since the demo keys are fake. GitHub sign-in (`integrations.github`) needs an OAuth App on github.com, so the integrations list is answered with demo GitHub accounts too, one of them backing an event connection; GitHub offers events only while GitLab's dialog is shot, as the server would with `provider: gitlab`, and pull requests after. Printed URLs are rewritten to `https://chat.example.com` and the webhook signing secret is swapped for a `whsec_demo` placeholder before each shot.
 
    The `tool-approval` shot (used on the [Agents](/docs/features/agents#tool-approval) page) needs an Agent that calls a tool and an approval hook that fails to load. It keeps the demo account an admin, creates a **Support agent** through the API, and sends one message. The server needs:
 
@@ -107,7 +107,7 @@ Every run starts by deleting the demo account, so it can be repeated. Run it aga
 | `OPENAI_MODELS`                            | `gpt-4o,gpt-4o-mini,gpt-4.1`       | Public model names only; the guide chats with `gpt-4o`       |
 | `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
 
-Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are.
+Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are. The run also seeds one generic Slack-origin conversation (`#general` in `acme-demo`) directly in MongoDB to capture the sidebar Slack mark, header chip, and **Open in Slack** button.
 
 ## The `models` guide
 

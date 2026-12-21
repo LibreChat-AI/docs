@@ -238,7 +238,7 @@ export default async function chatting({
   await snapshot(page, 'branches')
   await shoot('branches')
 
-  // --- Chat list and shortcuts ---------------------------------------------
+  // --- Chat list, Slack origin and shortcuts -------------------------------
   await page.getByRole('button', { name: 'Morning routine tips conversation' }).hover()
   await page.getByRole('button', { name: 'Conversation Menu Options' }).first().click()
   await page.getByRole('menu').first().waitFor()
@@ -246,6 +246,22 @@ export default async function chatting({
   await snapshot(page, 'chat-menu')
   await shoot('chat-list')
   await closeMenus(page)
+
+  // Seed one Slack-origin conversation and open it to show the sidebar mark, header chip and Open in Slack.
+  const slackSeed = mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'slack-origin',
+  })
+  const slackConvoId = /SLACK_CONVERSATION=(\S+)/.exec(slackSeed)?.[1]
+  if (!slackConvoId) {
+    throw new Error(`Expected SLACK_CONVERSATION in seed output, got: ${slackSeed}`)
+  }
+  await page.goto(`${baseURL}/c/${slackConvoId}`)
+  await page.getByRole('link', { name: 'Open in Slack', exact: true }).waitFor({ timeout: 30_000 })
+  await page.getByText('Slack · #general', { exact: true }).first().waitFor({ timeout: 30_000 })
+  await settle(page, 1000)
+  await snapshot(page, 'slack-origin')
+  await shoot('slack-origin')
 
   await page.keyboard.press('Control+Shift+/')
   const shortcuts = page.getByRole('dialog').first()
