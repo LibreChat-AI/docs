@@ -54,7 +54,15 @@ if (ACTION === 'reset') {
     .find({ author: id }, { _id: 1 })
     .toArray()
     .map((agent) => agent._id)
-  db.aclentries.deleteMany({ $or: [{ principalId: id }, { resourceId: { $in: agentIds } }] })
+  const promptGroupIds = db.promptgroups
+    .find({ author: id }, { _id: 1 })
+    .toArray()
+    .map((group) => group._id)
+  db.aclentries.deleteMany({
+    $or: [{ principalId: id }, { resourceId: { $in: [...agentIds, ...promptGroupIds] } }],
+  })
+  db.prompts.deleteMany({ $or: [{ author: id }, { groupId: { $in: promptGroupIds } }] })
+  db.promptgroups.deleteMany({ author: id })
   db.agents.deleteMany({ author: id })
   db.actions.deleteMany({ user: id })
   db.users.deleteOne({ _id: id })
