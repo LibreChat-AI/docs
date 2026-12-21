@@ -10,6 +10,7 @@ pnpm guide-shots tool-approval
 pnpm guide-shots prompts
 pnpm guide-shots chatting
 pnpm guide-shots models
+pnpm guide-shots files
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -88,6 +89,7 @@ pnpm guide-shots getting-started
 | `GUIDE_SMTP_PORT`    | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
 | `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
 | `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
+| `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
 
@@ -109,6 +111,17 @@ Leave email unset, so new accounts need no verification, and leave two-factor au
 ## The `models` guide
 
 `pnpm guide-shots models` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with one change: add `o4-mini` to `OPENAI_MODELS` (`gpt-4o,gpt-4o-mini,gpt-4.1,o4-mini`), so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API Key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
+
+## The `files` guide
+
+`pnpm guide-shots files` shoots the attach menu, drag and drop, pasted text, attachment cards, a question about an image, the image viewer, the Session panel, the size limit notice, a file search upload, **Your files** in the attach menu, and the File library with its Sort menu, row actions, Move to Trash dialog and Trash. It uses the same server and model stand-in as the `chatting` guide, plus:
+
+| Setting                                     | Value                   | Why                                                                         |
+| ------------------------------------------- | ----------------------- | --------------------------------------------------------------------------- |
+| `RAG_API_URL`                               | `http://127.0.0.1:4011` | The script answers RAG API calls there, so **Upload for File Search** works |
+| `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml` | A 5 MB limit, so a generated CSV triggers the size limit notice             |
+
+Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
 
 ## Reviewing a refresh
 
