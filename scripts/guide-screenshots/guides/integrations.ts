@@ -31,13 +31,123 @@ const workspace = {
   appId: 'A0DEMO0001',
   appName: 'Support Bot',
   teamId: 'T0DEMO0001',
-  teamName: 'Example Team',
+  teamName: 'acme-demo',
   botUserId: 'U0DEMO0001',
   canManageBot: true,
   status: 'active',
   revision: 'demo-r1',
   scopes: [],
+  lastEventAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
 }
+
+const slackApps = [
+  {
+    appId: workspace.appId,
+    clientId: '1000000000.2000000000',
+    name: 'Support Bot',
+    revision: 'demo-app-r1',
+  },
+  {
+    appId: 'A0DEMO0002',
+    clientId: '1000000000.2000000002',
+    name: 'Ops Bot',
+    revision: 'demo-app-r2',
+  },
+]
+
+const slackManifest = {
+  display_information: { name: 'Support Bot' },
+  features: {
+    bot_user: { display_name: 'support_bot' },
+    app_home: {
+      home_tab_enabled: true,
+      messages_tab_enabled: true,
+      messages_tab_read_only_enabled: false,
+    },
+  },
+  oauth_config: {
+    redirect_urls: [`${PUBLIC_ORIGIN}/api/channels/workspaces/oauth/callback`],
+    scopes: {
+      bot: [
+        'app_mentions:read',
+        'chat:write',
+        'commands',
+        'reactions:read',
+        'reactions:write',
+        'files:read',
+        'files:write',
+        'im:write',
+        'im:history',
+        'channels:history',
+        'groups:history',
+        'users:read',
+        'channels:read',
+        'groups:read',
+        'assistant:write',
+      ],
+    },
+  },
+  settings: {
+    socket_mode_enabled: false,
+    org_deploy_enabled: false,
+    token_rotation_enabled: false,
+  },
+}
+
+const slackManagers = [
+  {
+    id: '000000000000000000000002',
+    name: 'Alex Morgan',
+    email: 'alex.morgan@example.com',
+  },
+]
+
+const slackWorkspaceAgents = [
+  {
+    agentId: 'agent_demo_support',
+    channelId: 'demo-ch-support',
+    name: 'Support agent',
+  },
+  {
+    agentId: 'agent_demo_research',
+    channelId: 'demo-ch-research',
+    name: 'Research agent',
+  },
+]
+
+const slackWorkspaceRoutes = [
+  {
+    channelId: 'demo-ch-support',
+    agentId: 'agent_demo_support',
+    agentName: 'Support agent',
+    revision: 'demo-rt-0',
+  },
+  {
+    externalChannelId: 'C0DEMO0001',
+    channelName: 'general',
+    private: false,
+    channelId: 'demo-ch-support',
+    agentId: 'agent_demo_support',
+    agentName: 'Support agent',
+    revision: 'demo-rt-1',
+  },
+  {
+    externalChannelId: 'C0DEMO0002',
+    channelName: 'engineering',
+    private: true,
+    channelId: 'demo-ch-research',
+    agentId: 'agent_demo_research',
+    agentName: 'Research agent',
+    revision: 'demo-rt-2',
+  },
+]
+
+const slackWorkspaceChannels = [
+  { id: 'C0DEMO0001', name: 'general', private: false, routed: true },
+  { id: 'C0DEMO0002', name: 'engineering', private: true, routed: true },
+  { id: 'C0DEMO0003', name: 'support', private: false, routed: false },
+  { id: 'C0DEMO0004', name: 'incidents', private: true, routed: false },
+]
 
 const agentNames: Record<string, string> = {
   agent_demo_support: 'Support agent',
@@ -51,7 +161,7 @@ const slackLinks = [
     scopeType: 'agent',
     agentId: 'agent_demo_support',
     actorHandle: 'U0DEMO0002',
-    workspaceName: 'Example Team',
+    workspaceName: 'acme-demo',
     state: 'active',
     expiresAtMs: Date.UTC(2027, 5, 30),
   },
@@ -61,7 +171,7 @@ const slackLinks = [
     scopeType: 'agent',
     agentId: 'agent_demo_research',
     actorHandle: 'U0DEMO0002',
-    workspaceName: 'Example Team',
+    workspaceName: 'acme-demo',
     state: 'active',
     expiresAtMs: Date.UTC(2027, 5, 30),
   },
@@ -181,30 +291,53 @@ async function routeDemoData(
   )
 
   await page.route('**/api/channels/workspaces**', (route: Route) => {
-    const path = new URL(route.request().url()).pathname
+    const url = new URL(route.request().url())
+    const path = url.pathname
     if (path.endsWith('/apps')) {
       return route.fulfill({
         json: {
           configured: true,
           canManage: true,
-          apps: [
-            {
-              appId: workspace.appId,
-              clientId: '1000000000.2000000000',
-              name: 'Support Bot',
-              revision: 'demo-app-r1',
-            },
-          ],
+          apps: slackApps,
           setup: {
-            redirectUri: `${PUBLIC_ORIGIN}/api/channels/slack/oauth/callback`,
-            eventsBaseUrl: `${PUBLIC_ORIGIN}/api/channels/slack/events`,
-            interactionsBaseUrl: `${PUBLIC_ORIGIN}/api/channels/slack/interactions`,
+            redirectUri: `${PUBLIC_ORIGIN}/api/channels/workspaces/oauth/callback`,
+            eventsBaseUrl: `${PUBLIC_ORIGIN}/slack/events`,
+            interactionsBaseUrl: `${PUBLIC_ORIGIN}/slack/interactions`,
+            manifest: slackManifest,
           },
         },
       })
     }
+    if (path.endsWith(`/${workspace.workspaceId}/managers/search`)) {
+      const q = (url.searchParams.get('q') ?? '').toLowerCase()
+      return route.fulfill({
+        json: slackManagers.filter(
+          (m) => m.name.toLowerCase().includes(q) || m.email.toLowerCase().includes(q),
+        ),
+      })
+    }
+    if (path.endsWith(`/${workspace.workspaceId}/managers`)) {
+      return route.fulfill({
+        json: { revision: workspace.revision, managers: slackManagers, maxManagers: 50 },
+      })
+    }
+    if (path.endsWith(`/${workspace.workspaceId}/routes`)) {
+      return route.fulfill({
+        json: { routes: slackWorkspaceRoutes, agents: slackWorkspaceAgents },
+      })
+    }
+    if (path.endsWith(`/${workspace.workspaceId}/channels`)) {
+      const q = (url.searchParams.get('q') ?? '').replace(/^#/, '').toLowerCase()
+      return route.fulfill({
+        json: {
+          channels: slackWorkspaceChannels.filter((c) => c.name.includes(q)),
+        },
+      })
+    }
     if (path.endsWith(`/${workspace.workspaceId}`)) {
-      return route.fulfill({ json: { configured: true, canManage: true, workspace } })
+      return route.fulfill({
+        json: { configured: true, canManage: true, workspace, gatewaySeen: true },
+      })
     }
     return route.fulfill({ json: { configured: true, canManage: true, workspaces: [workspace] } })
   })
@@ -372,16 +505,71 @@ export default async function integrations(ctx: GuideContext) {
   await page.waitForTimeout(600)
   await closeDialog(page)
 
-  // Slack workspaces: the Manage button on the Slack row.
+  // Slack workspaces: unified Manage Slack dialog (list, workspace, channel picker, edit app, add).
   const panel = settingsPanel(page)
   await panel
     .getByLabel('Slack', { exact: true })
     .getByRole('button', { name: 'Manage', exact: true })
     .click()
-  await page.waitForTimeout(1500)
+  await topDialog(page).getByRole('button', { name: 'Manage acme-demo', exact: true }).waitFor()
   await publicOrigin(page)
   await settle(page)
   await shoot('integrations-slack', { clip: topDialog(page), padding: 0 })
+
+  // Workspace view: Status checks, Routing table, Bot access, Edit app / Reconnect / Disconnect.
+  await topDialog(page).getByRole('button', { name: 'Manage acme-demo', exact: true }).click()
+  await topDialog(page).getByText('Online', { exact: true }).waitFor()
+  await topDialog(page).getByText('DMs and mentions', { exact: true }).waitFor()
+  await topDialog(page).getByText('Alex Morgan', { exact: true }).waitFor()
+  await settle(page)
+  await shoot('integrations-slack-workspace', { clip: topDialog(page), padding: 0 })
+
+  // Workspace routing table with the searchable channel picker open.
+  await topDialog(page).getByRole('button', { name: 'Add channel', exact: true }).click()
+  const channelSearch = topDialog(page).getByRole('combobox', {
+    name: 'Search channels',
+    exact: true,
+  })
+  await channelSearch.waitFor()
+  await channelSearch.click()
+  const channelList = page.getByRole('listbox')
+  await channelList.getByText('support', { exact: true }).waitFor()
+  await page.mouse.move(1, 1)
+  await page.waitForTimeout(500)
+  await shoot('integrations-slack-routing-picker', {
+    clip: [topDialog(page), channelList],
+    padding: 0,
+  })
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(300)
+  await topDialog(page).getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.waitForTimeout(300)
+
+  // Edit app view: Connection URLs, Credentials, Remove app.
+  await topDialog(page).getByRole('button', { name: 'Edit app', exact: true }).click()
+  await topDialog(page).getByText('Connection URLs', { exact: true }).waitFor()
+  await topDialog(page).getByRole('button', { name: 'Remove app', exact: true }).waitFor()
+  await publicOrigin(page)
+  await settle(page)
+  await shoot('integrations-slack-edit-app', { clip: topDialog(page), padding: 0 })
+
+  // Back to workspace, back to list, then Add workspace and Add Slack app dialog.
+  await topDialog(page).getByRole('button', { name: 'Back', exact: true }).click()
+  await page.waitForTimeout(300)
+  await topDialog(page).getByRole('button', { name: 'Back', exact: true }).click()
+  await page.waitForTimeout(300)
+  await topDialog(page).getByRole('button', { name: 'Add workspace', exact: true }).click()
+  await topDialog(page).getByText('Ops Bot', { exact: true }).waitFor()
+  await settle(page)
+  await shoot('integrations-slack-add', { clip: topDialog(page), padding: 0 })
+
+  await topDialog(page).getByRole('button', { name: 'Add Slack app', exact: true }).click()
+  await topDialog(page)
+    .getByRole('link', { name: /Create in Slack/ })
+    .waitFor()
+  await settle(page)
+  await shoot('integrations-slack-add-app', { clip: topDialog(page), padding: 0 })
+  await closeDialog(page)
   await closeDialog(page)
 
   // Discord applications.

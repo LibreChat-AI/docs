@@ -4,8 +4,9 @@
  *   mongosh "$GUIDE_MONGO_URI" --eval 'GUIDE_EMAIL="alex@example.com"; ACTION="reset"' seed.js
  *
  * ACTION:
- *   reset   delete the account and everything it owns, so sign-up can run again
- *   seed    add the demo conversations shown in the interface tour
+ *   reset         delete the account and everything it owns, so sign-up can run again
+ *   seed          add the demo conversations shown in the interface tour
+ *   slack-origin  add one generic conversation started from a Slack channel (#general)
  *
  * Optional with seed:
  *   ROLE="USER"      set the account's role (the first account on a server is ADMIN)
@@ -62,8 +63,72 @@ if (ACTION === 'reset') {
   quit(0)
 }
 
+if (ACTION === 'slack-origin') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Release checklist for Friday',
+    user: userId,
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    channel: {
+      provider: 'slack',
+      teamId: 'T0DEMO0001',
+      channelId: 'C0DEMO0001',
+      threadTs: '1700000000.000100',
+      name: 'general',
+      url: 'https://acme-demo.slack.com/archives/C0DEMO0001/p1700000000000100',
+    },
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: "Summarize our release checklist for Friday's deploy.",
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: crypto.randomUUID(),
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender: 'GPT-4o',
+      text: 'Here is the release checklist for Friday:\n\n1. **Freeze merges** by 14:00 UTC and verify CI is green.\n2. **Run staging smoke tests** after applying migrations.\n3. **Tag the release** and share the rollout link in `#general`.',
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      endpoint: 'openAI',
+      model: 'gpt-4o',
+      createdAt: new Date(at.getTime() + 5000),
+      updatedAt: new Date(at.getTime() + 5000),
+    },
+  ])
+  print(`SLACK_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
-  print('ERROR: ACTION must be "reset" or "seed"')
+  print('ERROR: ACTION must be "reset", "seed", or "slack-origin"')
   quit(1)
 }
 if (!user) {
