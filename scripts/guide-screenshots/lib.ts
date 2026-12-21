@@ -221,6 +221,8 @@ export interface ScriptedReply {
    * after the tool's result comes from `answers` as usual.
    */
   toolCall?: { name: string; args: Record<string, unknown>; preface?: string }
+  /** Calls several tools in one turn, when each matching tool is offered by the request. */
+  toolCalls?: { name: string; args: Record<string, unknown> }[]
 }
 
 const FALLBACK_REPLY: ScriptedReply = {
@@ -290,7 +292,7 @@ export class ModelStandIn {
       if (body.tools?.length) {
         const name = body.tools[0].function?.name ?? 'extract'
         const args = JSON.stringify({ language: 'English', title: reply.title })
-        return this.complete(res, body.stream, model, '', { name, args })
+        return this.complete(res, body.stream, model, '', [{ name, args }])
       }
       const content = body.response_format
         ? JSON.stringify({ language: 'English', title: reply.title })
@@ -301,14 +303,19 @@ export class ModelStandIn {
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
     const reply = this.find(messageText(lastUser))
     const afterTool = messages[messages.length - 1]?.role === 'tool'
-    if (reply.toolCall && !afterTool) {
+    const requestedTools = reply.toolCalls ?? (reply.toolCall ? [reply.toolCall] : [])
+    if (requestedTools.length > 0 && !afterTool) {
       const offered: string[] = (body.tools ?? []).map(
         (tool: { function?: { name?: string } }) => tool.function?.name ?? '',
       )
-      const name = offered.find((one) => one.includes(reply.toolCall!.name))
-      if (name) {
-        const args = JSON.stringify(reply.toolCall.args)
-        return this.complete(res, body.stream, model, reply.toolCall.preface ?? '', { name, args })
+      const matched = requestedTools
+        .map((requested) => {
+          const name = offered.find((one) => one.includes(requested.name))
+          return name ? { name, args: JSON.stringify(requested.args) } : undefined
+        })
+        .filter((one): one is { name: string; args: string } => one != null)
+      if (matched.length > 0) {
+        return this.complete(res, body.stream, model, reply.toolCall?.preface ?? '', matched)
       }
     }
     const count = this.served.get(reply) ?? 0
@@ -322,21 +329,19 @@ export class ModelStandIn {
     stream: boolean | undefined,
     model: string,
     content: string,
-    tool?: { name: string; args: string },
+    tools?: { name: string; args: string }[],
     wordDelayMs = 25,
   ): Promise<void> {
     const id = `chatcmpl-guide-${Date.now()}`
     const created = Math.floor(Date.now() / 1000)
-    const finish = tool ? 'tool_calls' : 'stop'
-    const toolCalls = tool
-      ? [
-          {
-            index: 0,
-            id: `call_guide_${created}`,
-            type: 'function',
-            function: { name: tool.name, arguments: tool.args },
-          },
-        ]
+    const finish = tools?.length ? 'tool_calls' : 'stop'
+    const toolCalls = tools?.length
+      ? tools.map((tool, index) => ({
+          index,
+          id: `call_guide_${created}_${index}`,
+          type: 'function',
+          function: { name: tool.name, arguments: tool.args },
+        }))
       : undefined
     if (!stream) {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -372,7 +377,9 @@ export class ModelStandIn {
       await new Promise((r) => setTimeout(r, wordDelayMs))
     }
     if (toolCalls) {
-      send({ tool_calls: toolCalls })
+      for (const toolCall of toolCalls) {
+        send({ tool_calls: [toolCall] })
+      }
     }
     send({}, finish)
     res.write('data: [DONE]\n\n')

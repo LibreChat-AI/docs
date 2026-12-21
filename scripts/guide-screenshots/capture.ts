@@ -19,12 +19,15 @@ import {
 import type { ScriptedReply } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
 import agents from './guides/agents'
+import automations from './guides/automations'
 import chatting from './guides/chatting'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
+import projects from './guides/projects'
 import prompts from './guides/prompts'
 import settings from './guides/settings'
 import integrations from './guides/integrations'
+import memories from './guides/memories'
 import models from './guides/models'
 import toolApproval from './guides/tool-approval'
 
@@ -35,9 +38,12 @@ const GUIDES: Record<string, GuideRunner> = {
   integrations,
   'tool-approval': toolApproval,
   chatting,
+  memories,
   models,
   files,
   agents,
+  automations,
+  projects,
 }
 
 function env(name: string, fallback?: string): string {
