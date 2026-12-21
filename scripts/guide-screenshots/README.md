@@ -12,6 +12,8 @@ pnpm guide-shots chatting
 pnpm guide-shots models
 pnpm guide-shots files
 pnpm guide-shots agents
+pnpm guide-shots automations
+pnpm guide-shots projects
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -152,6 +154,11 @@ endpoints:
 ```
 
 `fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
+
+## The `automations` and `projects` targets
+
+- `pnpm guide-shots automations` shoots the [Scheduled Chats](/docs/features/scheduled_chats) screens: the Automations side panel with active and paused schedules and an open **More options** menu, the schedule editor in the side panel, and the time picker popover. Set `interface.schedules: true` in `librechat.yaml` and `SCHEDULES_SINGLE_PROCESS=true` (or `USE_REDIS_STREAMS=true`) in the server environment, with email unset.
+- `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) screens: the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), and the file removal confirmation dialog. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset.
 
 ## Reviewing a refresh
 
