@@ -55,6 +55,8 @@ const slackApps = [
   },
 ]
 
+const commandsBaseUrl = `${PUBLIC_ORIGIN}/slack/commands`
+
 const slackManifest = {
   display_information: { name: 'Support Bot' },
   features: {
@@ -298,11 +300,30 @@ async function routeDemoData(
         json: {
           configured: true,
           canManage: true,
-          apps: slackApps,
+          apps: slackApps.map((app) => ({
+            ...app,
+            manifest: {
+              ...slackManifest,
+              display_information: { name: app.name },
+              features: {
+                ...slackManifest.features,
+                slash_commands: [{ command: '/agent', url: `${commandsBaseUrl}/_/${app.appId}` }],
+                shortcuts: [
+                  { type: 'message', name: 'Ask LibreChat', callback_id: 'librechat_ask' },
+                  {
+                    type: 'message',
+                    name: 'Summarize thread',
+                    callback_id: 'librechat_summarize_thread',
+                  },
+                ],
+              },
+            },
+          })),
           setup: {
             redirectUri: `${PUBLIC_ORIGIN}/api/channels/workspaces/oauth/callback`,
             eventsBaseUrl: `${PUBLIC_ORIGIN}/slack/events`,
             interactionsBaseUrl: `${PUBLIC_ORIGIN}/slack/interactions`,
+            commandsBaseUrl,
             manifest: slackManifest,
           },
         },
@@ -545,9 +566,10 @@ export default async function integrations(ctx: GuideContext) {
   await topDialog(page).getByRole('button', { name: 'Cancel', exact: true }).click()
   await page.waitForTimeout(300)
 
-  // Edit app view: Connection URLs, Credentials, Remove app.
+  // Edit app view: Connection URLs, Manifest, Credentials, Remove app.
   await topDialog(page).getByRole('button', { name: 'Edit app', exact: true }).click()
-  await topDialog(page).getByText('Connection URLs', { exact: true }).waitFor()
+  await topDialog(page).getByRole('button', { name: 'Copy Commands URL', exact: true }).waitFor()
+  await topDialog(page).getByRole('button', { name: 'Copy manifest', exact: true }).waitFor()
   await topDialog(page).getByRole('button', { name: 'Remove app', exact: true }).waitFor()
   await publicOrigin(page)
   await settle(page)
