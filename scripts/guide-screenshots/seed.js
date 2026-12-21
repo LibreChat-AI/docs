@@ -50,6 +50,13 @@ if (ACTION === 'reset') {
       $or: [{ user: id }, { userId: id }, { email: GUIDE_EMAIL }],
     })
   }
+  const agentIds = db.agents
+    .find({ author: id }, { _id: 1 })
+    .toArray()
+    .map((agent) => agent._id)
+  db.aclentries.deleteMany({ $or: [{ principalId: id }, { resourceId: { $in: agentIds } }] })
+  db.agents.deleteMany({ author: id })
+  db.actions.deleteMany({ user: id })
   db.users.deleteOne({ _id: id })
   print(`reset ${GUIDE_EMAIL}`)
   quit(0)
