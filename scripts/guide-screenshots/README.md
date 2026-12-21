@@ -11,6 +11,7 @@ pnpm guide-shots prompts
 pnpm guide-shots chatting
 pnpm guide-shots models
 pnpm guide-shots files
+pnpm guide-shots agents
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -122,6 +123,35 @@ Leave email unset, so new accounts need no verification, and leave two-factor au
 | `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml` | A 5 MB limit, so a generated CSV triggers the size limit notice             |
 
 Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
+
+## The `agents` guide
+
+`pnpm guide-shots agents` shoots the Agent Builder (empty and filled in), Model Parameters, the Tool Library, the Web Search keys dialog, an Action, File Search files, an MCP server's tools and approval modes, Version History, the Share dialog, the agent list with a copy, the Delete Agent dialog, the agent in the model picker, a new chat with the agent, and a tool approval before and after **Always allow**. It uses the same server and model stand-in as the `chatting` guide and the RAG API stand-in of the `files` guide (`RAG_API_URL=http://127.0.0.1:4011`), plus a `librechat.yaml` with one MCP server and tool approval:
+
+```yaml
+version: 1.3.19
+interface:
+  mcpServers:
+    use: true
+    create: true
+mcpServers:
+  travel:
+    title: Travel Tools
+    description: Save itineraries to your trip notes
+    type: stdio
+    command: node
+    args:
+      - /absolute/path/to/mcp-travel.mjs
+endpoints:
+  agents:
+    toolApproval:
+      enabled: true
+      mode: default
+      agentModes: true
+      allowAlways: true
+```
+
+`fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
 
 ## Reviewing a refresh
 

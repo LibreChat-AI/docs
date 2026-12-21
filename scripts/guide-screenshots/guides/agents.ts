@@ -1,0 +1,436 @@
+/**
+ * Agents and the Agent Builder: the builder panel, avatar, model and parameters, the Tool
+ * Library, the Web Search keys dialog, an MCP server's tools and approval mode, an Action,
+ * File Search files, the footer actions (share, duplicate, delete), version history, starting
+ * a chat with the agent, and the approval prompt when the agent calls a tool.
+ *
+ * Uses the `chatting` server and model stand-in, the `files` RAG API stand-in, and a
+ * `librechat.yaml` with a `travel` MCP server (`fixtures/agents/mcp-travel.mjs`) and tool approval
+ * turned on (see the README).
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import type { Locator, Page } from 'playwright'
+import sharp from 'sharp'
+import { DEMO_USER, mongosh } from '../lib'
+import type { ScriptedReply } from '../lib'
+import type { GuideContext } from './types'
+import { SEED_SCRIPT, blurActive } from './account'
+import { signUp, waitForReply } from './chatting'
+import { simplePdf, startRagStandIn } from './files'
+
+const TRIP_PROMPT = 'Plan a 3-day trip to Lisbon and save it to my trip notes.'
+
+const REPLIES: ScriptedReply[] = [
+  {
+    match: /trip to Lisbon/i,
+    title: 'Lisbon weekend plan',
+    toolCall: {
+      name: 'save_itinerary',
+      preface: 'Here is a relaxed plan. I will save it to your trip notes.',
+      args: {
+        destination: 'Lisbon',
+        days: 3,
+        summary: 'Day 1: Alfama and the castle. Day 2: Belém. Day 3: a day trip to Sintra.',
+      },
+    },
+    answers: [
+      'Saved to your trip notes. Here is the plan:\n\n1. **Day 1:** walk through Alfama and watch the sunset from the castle.\n2. **Day 2:** Belém, its tower and a famous custard tart.\n3. **Day 3:** a day trip to the palaces of Sintra.\n\nWant hotel ideas next?',
+    ],
+  },
+]
+
+const INSTRUCTIONS = `You are a friendly travel planner.
+Ask how many days the trip lasts and what the traveler enjoys, then suggest a day-by-day plan.
+Keep each day short and practical.`
+
+/** A small drawn avatar, so the guide ships no third-party image. */
+const AVATAR_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256">
+<rect width="256" height="256" fill="#2f7d6d"/>
+<circle cx="128" cy="128" r="72" fill="#e9f5f1"/>
+<path d="M128 56 a72 72 0 0 1 0 144 M128 56 a36 72 0 0 0 0 144 M128 56 a36 72 0 0 1 0 144 M56 128 h144 M66 92 h124 M66 164 h124" stroke="#2f7d6d" stroke-width="6" fill="none"/>
+</svg>`
+
+const ACTION_SCHEMA = JSON.stringify(
+  {
+    openapi: '3.1.0',
+    info: { title: 'Weather', version: '1.0.0', description: 'Daily weather forecasts' },
+    servers: [{ url: 'https://weather.example.com' }],
+    paths: {
+      '/forecast': {
+        get: {
+          operationId: 'getForecast',
+          summary: 'Get the forecast for a city',
+          parameters: [
+            { name: 'city', in: 'query', required: true, schema: { type: 'string' } },
+            { name: 'days', in: 'query', required: false, schema: { type: 'integer' } },
+          ],
+          responses: { '200': { description: 'The forecast' } },
+        },
+      },
+    },
+  },
+  null,
+  2,
+)
+
+const DIAGNOSTICS = resolve(process.cwd(), 'screenshot-diagnostics')
+
+/** Saves the accessibility tree, to check labels after a UI change (`GUIDE_SNAPSHOTS=1`). */
+async function snapshot(page: Page, name: string): Promise<void> {
+  if (!process.env.GUIDE_SNAPSHOTS) {
+    return
+  }
+  mkdirSync(DIAGNOSTICS, { recursive: true })
+  const tree = await page
+    .locator('body')
+    .ariaSnapshot()
+    .catch(() => '')
+  writeFileSync(resolve(DIAGNOSTICS, `agents-${name}.yml`), tree)
+  await page.screenshot({ path: resolve(DIAGNOSTICS, `agents-${name}.png`) })
+}
+
+async function settle(page: Page, ms = 500): Promise<void> {
+  await page.mouse.move(1, 1)
+  await page.waitForTimeout(ms)
+}
+
+const builder = (page: Page): Locator =>
+  page.getByRole('form', { name: 'Agent configuration form' })
+
+/** Scrolls the builder panel so `target` is in view, then lets it settle. */
+async function reveal(page: Page, target: Locator): Promise<void> {
+  await target.scrollIntoViewIfNeeded()
+  await settle(page, 400)
+}
+
+async function closeDialogs(page: Page): Promise<void> {
+  for (let i = 0; i < 3 && (await page.getByRole('dialog').count()) > 0; i++) {
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(300)
+  }
+}
+
+async function apiToken(page: Page): Promise<string> {
+  return page.evaluate(async () => {
+    const res = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+    return ((await res.json()) as { token: string }).token
+  })
+}
+
+/** Lets the USER role share agents with people and with everyone, as an admin would. */
+async function allowAgentSharing(page: Page): Promise<void> {
+  const token = await apiToken(page)
+  const updates: [string, object][] = [
+    ['people-picker', { VIEW_USERS: true, VIEW_GROUPS: true }],
+    ['agents', { SHARE: true, SHARE_PUBLIC: true }],
+  ]
+  const failed: string[] = []
+  for (const [path, body] of updates) {
+    const status = await page.evaluate(
+      async ({ token, path, body }) =>
+        (
+          await fetch(`/api/roles/USER/${path}`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+        ).status,
+      { token, path, body },
+    )
+    if (status >= 300) failed.push(`${path} ${status}`)
+  }
+  if (failed.length) throw new Error(`updating role permissions failed: ${failed.join(', ')}`)
+}
+
+async function openToolLibrary(page: Page): Promise<Locator> {
+  await builder(page).getByRole('button', { name: 'Add tools' }).click()
+  const library = page.getByRole('dialog', { name: 'Tool Library' })
+  await library.waitFor()
+  await page.waitForTimeout(800)
+  return library
+}
+
+export default async function agents({ page, baseURL, mongoURI, shoot, startModel }: GuideContext) {
+  await startModel(REPLIES)
+  const rag = await startRagStandIn(Number(process.env.GUIDE_RAG_PORT?.trim() || '4011'))
+  const dir = mkdtempSync(join(tmpdir(), 'guide-agents-'))
+  const avatar = join(dir, 'trip-planner.png')
+  await sharp(Buffer.from(AVATAR_SVG)).png().toFile(avatar)
+  const guidebook = join(dir, 'lisbon-guide.pdf')
+  writeFileSync(
+    guidebook,
+    simplePdf([
+      'Lisbon City Guide',
+      'Alfama is the oldest district, best explored on foot.',
+      'Tram 28 climbs to the castle viewpoints.',
+      'Belem has the tower and the monastery.',
+      'Sintra is a short train ride away.',
+    ]),
+  )
+
+  try {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    // The first account on a server is an admin: let regular users share agents, then make the
+    // account a regular user, as most readers are.
+    await allowAgentSharing(page)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1500)
+
+    // --- An empty builder ------------------------------------------------------
+    await page.getByRole('button', { name: 'Agent Builder' }).click()
+    const form = builder(page)
+    await form.getByRole('textbox', { name: 'Agent name' }).waitFor()
+    await settle(page, 800)
+    await snapshot(page, 'builder-new')
+    await shoot('builder-new')
+
+    // --- Profile: avatar, name, description, instructions ---------------------------
+    await form.getByRole('button', { name: 'Upload agent avatar image' }).click()
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('menuitem', { name: 'Upload an image' }).click(),
+    ])
+    await chooser.setFiles(avatar)
+    await page.waitForTimeout(1500)
+    await closeDialogs(page)
+    await form.getByRole('textbox', { name: 'Agent name' }).fill('Trip Planner')
+    await form.getByRole('textbox', { name: 'Agent description' }).fill('Plans trips day by day')
+    await form.getByRole('textbox', { name: 'Instructions' }).fill(INSTRUCTIONS)
+
+    // --- Model and parameters ------------------------------------------------------
+    await form.getByRole('button', { name: /^Model/ }).click()
+    await form.getByRole('button', { name: 'Back to builder' }).waitFor()
+    await form.getByRole('button', { name: /^Model/ }).click()
+    await page
+      .getByRole('option', { name: /^OpenAI/ })
+      .first()
+      .hover()
+    await page.waitForTimeout(600)
+    await snapshot(page, 'model-picker')
+    await page
+      .getByRole('option', { name: /^gpt-4o( |$)/ })
+      .first()
+      .click()
+    await page.waitForTimeout(1200)
+    await blurActive(page)
+    await settle(page, 400)
+    await snapshot(page, 'model-parameters')
+    await shoot('model-parameters')
+    await form.getByRole('button', { name: 'Back to builder' }).click()
+    await page.waitForTimeout(800)
+
+    // --- Conversation starter -------------------------------------------------------
+    const starter = form.getByRole('textbox', { name: 'Conversation Starters' })
+    await starter.fill(TRIP_PROMPT)
+    await starter.press('Enter')
+    await page.waitForTimeout(400)
+
+    // Back to the top of the panel, which scrolled down to the starter.
+    await page.evaluate(() => {
+      for (const el of document.querySelectorAll('form[aria-label="Agent configuration form"] *')) {
+        if (el.scrollTop > 0) el.scrollTop = 0
+      }
+    })
+    await blurActive(page)
+    await settle(page, 600)
+    await snapshot(page, 'builder-filled')
+    await shoot('builder-filled')
+
+    // --- Tool Library -----------------------------------------------------------------
+    // Web Search without a key opens its card with a button for the keys.
+    let library = await openToolLibrary(page)
+    await library.getByRole('button', { name: /^Web Search Native/ }).click()
+    await page.getByRole('button', { name: 'Add Web Search API Keys' }).click()
+    const keys = page
+      .getByRole('dialog')
+      .filter({ has: page.getByRole('button', { name: 'Save' }) })
+      .last()
+    await keys.waitFor()
+    await page.waitForTimeout(600)
+    await blurActive(page)
+    await settle(page, 400)
+    await snapshot(page, 'web-search-keys')
+    await shoot('web-search-keys', { clip: keys, padding: 24 })
+    await closeDialogs(page)
+
+    library = await openToolLibrary(page)
+    await library.getByRole('button', { name: /^File Search Native/ }).click()
+    await page.waitForTimeout(600)
+    await library.getByRole('button', { name: /^Travel Tools/ }).click()
+    await page.waitForTimeout(600)
+    await settle(page, 300)
+    await snapshot(page, 'tool-library')
+    await shoot('tool-library')
+    await closeDialogs(page)
+
+    // --- Create ------------------------------------------------------------------------------
+    await form.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.getByRole('button', { name: 'Select agent' }).waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(2500)
+
+    // --- An Action (needs a saved agent) -------------------------------------------------------
+    library = await openToolLibrary(page)
+    await library.getByRole('button', { name: 'Create new…' }).click()
+    await page.getByRole('menuitem', { name: 'Actions' }).click()
+    const action = page.getByRole('dialog').last()
+    await action.getByText('Authentication', { exact: true }).waitFor()
+    await action.getByRole('textbox').last().fill(ACTION_SCHEMA)
+    await action.getByText('getForecast').waitFor()
+    await action
+      .getByRole('textbox')
+      .last()
+      .evaluate((el) => (el.scrollTop = 0))
+    await blurActive(page)
+    await settle(page, 400)
+    await snapshot(page, 'action-editor')
+    await shoot('action-editor', { clip: action, padding: 24 })
+    await closeDialogs(page)
+
+    // --- Tools on the agent: File Search files and an MCP server's tools ---------------------------
+    const tools = form.getByRole('region', { name: 'Tools' })
+    await reveal(page, tools)
+    await tools
+      .getByRole('listitem')
+      .filter({ hasText: 'File Search' })
+      .getByRole('button', { name: 'Configure' })
+      .click()
+    const fileSearch = page.getByRole('dialog', { name: 'File Search' })
+    const [upload] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      fileSearch.getByRole('button', { name: /^Upload for File Search/ }).click(),
+    ])
+    await upload.setFiles(guidebook)
+    await fileSearch.getByText('lisbon-guide.pdf').first().waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(2500)
+    await blurActive(page)
+    await settle(page, 400)
+    await snapshot(page, 'file-search')
+    await shoot('file-search', { clip: fileSearch, padding: 24 })
+    await closeDialogs(page)
+
+    await tools
+      .getByRole('listitem')
+      .filter({ hasText: 'Travel Tools' })
+      .getByRole('button', { name: 'Configure' })
+      .click()
+    const server = page.getByRole('dialog', { name: 'Travel Tools' })
+    await server.waitFor()
+    await server.getByRole('button', { name: /^Approval mode for all listed tools/ }).click()
+    const modes = page.getByRole('menu', { name: /^Approval mode for all listed tools/ })
+    await modes.waitFor()
+    await page.waitForTimeout(500)
+    await snapshot(page, 'mcp-tools')
+    await shoot('mcp-tools', { clip: [server, modes], padding: 24 })
+    await modes.getByRole('menuitemcheckbox', { name: 'Always ask' }).click()
+    await page.waitForTimeout(500)
+    await closeDialogs(page)
+
+    // --- Save, and the footer -------------------------------------------------------------------------
+    await form.getByRole('button', { name: 'Save', exact: true }).click()
+    await page.waitForTimeout(2500)
+    const footer = form.getByRole('group', { name: 'Agent actions' })
+    await reveal(page, footer)
+    await settle(page, 600)
+    await snapshot(page, 'builder-saved')
+    await shoot('builder-saved')
+
+    // --- Version history ----------------------------------------------------------------------------
+    await form.getByRole('button', { name: 'Version' }).click()
+    await page.getByRole('list', { name: 'Version History' }).waitFor()
+    await settle(page, 600)
+    await snapshot(page, 'version-history')
+    await shoot('version-history')
+    await page.getByRole('button', { name: 'Back to builder' }).click()
+    await page.waitForTimeout(800)
+
+    // --- Share -------------------------------------------------------------------------------------
+    await page.getByRole('button', { name: /^Share Trip Planner/ }).click()
+    const share = page.getByRole('dialog', { name: 'Share Trip Planner' })
+    await share.waitFor()
+    await share.getByRole('switch').first().click()
+    await page.waitForTimeout(600)
+    await blurActive(page)
+    await settle(page, 400)
+    await snapshot(page, 'share')
+    await shoot('share-agent', { clip: share, padding: 24 })
+    await closeDialogs(page)
+
+    // --- Duplicate, then delete the copy --------------------------------------------------------------
+    await page.getByRole('button', { name: 'Duplicate Agent' }).click()
+    await page.getByText('Agent duplicated successfully').first().waitFor()
+    await page.waitForTimeout(2500)
+    const picker = page.getByRole('combobox', { name: 'Agent', exact: true })
+    await reveal(page, picker)
+    await picker.click()
+    const list = page.getByRole('listbox').last()
+    await list.getByRole('option', { name: /^Trip Planner \(/ }).waitFor()
+    await page.waitForTimeout(600)
+    await snapshot(page, 'agent-list')
+    await shoot('agent-list', { clip: [picker, list], padding: 24 })
+    await list.getByRole('option', { name: /^Trip Planner \(/ }).click()
+    await page.waitForTimeout(2000)
+    await page.getByRole('button', { name: 'Delete Agent' }).click()
+    const remove = page.getByRole('dialog', { name: 'Delete Agent' })
+    await remove.waitFor()
+    await page.waitForTimeout(500)
+    await snapshot(page, 'delete')
+    await shoot('delete-agent', { clip: remove, padding: 24 })
+    await remove.getByRole('button', { name: 'Delete', exact: true }).click()
+    await page.waitForTimeout(2500)
+
+    // --- Start a chat with the agent ------------------------------------------------------------------
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1500)
+    const chats = page.getByRole('button', { name: 'Chats', exact: true }).first()
+    if ((await chats.getAttribute('aria-pressed')) !== 'true') {
+      await chats.click()
+      await page.waitForTimeout(800)
+    }
+    await page.getByTestId('model-selector-button').click()
+    await page
+      .getByRole('option', { name: /^My Agents/ })
+      .first()
+      .hover()
+    const mine = page.getByRole('dialog', { name: /^My Agents/ })
+    await mine.getByRole('option', { name: /^Trip Planner/ }).waitFor()
+    await page.waitForTimeout(600)
+    const pickerMenu = page
+      .getByRole('combobox', { name: 'Search models...' })
+      .locator('xpath=ancestor::*[@role="dialog"][1]')
+    await snapshot(page, 'picker')
+    await shoot('picker-agent', {
+      clip: [page.getByTestId('model-selector-button'), pickerMenu, mine],
+      padding: 24,
+    })
+    await mine.getByRole('option', { name: /^Trip Planner/ }).click()
+    await page.waitForTimeout(2000)
+    await settle(page, 600)
+    await snapshot(page, 'agent-chat')
+    await shoot('agent-chat')
+
+    // --- Approve a tool call ------------------------------------------------------------------------------
+    await page.getByText(TRIP_PROMPT).first().click()
+    await page.getByTestId('tool-approval').first().waitFor({ timeout: 60_000 })
+    await page.getByRole('button', { name: 'Always allow' }).click()
+    await page.waitForTimeout(800)
+    await blurActive(page)
+    await settle(page, 600)
+    await snapshot(page, 'tool-approval')
+    await shoot('tool-approval')
+    await page.getByRole('button', { name: 'Continue' }).click()
+    await page.getByText('Saved to your trip notes').waitFor({ timeout: 60_000 })
+    await waitForReply(page)
+    await settle(page, 600)
+    await snapshot(page, 'tool-approved')
+    await shoot('tool-approved')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    await new Promise<void>((done) => rag.close(() => done()))
+  }
+}

@@ -216,6 +216,11 @@ export interface ScriptedReply {
   title: string
   /** Delay between streamed words, for a reply slow enough to stop. */
   wordDelayMs?: number
+  /**
+   * Calls a tool first, when the request offers one whose name contains `name`. The answer
+   * after the tool's result comes from `answers` as usual.
+   */
+  toolCall?: { name: string; args: Record<string, unknown>; preface?: string }
 }
 
 const FALLBACK_REPLY: ScriptedReply = {
@@ -295,6 +300,17 @@ export class ModelStandIn {
 
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
     const reply = this.find(messageText(lastUser))
+    const afterTool = messages[messages.length - 1]?.role === 'tool'
+    if (reply.toolCall && !afterTool) {
+      const offered: string[] = (body.tools ?? []).map(
+        (tool: { function?: { name?: string } }) => tool.function?.name ?? '',
+      )
+      const name = offered.find((one) => one.includes(reply.toolCall!.name))
+      if (name) {
+        const args = JSON.stringify(reply.toolCall.args)
+        return this.complete(res, body.stream, model, reply.toolCall.preface ?? '', { name, args })
+      }
+    }
     const count = this.served.get(reply) ?? 0
     this.served.set(reply, count + 1)
     const answer = reply.answers[count % reply.answers.length]
@@ -316,7 +332,7 @@ export class ModelStandIn {
       ? [
           {
             index: 0,
-            id: 'call_guide',
+            id: `call_guide_${created}`,
             type: 'function',
             function: { name: tool.name, arguments: tool.args },
           },
@@ -333,7 +349,7 @@ export class ModelStandIn {
           choices: [
             {
               index: 0,
-              message: { role: 'assistant', content: tool ? null : content, tool_calls: toolCalls },
+              message: { role: 'assistant', content: content || null, tool_calls: toolCalls },
               finish_reason: finish,
             },
           ],
@@ -348,15 +364,15 @@ export class ModelStandIn {
         `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`,
       )
     send({ role: 'assistant', content: '' })
-    if (toolCalls) {
-      send({ tool_calls: toolCalls })
-    }
     for (const word of content.match(/\S+\s*/g) ?? []) {
       if (res.destroyed) {
         return
       }
       send({ content: word })
       await new Promise((r) => setTimeout(r, wordDelayMs))
+    }
+    if (toolCalls) {
+      send({ tool_calls: toolCalls })
     }
     send({}, finish)
     res.write('data: [DONE]\n\n')

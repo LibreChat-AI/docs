@@ -18,6 +18,7 @@ import {
 } from './lib'
 import type { ScriptedReply } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
+import agents from './guides/agents'
 import chatting from './guides/chatting'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
@@ -36,6 +37,7 @@ const GUIDES: Record<string, GuideRunner> = {
   chatting,
   models,
   files,
+  agents,
 }
 
 function env(name: string, fallback?: string): string {
