@@ -4,9 +4,11 @@
  *   mongosh "$GUIDE_MONGO_URI" --eval 'GUIDE_EMAIL="alex@example.com"; ACTION="reset"' seed.js
  *
  * ACTION:
- *   reset         delete the account and everything it owns, so sign-up can run again
- *   seed          add the demo conversations shown in the interface tour
- *   slack-origin  add one generic conversation started from a Slack channel (#general)
+ *   reset                   delete the account and everything it owns, so sign-up can run again
+ *   seed                    add the demo conversations shown in the interface tour
+ *   slack-origin            add one generic conversation started from a Slack channel (#general)
+ *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
+ *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *
  * Optional with seed:
  *   ROLE="USER"      set the account's role (the first account on a server is ADMIN)
@@ -135,8 +137,33 @@ if (ACTION === 'slack-origin') {
   quit(0)
 }
 
+if (ACTION === 'mark-context-reloaded' || ACTION === 'clear-context-reloaded') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const latest = db.messages
+    .find({ user: String(user._id), isCreatedByUser: false })
+    .sort({ createdAt: -1 })
+    .limit(1)
+    .toArray()[0]
+  if (!latest) {
+    print('ERROR: no assistant message found')
+    quit(1)
+  }
+  const update =
+    ACTION === 'mark-context-reloaded'
+      ? { $set: { 'metadata.promptCacheReset': ['mcp_hidden'] } }
+      : { $unset: { 'metadata.promptCacheReset': '' } }
+  db.messages.updateOne({ _id: latest._id }, update)
+  print(`${ACTION} ${latest.messageId}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
-  print('ERROR: ACTION must be "reset", "seed", or "slack-origin"')
+  print(
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", or "clear-context-reloaded"',
+  )
   quit(1)
 }
 if (!user) {
