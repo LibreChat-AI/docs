@@ -30,6 +30,7 @@ import settings from './guides/settings'
 import sharingAndOrganizing from './guides/sharing-and-organizing'
 import skills from './guides/skills'
 import integrations from './guides/integrations'
+import marketplace, { agentMarketplace } from './guides/marketplace'
 import memories from './guides/memories'
 import models from './guides/models'
 import toolApproval from './guides/tool-approval'
@@ -41,6 +42,8 @@ const GUIDES: Record<string, GuideRunner> = {
   integrations,
   'tool-approval': toolApproval,
   chatting,
+  marketplace,
+  'agent-marketplace': agentMarketplace,
   memories,
   models,
   files,
