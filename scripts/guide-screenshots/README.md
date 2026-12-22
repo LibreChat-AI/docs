@@ -12,6 +12,7 @@ pnpm guide-shots memories
 pnpm guide-shots chatting
 pnpm guide-shots models
 pnpm guide-shots files
+pnpm guide-shots code-and-artifacts
 pnpm guide-shots agents
 pnpm guide-shots automations
 pnpm guide-shots projects
@@ -162,6 +163,7 @@ endpoints:
 
 ## The `automations`, `projects`, `sharing-and-organizing`, and `skills` targets
 
+- `pnpm guide-shots code-and-artifacts` shoots the [Running Code and Artifacts](/docs/user_guides/code_and_artifacts) guide and refreshes the [Code Interpreter](/docs/features/code_interpreter) and [Artifacts](/docs/features/artifacts) pages: the **Run Code** and **Artifacts** switches, an attached CSV, the error after turning **Run Code** off, code block buttons, **Wrap lines**, the Artifacts panel (preview, code, versions, shared chat, diagram export), and both tools on an agent. Uses the `chatting` server and model stand-in with `interface.runCode: true` and shared links on (`ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`). No code runs, so it needs no Code Interpreter service. The React preview loads the Sandpack bundler from the internet.
 - `pnpm guide-shots automations` shoots the [Scheduled Chats](/docs/features/scheduled_chats) screens: the Automations side panel with active and paused schedules and an open **More options** menu, the schedule editor in the side panel, and the time picker popover. Set `interface.schedules: true` in `librechat.yaml` and `SCHEDULES_SINGLE_PROCESS=true` (or `USE_REDIS_STREAMS=true`) in the server environment, with email unset.
 - `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) and [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) project screens: the **New Project** dialog, the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), the file removal confirmation dialog, the **Share** project dialog with people and groups, and the full `/workspace/projects/<id>` workspace with **Shared chats**. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset.
 - `pnpm guide-shots sharing-and-organizing` shoots the [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) guide and refreshes the [Shareable Links](/docs/features/shareable_links) and [Sidebar and Navigation](/docs/features/navigation) screens: the **Chat options** menu with a pinned chat in the sidebar, the **Filter and sort chats** menu with its **Filter** submenu open, the **Add Bookmarks** header menu, the **Bookmarks** side panel, archived chats in the sidebar, the **Share link to chat** dialog, the **Manage Access** dialog, the **Share chat** dialog with **Share with project**, the **Shared chats** table in **Settings > Data controls**, and the read-only shared link view. Uses the `chatting` server and model stand-in with `ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`, and `SHARED_LINKS_SNAPSHOT_FILES=true`. Any localhost share URL is rewritten to `https://chat.example.com/share/demo-launch-plan` before shooting.
