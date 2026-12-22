@@ -16,6 +16,7 @@ pnpm guide-shots agents
 pnpm guide-shots automations
 pnpm guide-shots projects
 pnpm guide-shots sharing-and-organizing
+pnpm guide-shots skills
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -159,11 +160,12 @@ endpoints:
 
 `fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
 
-## The `automations`, `projects`, and `sharing-and-organizing` targets
+## The `automations`, `projects`, `sharing-and-organizing`, and `skills` targets
 
 - `pnpm guide-shots automations` shoots the [Scheduled Chats](/docs/features/scheduled_chats) screens: the Automations side panel with active and paused schedules and an open **More options** menu, the schedule editor in the side panel, and the time picker popover. Set `interface.schedules: true` in `librechat.yaml` and `SCHEDULES_SINGLE_PROCESS=true` (or `USE_REDIS_STREAMS=true`) in the server environment, with email unset.
 - `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) and [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) project screens: the **New Project** dialog, the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), the file removal confirmation dialog, the **Share** project dialog with people and groups, and the full `/workspace/projects/<id>` workspace with **Shared chats**. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset.
 - `pnpm guide-shots sharing-and-organizing` shoots the [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) guide and refreshes the [Shareable Links](/docs/features/shareable_links) and [Sidebar and Navigation](/docs/features/navigation) screens: the **Chat options** menu with a pinned chat in the sidebar, the **Filter and sort chats** menu with its **Filter** submenu open, the **Add Bookmarks** header menu, the **Bookmarks** side panel, archived chats in the sidebar, the **Share link to chat** dialog, the **Manage Access** dialog, the **Share chat** dialog with **Share with project**, the **Shared chats** table in **Settings > Data controls**, and the read-only shared link view. Uses the `chatting` server and model stand-in with `ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`, and `SHARED_LINKS_SNAPSHOT_FILES=true`. Any localhost share URL is rewritten to `https://chat.example.com/share/demo-launch-plan` before shooting.
+- `pnpm guide-shots skills` shoots the [Skills](/docs/features/skills) feature page and the [Agents](/docs/user_guides/agents#add-skills) guide's skills screens: the **Skills** side panel with the **Create Skill** menu open (**New skill**, **Import from file**, **Install from GitHub**) and the **Install from GitHub** dialog filled with a public demo command (`npx skills add vercel-labs/agent-skills@web-design-guidelines`). Uses a standard server with registration enabled, email unset, and default `interface.skills.githubImport` (`true`), with no live GitHub download during capture.
 
 ## Reviewing a refresh
 
