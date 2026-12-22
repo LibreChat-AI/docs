@@ -144,6 +144,16 @@ export default async function chatting({
   await snapshot(page, 'conversation')
   await shoot('conversation')
 
+  const gauge = page.getByRole('button', { name: /^Context window:/ })
+  await gauge.click()
+  const usage = page.getByRole('dialog', { name: 'Context usage' })
+  await usage.getByText('Last response', { exact: true }).waitFor()
+  await usage.getByText('Cost so far', { exact: true }).waitFor()
+  await settle(page)
+  await shoot('context-usage', { clip: [usage, gauge], padding: 20 })
+  await page.keyboard.press('Escape')
+  await usage.waitFor({ state: 'hidden' })
+
   // --- Earlier context reloaded notice -------------------------------------
   // Mark the generated reply with the server's promptCacheReset metadata, reload
   // so LibreChat renders the notice, capture it, then clear it before later shots.
