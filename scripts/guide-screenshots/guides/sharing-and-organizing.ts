@@ -30,7 +30,13 @@ const REPLIES: ScriptedReply[] = [
   },
 ]
 
-const DEMO_SHARE_URL = 'https://chat.example.com/share/demo-launch-plan'
+const DEMO_SHARE_ID = 'demo-launch-plan'
+const DEMO_SHARE_URL = `https://chat.example.com/share/${DEMO_SHARE_ID}`
+/** Exact QRCodeSVG (marginSize=1) paths for DEMO_SHARE_URL so the captured QR code never leaks a local origin or real share ID. */
+const DEMO_QR_VIEWBOX = '0 0 31 31'
+const DEMO_QR_BG_PATH = 'M0,0 h31v31H0z'
+const DEMO_QR_FG_PATH =
+  'M1 1h7v1H1zM9 1h4v1H9zM15 1h1v1H15zM19 1h1v1H19zM23,1 h7v1H23zM1 2h1v1H1zM7 2h1v1H7zM12 2h3v1H12zM17 2h2v1H17zM20 2h1v1H20zM23 2h1v1H23zM29,2 h1v1H29zM1 3h1v1H1zM3 3h3v1H3zM7 3h1v1H7zM10 3h1v1H10zM12 3h1v1H12zM14 3h1v1H14zM16 3h1v1H16zM23 3h1v1H23zM25 3h3v1H25zM29,3 h1v1H29zM1 4h1v1H1zM3 4h3v1H3zM7 4h1v1H7zM11 4h2v1H11zM14 4h1v1H14zM16 4h3v1H16zM21 4h1v1H21zM23 4h1v1H23zM25 4h3v1H25zM29,4 h1v1H29zM1 5h1v1H1zM3 5h3v1H3zM7 5h1v1H7zM11 5h3v1H11zM15 5h1v1H15zM19 5h2v1H19zM23 5h1v1H23zM25 5h3v1H25zM29,5 h1v1H29zM1 6h1v1H1zM7 6h1v1H7zM10 6h1v1H10zM12 6h1v1H12zM18 6h1v1H18zM23 6h1v1H23zM29,6 h1v1H29zM1 7h7v1H1zM9 7h1v1H9zM11 7h1v1H11zM13 7h1v1H13zM15 7h1v1H15zM17 7h1v1H17zM19 7h1v1H19zM21 7h1v1H21zM23,7 h7v1H23zM9 8h2v1H9zM13 8h2v1H13zM16 8h2v1H16zM1 9h2v1H1zM4 9h2v1H4zM7 9h1v1H7zM10 9h1v1H10zM13 9h1v1H13zM15 9h1v1H15zM17 9h3v1H17zM23 9h1v1H23zM29,9 h1v1H29zM2 10h3v1H2zM6 10h1v1H6zM11 10h1v1H11zM16 10h1v1H16zM18 10h4v1H18zM25 10h1v1H25zM27 10h2v1H27zM3 11h1v1H3zM5 11h3v1H5zM9 11h2v1H9zM13 11h1v1H13zM16 11h2v1H16zM23 11h3v1H23zM27 11h1v1H27zM1 12h5v1H1zM8 12h2v1H8zM15 12h1v1H15zM18 12h1v1H18zM21 12h1v1H21zM25 12h2v1H25zM29,12 h1v1H29zM1 13h2v1H1zM4 13h1v1H4zM7 13h1v1H7zM9 13h3v1H9zM13 13h1v1H13zM17 13h1v1H17zM20 13h2v1H20zM23 13h1v1H23zM29,13 h1v1H29zM1 14h1v1H1zM4 14h1v1H4zM6 14h1v1H6zM9 14h1v1H9zM11 14h1v1H11zM13 14h1v1H13zM15 14h3v1H15zM23,14 h7v1H23zM3 15h2v1H3zM6 15h2v1H6zM13 15h1v1H13zM15 15h2v1H15zM18 15h3v1H18zM23 15h3v1H23zM27 15h1v1H27zM29,15 h1v1H29zM1 16h2v1H1zM4 16h1v1H4zM6 16h1v1H6zM8 16h1v1H8zM10 16h1v1H10zM12 16h1v1H12zM15 16h1v1H15zM22 16h2v1H22zM25 16h1v1H25zM27 16h1v1H27zM29,16 h1v1H29zM1 17h2v1H1zM4 17h1v1H4zM6 17h3v1H6zM10 17h1v1H10zM13 17h2v1H13zM16 17h1v1H16zM20 17h2v1H20zM24 17h1v1H24zM26 17h1v1H26zM1 18h1v1H1zM4 18h2v1H4zM8 18h2v1H8zM11 18h1v1H11zM16 18h1v1H16zM19 18h4v1H19zM25 18h1v1H25zM27 18h2v1H27zM1 19h4v1H1zM6 19h2v1H6zM9 19h1v1H9zM12 19h1v1H12zM15 19h8v1H15zM24 19h3v1H24zM29,19 h1v1H29zM1 20h2v1H1zM4 20h3v1H4zM8 20h1v1H8zM13 20h2v1H13zM17 20h1v1H17zM19 20h3v1H19zM26 20h2v1H26zM1 21h2v1H1zM7 21h2v1H7zM10 21h1v1H10zM13 21h1v1H13zM15 21h4v1H15zM20 21h9v1H20zM9 22h1v1H9zM11 22h2v1H11zM14 22h3v1H14zM19 22h3v1H19zM25 22h2v1H25zM1 23h7v1H1zM10 23h1v1H10zM12 23h2v1H12zM15 23h7v1H15zM23 23h1v1H23zM25 23h2v1H25zM1 24h1v1H1zM7 24h1v1H7zM10 24h3v1H10zM16 24h1v1H16zM18 24h1v1H18zM20 24h2v1H20zM25 24h1v1H25zM28 24h1v1H28zM1 25h1v1H1zM3 25h3v1H3zM7 25h1v1H7zM9 25h1v1H9zM11 25h1v1H11zM13 25h1v1H13zM15 25h1v1H15zM17 25h1v1H17zM20 25h7v1H20zM1 26h1v1H1zM3 26h3v1H3zM7 26h1v1H7zM9 26h1v1H9zM12 26h1v1H12zM15 26h2v1H15zM21 26h2v1H21zM29,26 h1v1H29zM1 27h1v1H1zM3 27h3v1H3zM7 27h1v1H7zM11 27h1v1H11zM13 27h4v1H13zM18 27h2v1H18zM21 27h2v1H21zM24 27h2v1H24zM27,27 h3v1H27zM1 28h1v1H1zM7 28h1v1H7zM9 28h1v1H9zM13 28h1v1H13zM19 28h1v1H19zM23 28h2v1H23zM26 28h2v1H26zM29,28 h1v1H29zM1 29h7v1H1zM9 29h4v1H9zM14 29h1v1H14zM16 29h1v1H16zM20 29h2v1H20zM24 29h2v1H24z'
 
 async function settle(page: Page, ms = 400): Promise<void> {
   await page.mouse.move(1, 1)
@@ -51,24 +57,49 @@ async function closeDialogs(page: Page): Promise<void> {
   }
 }
 
-/** Replaces any localhost or private-IP origin in the visible share link field with a public demo URL. */
-async function sanitizeShareUrlInput(dialog: Locator): Promise<void> {
-  await dialog.evaluate((root, demoUrl) => {
-    const inputs = root.querySelectorAll<HTMLInputElement>('input[type="text"], input:not([type])')
-    for (const input of inputs) {
-      if (/\/share\//.test(input.value)) {
-        input.value = demoUrl
-        input.setAttribute('value', demoUrl)
+/** Replaces any localhost or private-IP origin, real share ID, and QR code payload with the public demo URL. */
+async function sanitizeShareUrlInput(dialog: Locator, realShareId?: string): Promise<void> {
+  await dialog.evaluate(
+    (root, { demoUrl, demoId, shareId, qrViewBox, qrBg, qrFg }) => {
+      const inputs = root.querySelectorAll<HTMLInputElement>(
+        'input[type="text"], input:not([type])',
+      )
+      for (const input of inputs) {
+        if (/\/share\//.test(input.value)) {
+          input.value = demoUrl
+          input.setAttribute('value', demoUrl)
+        }
       }
-    }
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-    let node: Node | null
-    while ((node = walker.nextNode())) {
-      if (node.textContent && /https?:\/\/[^/\s]+\/share\/\S+/.test(node.textContent)) {
-        node.textContent = node.textContent.replaceAll(/https?:\/\/[^/\s]+\/share\/\S+/g, demoUrl)
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      let node: Node | null
+      while ((node = walker.nextNode())) {
+        if (!node.textContent) continue
+        if (/https?:\/\/[^/\s]+\/share\/\S+/.test(node.textContent)) {
+          node.textContent = node.textContent.replaceAll(/https?:\/\/[^/\s]+\/share\/\S+/g, demoUrl)
+        }
+        if (shareId && node.textContent.includes(shareId)) {
+          node.textContent = node.textContent.replaceAll(shareId, demoId)
+        }
       }
-    }
-  }, DEMO_SHARE_URL)
+      const qrSvg = root.querySelector<SVGSVGElement>('svg[role="img"]')
+      if (qrSvg) {
+        const paths = qrSvg.querySelectorAll('path')
+        if (paths.length >= 2) {
+          qrSvg.setAttribute('viewBox', qrViewBox)
+          paths[0].setAttribute('d', qrBg)
+          paths[1].setAttribute('d', qrFg)
+        }
+      }
+    },
+    {
+      demoUrl: DEMO_SHARE_URL,
+      demoId: DEMO_SHARE_ID,
+      shareId: realShareId,
+      qrViewBox: DEMO_QR_VIEWBOX,
+      qrBg: DEMO_QR_BG_PATH,
+      qrFg: DEMO_QR_FG_PATH,
+    },
+  )
 }
 
 export default async function sharingAndOrganizing({
@@ -337,7 +368,7 @@ export default async function sharingAndOrganizing({
       scroller.scrollTop = scroller.scrollHeight
     }
   })
-  await sanitizeShareUrlInput(shareDialog)
+  await sanitizeShareUrlInput(shareDialog, shareId)
   await blurActive(page)
   await settle(page, 400)
   await shoot('share-link-dialog', { clip: shareDialog, padding: 24 })
@@ -353,6 +384,7 @@ export default async function sharingAndOrganizing({
   await samAccessOption.waitFor({ timeout: 10_000 })
   await samAccessOption.click()
   await page.waitForTimeout(300)
+  await sanitizeShareUrlInput(accessDialog, shareId)
   await blurActive(page)
   await settle(page, 400)
   await shoot('share-manage-access', { clip: accessDialog, padding: 24 })
