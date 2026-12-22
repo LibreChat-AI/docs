@@ -16,7 +16,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ message: 'Invalid email format' }, { status: 400 })
     }
 
-    const { email } = body as { email: unknown }
+    const { email } = body
 
     if (!email || typeof email !== 'string' || !isValidEmail(email)) {
       return NextResponse.json({ message: 'Invalid email format' }, { status: 400 })
