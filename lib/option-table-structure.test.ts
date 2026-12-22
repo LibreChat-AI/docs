@@ -19,7 +19,7 @@ function structure(source: string): Structure {
     .use(remarkOptionTableStructure)
     .use(remarkStructure)
     .use(() => (_tree, file) => {
-      captured = file.data.structuredData as Structure
+      captured = file.data.structuredData
     })
     .freeze()
   processor.runSync(processor.parse(source), { value: source })
