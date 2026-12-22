@@ -1,0 +1,19 @@
+import React from 'react'
+
+export default function UncensoredLabsIcon({ className, ...props }: React.SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 32 32"
+      className={className}
+      aria-hidden="true"
+      {...props}
+    >
+      <path
+        fill="currentColor"
+        d="M6 4.5L12 10.5V18.5A4 4 0 0 0 20 18.5V18L26 12V18.5A10 10 0 0 1 6 18.5Z"
+      />
+      <path fill="currentColor" d="M20 9.5L26 3.5V9.2L20 15.2Z" />
+    </svg>
+  )
+}
