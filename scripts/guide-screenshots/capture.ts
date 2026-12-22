@@ -21,6 +21,7 @@ import type { GuideContext, GuideRunner } from './guides/types'
 import agents from './guides/agents'
 import automations from './guides/automations'
 import chatting from './guides/chatting'
+import codeAndArtifacts from './guides/code-and-artifacts'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
 import projects from './guides/projects'
@@ -43,6 +44,7 @@ const GUIDES: Record<string, GuideRunner> = {
   memories,
   models,
   files,
+  'code-and-artifacts': codeAndArtifacts,
   agents,
   automations,
   projects,
