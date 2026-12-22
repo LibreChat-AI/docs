@@ -236,7 +236,7 @@ function ImgCompat({ image: _, ...props }: { image?: boolean; [key: string]: any
   // Fumadocs' next/image wrapper. This adds click-to-zoom while correctly
   // handling both src forms — passing a plain <img> here would stringify the
   // static-import object into src="[object Object]".
-  return <ImageZoom {...(props as any)} />
+  return <ImageZoom {...props} />
 }
 
 export const mdxComponents = {

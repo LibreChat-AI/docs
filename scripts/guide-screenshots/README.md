@@ -1,0 +1,184 @@
+# User guide screenshots
+
+Captures the screenshots for the end-user guides in `content/docs/user_guides/` from a running LibreChat, one command per guide:
+
+```bash
+pnpm guide-shots getting-started
+pnpm guide-shots settings
+pnpm guide-shots integrations
+pnpm guide-shots tool-approval
+pnpm guide-shots prompts
+pnpm guide-shots memories
+pnpm guide-shots chatting
+pnpm guide-shots models
+pnpm guide-shots files
+pnpm guide-shots agents
+pnpm guide-shots automations
+pnpm guide-shots projects
+pnpm guide-shots sharing-and-organizing
+pnpm guide-shots skills
+```
+
+Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
+
+To write a new guide, copy `TEMPLATE.mdx` into `content/docs/user_guides/`, add the page to `meta.json`, and run `pnpm sync:locale-meta`.
+
+## What the run needs
+
+The script drives a real LibreChat in Chromium. It creates a neutral demo account (**Alex Demo**, `alex@example.com`) and seeds a few generic conversations, so point it at a disposable instance, never one with real users.
+
+1. **A LibreChat dev instance** on current `dev`, started the usual way (`lc` in a LibreChat worktree), with these server settings on top of the defaults:
+
+   | Setting                                             | Value                                | Why                                                                  |
+   | --------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------- |
+   | `ALLOW_REGISTRATION`                                | `true`                               | The guide signs up through the UI                                    |
+   | `ALLOW_EMAIL_LOGIN`                                 | `true`                               | Email and password sign-in                                           |
+   | `ALLOW_SOCIAL_LOGIN`                                | `false`                              | Keeps sign-in shots free of provider buttons                         |
+   | `EMAIL_HOST` / `EMAIL_PORT`                         | `127.0.0.1` / `2525`                 | Sends verification and reset mail to the script's built-in mail sink |
+   | `EMAIL_FROM`                                        | `noreply@example.com`                | Required for email to be enabled                                     |
+   | `ENFORCE_TWO_FACTOR_AUTHENTICATION`                 | `true`                               | Shows the two-factor setup screens on first sign-in                  |
+   | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_KEY` | `user_provided`                      | Lists the providers in the model picker without real keys            |
+   | `OPENAI_MODELS`                                     | `gpt-4o,gpt-4o-mini,gpt-4.1`         | Public model names only                                              |
+   | `ANTHROPIC_MODELS`                                  | `claude-sonnet-4-5,claude-haiku-4-5` | Public model names only                                              |
+   | `GOOGLE_MODELS`                                     | `gemini-2.5-flash,gemini-2.5-pro`    | Public model names only                                              |
+
+   No `librechat.yaml` is needed. Leave the account theme on its default (System): the script switches light and dark through the browser's color scheme.
+
+2. **`mongosh`** on `PATH`, for `seed.js`.
+
+3. **Chromium** from `pnpm exec playwright install chromium`, or an installed one passed as `GUIDE_BROWSER_PATH`.
+
+   The `settings` guide needs a few more server settings, and does not need `ENFORCE_TWO_FACTOR_AUTHENTICATION` (it turns two-factor on from **Account** instead):
+
+   | Setting                      | Value                        | Why                                  |
+   | ---------------------------- | ---------------------------- | ------------------------------------ |
+   | `ALLOW_PASSKEY_LOGIN`        | `true`                       | Shows **Passkeys** under **Account** |
+   | `PASSKEY_ORIGINS`            | the LibreChat client origin  | Lets the browser register a passkey  |
+   | `memory` in `librechat.yaml` | `disabled: false`, any agent | Shows the **Memories** tab           |
+
+   A Chromium virtual authenticator answers the passkey prompt, so no security key is needed. The seed makes the demo account a regular user (the first account on a server is an admin), adds saved memories and two archived chats, and lets regular users create Agent API keys. Generated API keys are swapped for an `sk-demo` placeholder before each shot.
+
+   The `integrations` guide keeps the demo account an admin and needs these `librechat.yaml` keys, with obvious placeholder values in the referenced environment variables (no real app is contacted):
+
+   | Key                             | Value                                                                 | Shows                                    |
+   | ------------------------------- | --------------------------------------------------------------------- | ---------------------------------------- |
+   | `endpoints.agents.events`       | `enabled: true`, a `github` app, a `linear` app, all connection kinds | **GitHub**, **Linear** and **Webhooks**  |
+   | `endpoints.agents.pullRequests` | `provider: gitlab` with an `oauth` client                             | **GitLab**                               |
+   | `endpoints.agents.channels`     | `enabled: true`, `slackApp.enabled: true`, `discord.enabled: true`    | **Discord** and the agent's **Channels** |
+
+   Slack workspaces (including the workspace status checks, routing table, channel picker, bot access, Edit app, and Add workspace views), personal Slack and Discord links, and an agent's Slack connection need a Slack app on a public HTTPS URL, so the browser answers those reads with demo data (using generic names such as `acme-demo` and `#general`, in the shapes LibreChat's own end-to-end tests use). Langfuse's connection test is answered the same way, since the demo keys are fake. GitHub sign-in (`integrations.github`) needs an OAuth App on github.com, so the integrations list is answered with demo GitHub accounts too, one of them backing an event connection; GitHub offers events only while GitLab's dialog is shot, as the server would with `provider: gitlab`, and pull requests after. Printed URLs are rewritten to `https://chat.example.com` and the webhook signing secret is swapped for a `whsec_demo` placeholder before each shot.
+
+   The `tool-approval` shot (used on the [Agents](/docs/features/agents#tool-approval) page) needs an Agent that calls a tool and an approval hook that fails to load. It keeps the demo account an admin, creates a **Support agent** through the API, and sends one message. The server needs:
+
+   | Setting                                 | Value                                                                          | Why                                                 |
+   | --------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------- |
+   | `mcpServers.helpdesk`                   | a stdio MCP server with one `update_ticket` tool                               | The tool the agent calls                            |
+   | `endpoints.agents.toolApproval`         | `enabled: true`, `allow: ['mcp:helpdesk:*']`, one hook whose module is missing | Only the failed hook asks, so its reason shows      |
+   | `OPENAI_REVERSE_PROXY`, `OPENAI_MODELS` | an OpenAI-compatible stub, `gpt-4o-mini`                                       | Answers the first turn with an `update_ticket` call |
+
+   `fixtures/tool-approval/` has all three: `librechat.yaml` (replace `${HELPDESK_MCP_SCRIPT}` with the absolute path of `mcp-helpdesk.mjs`, copied into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`), `mcp-helpdesk.mjs`, and `mock-openai.mjs` (`MOCK_PORT=4999 node mock-openai.mjs`, then `OPENAI_REVERSE_PROXY=http://127.0.0.1:4999/v1`).
+
+   The `prompts` target shoots the [Prompts](/docs/user_guides/prompts) guide and the Prompts feature page: the empty Prompts panel, the New prompt dialog with variables, category and command shortcut, the populated Prompts panel, the `/` menu in the composer, the variable fill-in dialog, a sent prompt and reply, Auto-send turned off, the Preview dialog, Edit prompt, Version history with Deploy, the Share dialog, and the Delete Prompt dialog. It uses the same server and model stand-in as the `chatting` guide and needs no search service. It enables prompt sharing for regular users while the demo account is still an admin, then switches the account to a regular user.
+
+   The `memories` target shoots the [Memories](/docs/user_guides/memories) guide and the User Memory feature page: the empty **Memories** tab in Settings, the **Memory** option in the composer's **+** menu, saving two memories in chat with the expanded action step and saved value, **Create Memory**, the populated **Memories** tab with its **Usage** bar, **Edit Memory**, **Delete Memory**, and **Reference saved memories** switched off. It uses the same server and model stand-in as the `chatting` guide with a `memory` block in `librechat.yaml` (`disabled: false`, `tokenLimit: 2000`, `personalize: true`), switches the demo account to a regular user, and needs no search service.
+
+Then run:
+
+```bash
+GUIDE_BASE_URL=<librechat-client-url> \
+GUIDE_MONGO_URI=<mongo-uri-with-db-name> \
+pnpm guide-shots getting-started
+```
+
+| Variable             | Default               | Purpose                                                         |
+| -------------------- | --------------------- | --------------------------------------------------------------- |
+| `GUIDE_BASE_URL`     | LibreChat's default   | The LibreChat client (the Vite port when running a dev server)  |
+| `GUIDE_MONGO_URI`    | required              | The same database the server uses, including the database name  |
+| `GUIDE_SMTP_PORT`    | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
+| `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
+| `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
+| `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
+
+Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
+
+## The `chatting` guide
+
+`pnpm guide-shots chatting` sends real messages, so it needs answers without a real API key. The script starts a small OpenAI-compatible stand-in on `GUIDE_MODEL_PORT` that streams scripted replies and conversation titles. Start the server for this guide with these settings instead of the email and two-factor ones above:
+
+| Setting                                    | Value                              | Why                                                          |
+| ------------------------------------------ | ---------------------------------- | ------------------------------------------------------------ |
+| `ALLOW_REGISTRATION` / `ALLOW_EMAIL_LOGIN` | `true`                             | The guide signs up and signs in through the UI               |
+| `ALLOW_SOCIAL_LOGIN`                       | `false`                            | No provider buttons                                          |
+| `OPENAI_API_KEY`                           | any placeholder, such as `sk-demo` | The stand-in accepts any key                                 |
+| `OPENAI_REVERSE_PROXY`                     | `http://127.0.0.1:4010/v1`         | Sends OpenAI requests to the stand-in                        |
+| `OPENAI_MODELS`                            | `gpt-4o,gpt-4o-mini,gpt-4.1`       | Public model names only; the guide chats with `gpt-4o`       |
+| `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
+
+Set `interface.contextCost: true` in `librechat.yaml` so the context popover shows **Last response** and **Cost so far**. Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are. The run also seeds one generic Slack-origin conversation (`#general` in `acme-demo`) directly in MongoDB to capture the sidebar Slack mark, header chip, and **Open in Slack** button.
+
+## The `models` guide
+
+`pnpm guide-shots models` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with one change: add `o4-mini` to `OPENAI_MODELS` (`gpt-4o,gpt-4o-mini,gpt-4.1,o4-mini`), so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API Key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
+
+## The `files` guide
+
+`pnpm guide-shots files` shoots the attach menu, drag and drop, pasted text, attachment cards, a question about an image, the image viewer, the Session panel, the size limit notice, a file search upload, **Your files** in the attach menu, and the File library with its Sort menu, row actions, Move to Trash dialog and Trash. It uses the same server and model stand-in as the `chatting` guide, plus:
+
+| Setting                                     | Value                   | Why                                                                         |
+| ------------------------------------------- | ----------------------- | --------------------------------------------------------------------------- |
+| `RAG_API_URL`                               | `http://127.0.0.1:4011` | The script answers RAG API calls there, so **Upload for File Search** works |
+| `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml` | A 5 MB limit, so a generated CSV triggers the size limit notice             |
+
+Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
+
+## The `agents` guide
+
+`pnpm guide-shots agents` shoots the Agent Builder (empty and filled in), Model Parameters, the Tool Library, the Web Search keys dialog, an Action, File Search files, an MCP server's tools and approval modes, Version History, the Share dialog, the agent list with a copy, the Delete Agent dialog, the agent in the model picker, a new chat with the agent, and a tool approval before and after **Always allow**. It uses the same server and model stand-in as the `chatting` guide and the RAG API stand-in of the `files` guide (`RAG_API_URL=http://127.0.0.1:4011`), plus a `librechat.yaml` with one MCP server and tool approval:
+
+```yaml
+version: 1.3.19
+interface:
+  mcpServers:
+    use: true
+    create: true
+mcpServers:
+  travel:
+    title: Travel Tools
+    description: Save itineraries to your trip notes
+    type: stdio
+    command: node
+    args:
+      - /absolute/path/to/mcp-travel.mjs
+endpoints:
+  agents:
+    toolApproval:
+      enabled: true
+      mode: default
+      agentModes: true
+      allowAlways: true
+```
+
+`fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
+
+## The `automations`, `projects`, `sharing-and-organizing`, and `skills` targets
+
+- `pnpm guide-shots automations` shoots the [Scheduled Chats](/docs/features/scheduled_chats) screens: the Automations side panel with active and paused schedules and an open **More options** menu, the schedule editor in the side panel, and the time picker popover. Set `interface.schedules: true` in `librechat.yaml` and `SCHEDULES_SINGLE_PROCESS=true` (or `USE_REDIS_STREAMS=true`) in the server environment, with email unset.
+- `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) and [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) project screens: the **New Project** dialog, the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), the file removal confirmation dialog, the **Share** project dialog with people and groups, and the full `/workspace/projects/<id>` workspace with **Shared chats**. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset.
+- `pnpm guide-shots sharing-and-organizing` shoots the [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) guide and refreshes the [Shareable Links](/docs/features/shareable_links) and [Sidebar and Navigation](/docs/features/navigation) screens: the **Chat options** menu with a pinned chat in the sidebar, the **Filter and sort chats** menu with its **Filter** submenu open, the **Add Bookmarks** header menu, the **Bookmarks** side panel, archived chats in the sidebar, the **Share link to chat** dialog, the **Manage Access** dialog, the **Share chat** dialog with **Share with project**, the **Shared chats** table in **Settings > Data controls**, and the read-only shared link view. Uses the `chatting` server and model stand-in with `ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`, and `SHARED_LINKS_SNAPSHOT_FILES=true`. Any localhost share URL is rewritten to `https://chat.example.com/share/demo-launch-plan` before shooting.
+- `pnpm guide-shots skills` shoots the [Skills](/docs/features/skills) feature page and the [Agents](/docs/user_guides/agents#add-skills) guide's skills screens: the **Skills** side panel with the **Create Skill** menu open (**New skill**, **Import from file**, **Install from GitHub**) and the **Install from GitHub** dialog filled with a public demo command (`npx skills add vercel-labs/agent-skills@web-design-guidelines`). Uses a standard server with registration enabled, email unset, and default `interface.skills.githubImport` (`true`), with no live GitHub download during capture.
+
+## Reviewing a refresh
+
+Look at every image before committing, in both themes. Check that nothing private slipped in: only the demo name and `example.com` addresses, generic conversation titles, public model names, and no hostnames, ports, or paths. The TanStack Query devtools button that a dev build renders is hidden automatically.
+
+The QR code, setup key, and backup codes in the two-factor shots belong to the throwaway demo account and change every run.
+
+## When a run fails
+
+The script writes `screenshot-diagnostics/<guide>-failure.png`, the page HTML, and every email the sink received. Most failures are a renamed button or heading after a UI change: update the selector in `guides/<guide>.ts`. The flow uses visible text and roles where it can, so the selectors read like the steps in the guide.
+
+## Adding a guide
+
+1. Add `guides/<guide>.ts` exporting a function that receives `{ page, baseURL, mongoURI, mail, shoot }`. Call `shoot('<step>')` for a full window, or `shoot('<step>', { clip })` to crop to an element.
+2. Register it in `GUIDES` in `capture.ts`.
+3. Run `pnpm guide-shots <guide>` and reference the images from the page.

@@ -14,7 +14,9 @@ the short query text at search time.
 
 - `lib/docs-search-index.json`: index uid, Meilisearch version, index settings
   (searchable attributes, `distinctAttribute`, stop words, the `bge` embedder) and the
-  search parameters the site sends (`hybrid.semanticRatio`).
+  search parameters the site sends (`hybrid.semanticRatio`). When the top hybrid hit
+  shares no word with the query, `lib/docs-search-api.ts` sends one more request with
+  `semanticRatio` 0 and uses that order (typo tolerance), inside the same 800 ms timeout.
 - `lib/search-records.ts`: one record per docs section, built from the same structured
   data as the static index, including `<OptionTable>` rows.
 - `export-records.ts`: writes `out/records.json` from `content/docs` (English only).
