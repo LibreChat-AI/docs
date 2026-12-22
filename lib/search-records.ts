@@ -66,7 +66,7 @@ function analyze(source: string): Captured {
       captured = {
         tree: tree as unknown as MdastNode,
         structure: file.data.structuredData as Structure,
-        toc: (file.data.toc ?? []) as TocItem[],
+        toc: file.data.toc ?? [],
       }
     })
   processor.runSync(processor.parse(source), source)

@@ -146,7 +146,7 @@ export async function searchRanked(
   const pages = rankPages(
     result.hits as unknown as { score: number; document: IndexedDoc }[],
     query,
-    (pageId) => getByID(db, pageId) as IndexedDoc | undefined,
+    (pageId) => getByID(db, pageId),
     options,
   )
 

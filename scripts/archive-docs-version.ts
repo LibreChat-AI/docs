@@ -88,7 +88,7 @@ async function gitOutput(args: string[], cwd: string): Promise<Buffer> {
     encoding: 'buffer',
     maxBuffer: MAX_BUFFER,
   })
-  return result.stdout as Buffer
+  return result.stdout
 }
 
 async function gitText(args: string[], cwd: string): Promise<string> {
