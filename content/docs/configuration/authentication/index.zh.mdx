@@ -1,7 +1,7 @@
 ---
 title: 身份验证系统
 icon: BookOpen
-description: 用于注册、登录、邮箱验证、密码重置、双因素认证、通行密钥、会话以及用户管理脚本的环境变量。
+description: 用于注册、登录、邮箱验证、密码重置、双因素认证、通行密钥、会话以及用户管理和恢复脚本的环境变量。
 ---
 
 用户注册和登录时看到的界面，在[身份验证](/docs/features/authentication)功能页面中有所说明。各服务提供商的具体设置请参阅以下指南：[OAuth2 和 OpenID Connect](/docs/configuration/authentication/OAuth2-OIDC)、[SAML](/docs/configuration/authentication/SAML)、[LDAP](/docs/configuration/authentication/ldap)、[电子邮件](/docs/configuration/authentication/email)和[通行密钥](/docs/configuration/authentication/passkeys)。允许的电子邮件域名以及登录按钮的顺序，需在 `librechat.yaml` 的 [`registration`](/docs/configuration/librechat_yaml/object_structure/registration) 配置块中设置。
@@ -175,6 +175,83 @@ sequenceDiagram
    ```
 
 将 `email@domain.com` 替换为您想要删除的用户的电子邮件地址。
+
+## Recover Code Uploads 脚本 [#recover-code-uploads-script]
+
+当上传到 [Code Interpreter](/docs/features/code_interpreter) 的过程被中断时(例如因超时或服务器重启),LibreChat 可能无法判断文件是否已成功到达。此时该文件会被卡在"结果未知"状态:它既无法被删除或移入回收站,还会阻止删除所有者的账户。`recover-code-uploads` 脚本可以释放这些被卡住的占用记录。它不会删除任何文件。
+
+### 1. 预览卡住的文件 [#1-preview-the-stuck-files]
+
+不带参数时，该脚本只进行只读的试运行（dry run）。它可以在 LibreChat 运行期间执行：
+
+1. 对于默认的 `docker-compose.yml`:
+   ```bash
+   docker compose exec api npm run recover-code-uploads
+   ```
+
+2. For the `deploy-compose.yml`:
+   ```bash
+   docker exec -it LibreChat-API /bin/sh -c "cd .. && npm run recover-code-uploads"
+   ```
+
+3. 对于本地开发（从项目根目录）：
+   ```bash
+   npm run recover-code-uploads
+   ```
+
+JSON 输出会统计卡住的文件总数以及每个租户的数量(`tenants`),并按 ID 列出这些文件(`records`)。输出中不会打印文件名。在 LibreChat 运行期间进行的预览,也可能包含仍在上传中的文件。
+
+每个文件都有一个 `classification`，用于决定 `--apply` 是否会放行该文件。
+
+| 分类 | 含义 | 通过 `--apply` 释放 |
+| -------------- | ------- | --------------------- |
+| `code` | 标记为 Code Interpreter 文件 | 是 |
+| `unclassified` | 没有 Code Interpreter 或 File Search 标记,例如首条消息上传在保存前中断 | 仅在使用 `--include-unclassified` 时 |
+| `search` | 同时带有 File Search(向量存储)标记 | 仅在使用 `--include-search` 时;请先检查向量存储 |
+
+在 `--` 之后添加选项,例如 `npm run recover-code-uploads -- --tenant acme`:
+
+| 选项 | 作用 |
+| ------ | ------ |
+| `--tenant <id>` | 仅限定某一租户 |
+| `--no-tenant` | 仅限定没有租户的文件(包括单租户部署) |
+| `--user <objectId>` | 仅限定某一用户 |
+| `--file-id <id>` | 通过 `file_id` 指定某个文件,无论其分类为何 |
+| `--include-unclassified` | 同时释放 `unclassified` 文件 |
+| `--include-search` | 同时释放 `search` 文件 |
+| `--limit <n>` | `records` 中列出的文件数量(默认 500,最大 10000);它不限制实际释放的文件数量 |
+
+### 2. 释放卡住的声明 [#2-release-the-stuck-claims]
+
+<Callout type="warning" title="先停止所有 LibreChat 服务器进程">
+在使用 `--apply` 之前,请停止**所有** LibreChat 服务器进程,包括每台主机上的每个副本和工作进程,同时保持数据库运行。正在运行的服务器仍可能持有进行中上传的声明,并会在内存中记住被中断的上传。停止之后,请等待已发送至 Code Interpreter 的上传完成或超时(批量上传至少等待 120 秒)。`--writers-paused` 即表示您已确认完成上述操作;脚本无法检查这一点。
+</Callout>
+
+在服务器停止的情况下,再次运行试运行(dry run),然后使用相同的过滤条件,添加 `--apply --writers-paused` 参数。
+
+1. 对于默认的 `docker-compose.yml`:
+   ```bash
+   docker compose stop api
+   docker compose run --rm --no-deps -w /app api npm run recover-code-uploads
+   docker compose run --rm --no-deps -w /app api npm run recover-code-uploads -- --apply --writers-paused
+   docker compose up -d api
+   ```
+
+2. For the `deploy-compose.yml`:
+   ```bash
+   docker compose -f deploy-compose.yml stop api
+   docker compose -f deploy-compose.yml run --rm --no-deps -w /app api npm run recover-code-uploads
+   docker compose -f deploy-compose.yml run --rm --no-deps -w /app api npm run recover-code-uploads -- --apply --writers-paused
+   docker compose -f deploy-compose.yml up -d api
+   ```
+
+3. 在项目根目录下进行本地开发（需先停止服务器）：
+   ```bash
+   npm run recover-code-uploads
+   npm run recover-code-uploads -- --apply --writers-paused
+   ```
+
+`resolvedFiles` 和 `releasedClaims` 报告已释放的内容。执行 `--apply` 后退出状态为 `2`,表示运行期间有文件发生变化,或存在格式错误的数据而被跳过。退出状态为 `1` 表示运行失败。无论哪种情况,都请保持服务器处于停止状态,并重新运行试运行(dry run)。
 
 ## 备份码兼容性 [#backup-code-compatibility]
 
