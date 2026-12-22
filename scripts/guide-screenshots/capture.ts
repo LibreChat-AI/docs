@@ -27,6 +27,7 @@ import projects from './guides/projects'
 import prompts from './guides/prompts'
 import settings from './guides/settings'
 import sharingAndOrganizing from './guides/sharing-and-organizing'
+import skills from './guides/skills'
 import integrations from './guides/integrations'
 import memories from './guides/memories'
 import models from './guides/models'
@@ -46,6 +47,7 @@ const GUIDES: Record<string, GuideRunner> = {
   automations,
   projects,
   'sharing-and-organizing': sharingAndOrganizing,
+  skills,
 }
 
 function env(name: string, fallback?: string): string {
