@@ -849,7 +849,7 @@ endpoints:
 
 ### pullRequests.oauth
 
-Lets each user connect their own account under **Settings > Integrations** (the **Accounts** section of the GitHub, GitLab, or Bitbucket dialog). A connected user's lookups use their own token and are not held to `allowedRepositories`; users who have not connected keep using the server token. Register `<DOMAIN_SERVER>/api/pull-requests/oauth/callback` as the app's callback URL. On GitHub, a GitHub App with read-only Pull requests, Checks and Contents permissions is recommended. See [Per-user accounts](/docs/configuration/pull_requests#per-user-accounts).
+Lets each user connect their own account under **Settings > Integrations** (the **Accounts** section of the GitHub, GitLab, or Bitbucket dialog). A connected user's lookups use their own token and are not held to `allowedRepositories`; users who have not connected keep using the server token. Register `<DOMAIN_SERVER>/api/pull-requests/oauth/callback` as the app's callback URL. On GitHub, a GitHub App with read-only Pull requests, Checks and Contents permissions is recommended. See [Per-user accounts](/docs/configuration/pull_requests#per-user-accounts). When [`integrations.github`](/docs/configuration/github_integration#pull-requests-featurespulls) signs users in on the same GitHub host, lookups use their integration account first and fall back to this grant.
 
 <OptionTable
   options={[
@@ -1137,16 +1137,23 @@ Controls endpoint-level Skills settings for agents.
       'Caps the number of active accessible Skills exposed in the model-visible catalog. Must be between 1 and 100.',
       'maxCatalogSkills: 20',
     ],
+    [
+      'skills.maxCatalogDescriptionChars',
+      'Integer',
+      'Limits each description in the catalog shown to the model to 1-1024 characters, including any ellipsis. Defaults to 250.',
+      'maxCatalogDescriptionChars: 350',
+    ],
   ]}
 />
 
-**Default:** No configured cap beyond the runtime catalog limit.
+By default, `maxCatalogSkills` uses the runtime catalog limit. Increasing `maxCatalogDescriptionChars` lets the model see longer descriptions, but the total catalog budget stays the same. A large catalog can reach that budget sooner, so LibreChat may shorten descriptions further or show only skill names.
 
 **Example:**
 
 ```yaml filename="endpoints / agents / skills"
 skills:
   maxCatalogSkills: 20
+  maxCatalogDescriptionChars: 350
 ```
 
 This does not disable Skills. Use the `skills` capability and per-agent/model-spec skill scoping to control whether Skills are available.
@@ -1429,11 +1436,11 @@ See [SDK Agents](/docs/features/sdk_agents) for complete local/remote YAML examp
 
 ## promptCache
 
-Keeps the prompt prefix stable across turns so providers can reuse their prompt cache. With `stableContext: true`, prompt time is anchored to the conversation start, and a later date is announced at the start of the first user message sent on it.
+Keeps the start of each request stable across turns, so providers can keep reusing their prompt cache instead of writing a new one on every turn. Turn it on to get steadier cache hits (and lower cost and latency) in long agent conversations.
 
 <OptionTable
   options={[
-    ['stableContext', 'Boolean', 'Keeps the prompt prefix stable across turns for provider prompt caching.', 'false'],
+    ['stableContext', 'Boolean', 'Keeps the system prompt, tools, and earlier turns unchanged across turns so provider prompt caches stay valid.', 'false'],
   ]}
 />
 
@@ -1441,6 +1448,19 @@ Keeps the prompt prefix stable across turns so providers can reuse their prompt 
 promptCache:
   stableContext: true
 ```
+
+With `stableContext: true`:
+
+- **Frozen turn context**: Memory, the skills catalog, project context, and artifact and file context are captured in the system prompt on the first turn of a conversation (or the first turn after the setting is turned on) and stay there unchanged. If any of them change later, the change is sent once as a `<context_update>` note on the newest user message instead of rewriting the system prompt or earlier turns. File search results and newly attached code files belong only to the message they were sent with.
+- **Stable tools and MCP instructions**: Tool definitions and MCP server instructions are anchored per conversation segment in a deterministic order, so selection or catalog ordering does not change the cached prefix. Tools enabled mid-conversation are announced in `<context_update>` and invoked through a dispatcher (`call_tool`) instead of changing the `tools` list sent to the provider; in the chat, dispatched tool calls still display under the real tool name. Tool groups switched off mid-conversation stay bound as disabled (refusing calls) rather than altering the `tools` list, and server-side tool schema changes are announced on the next user message while the bound `tools` list stays fixed until the next segment anchor.
+- **When context is rebuilt**: After the conversation is summarized, the system prompt is rebuilt once from current context. LibreChat also re-anchors the segment without summarization when a later turn changes something the cached prefix depends on: switching the model or provider, changing agent setup (instructions, handoffs, or subagents) or provider-native tools, an anchored MCP server being hidden, removed, or having its access revoked (or changing server ownership), a tool's schema profile or bindability changing, or enabling an undispatchable built-in tool (`ask_user_question`) mid-segment. On providers with explicit prompt caching enabled (Anthropic, OpenRouter, or Bedrock with `promptCache: true`), a reply whose request had to reload earlier context shows the notice `"Earlier context was reloaded; the next reply may be slower."`
+- **What users may notice**: The agent learns about new memories, skills, project changes, or mid-conversation tools from the update note on their next message. Removed context is announced as no longer applying, and memory a user turns off is left out of the whole request, including earlier turns.
+- **Paused runs**: A run paused for tool approval resumes with the same context and anchored tools it paused with. Memory permissions, personalization, and MCP server access are checked again on resume: memory the user may no longer use is not sent, and if access was revoked while the paused history already carries memory updates, the run stops instead of resuming.
+- **Conversation time**: The prompt time is anchored to the conversation start. When the date changes, the new date is announced at the start of the first user message sent on it.
+- **Claude thinking**: Signed thinking blocks from Claude on the Anthropic endpoint and Claude models on Bedrock are kept and sent back on later turns, so the cache stays valid after a turn that used extended thinking. Blocks are replayed only to the same provider and model that produced them. Anthropic on Vertex AI is not included. If the provider rejects a replayed signature, the request continues without the replayed thinking instead of failing.
+- **Reverse proxies**: A reverse proxy in front of the Anthropic API must forward the `anthropic-beta` header.
+
+The stored context anchors and signed thinking stay on the server and are never returned to clients. With the default `false`, requests are built exactly as before.
 
 ## promptMessageTimestamps
 
@@ -1884,18 +1904,30 @@ Configures the opt-in [Agent Channels integration](/docs/features/agent_channels
 
 If Slack refuses task cards, the gateway keeps streaming the text without them.
 
-`slackApp` enables organization-owned apps and sets installation/runtime policy. Set `channels.enabled: true`, `transport: webhook` and `slackApp.enabled: true`. Each registered app supports one active workspace. Organization admins register an existing Slack app through **Settings → Account → Slack → Set up/Manage → Add Slack app**, with an optional friendly name and app/client credentials; credentials are encrypted in the database and are not YAML or environment settings. The deployment opt-in `SLACK_WORKSPACES_ENABLED=true` enables these policies and background Responses while preserving other YAML settings. Without the opt-in, YAML remains authoritative. `SLACK_GATEWAY_URL` supplies the public gateway URL and takes precedence over `gatewayUrl`. See [gateway deployment](/docs/features/agent_channels/deployment#organization-workspaces) and [Connect a Slack workspace](/docs/features/agent_channels/slack/organization_setup). `slackApp` can only be set in `librechat.yaml`, not through admin configuration overrides.
+`slackApp` enables organization-owned apps and sets installation/runtime policy. Set `channels.enabled: true`, `transport: webhook` and `slackApp.enabled: true`. Each registered app supports one active workspace. Organization admins register an existing Slack app through **Settings → Integrations → Slack → Set up/Manage → Add workspace → Add Slack app**, with an optional friendly name and app/client credentials; credentials are encrypted in the database and are not YAML or environment settings. The deployment opt-in `SLACK_WORKSPACES_ENABLED=true` enables these policies and background Responses while preserving other YAML settings. Without the opt-in, YAML remains authoritative. `SLACK_GATEWAY_URL` supplies the public gateway URL and takes precedence over `gatewayUrl`. See [gateway deployment](/docs/features/agent_channels/deployment#organization-workspaces) and [Connect a Slack workspace](/docs/features/agent_channels/slack/organization_setup). `slackApp` can only be set in `librechat.yaml`, not through admin configuration overrides.
 
 | `slackApp` option | Default | Purpose |
 | --- | --- | --- |
 | `enabled` | `false` | Enable organization app registration and workspace installation |
 | `flowLifetimeMs` | `600000` | Browser install lifetime, `60000`–`3600000` ms |
 | `requestTimeoutMs` | `10000` | Slack installation/verification request deadline, `1000`–`30000` ms |
+| `provenanceTimeoutMs` | `2000` | Milliseconds the server waits for Slack channel name (`conversations.info`) and thread permalink (`chat.getPermalink`) lookups when stamping a chat's Slack origin on its first completed turn, `500`-`10000` ms. If either exceeds the budget or fails, the chat is still marked without the missing name or permalink |
 | `maxResponseBytes` | `65536` | Maximum Slack response bytes, `1024`–`262144` |
 | `gateway.ingressConcurrency` | `32` | Concurrent shared ingress requests, `1`–`128` |
 | `gateway.workerConcurrency` | `4` | Concurrent durable worker turns per process, `1`–`32` |
 | `gateway.discoveryBatchSize` | `32` | Shared discovery page, `1`–`100`, also capped by `maxMetadataPageSize` |
 | `gateway.pollIntervalMs` | `1000` | Discovery polling interval, `100`–`60000` ms |
+
+```yaml filename="endpoints / agents / channels / slackApp"
+endpoints:
+  agents:
+    channels:
+      enabled: true
+      transport: webhook
+      slackApp:
+        enabled: true
+        provenanceTimeoutMs: 2000
+```
 
 Workspace-bound Agent connections require personal identities. Shared gateway mode does not mean the manual owner-only `shared` credential mode; it shares transport and workers across installations, while every member retains their own execution identity.
 

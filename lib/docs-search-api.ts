@@ -70,7 +70,50 @@ export function mapHitsToResults(hits: SearchHit[], query: string): SortedResult
   return list
 }
 
-/** Queries the hosted index; rejects on timeout, HTTP errors and malformed bodies. */
+const STOP_WORDS = new Set(indexConfig.settings.stopWords)
+
+/** True when any meaningful query word appears in the hit's title, heading, breadcrumbs or URL. */
+export function hasLexicalMatch(hit: SearchHit | undefined, query: string): boolean {
+  const words = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 1 && !STOP_WORDS.has(word))
+  if (!hit || words.length === 0) return true
+  const haystack = [hit.title, hit.heading, ...(hit.breadcrumbs ?? []), hit.url]
+    .join(' ')
+    .toLowerCase()
+  return words.some((word) => haystack.includes(word))
+}
+
+async function fetchHits(
+  query: string,
+  config: DocsSearchApiConfig,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+  semanticRatio?: number,
+): Promise<SearchHit[]> {
+  const params = { ...indexConfig.search, q: query }
+  if (semanticRatio !== undefined) params.hybrid = { ...params.hybrid, semanticRatio }
+  const res = await fetchImpl(`${config.url}/indexes/${indexConfig.uid}/search`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  })
+  if (!res.ok) throw new Error(`docs search API returned ${res.status}`)
+  const body = (await res.json()) as { hits?: unknown }
+  if (!Array.isArray(body?.hits)) throw new Error('docs search API returned no hits array')
+  return body.hits as SearchHit[]
+}
+
+/**
+ * Queries the hosted index; rejects on timeout, HTTP errors and malformed bodies.
+ *
+ * Semantic matching ranks typos badly ("deepssek" finds unrelated pages). When
+ * the top hybrid hit shares no word with the query, a second keyword-only
+ * request (semanticRatio 0) re-ranks it, which tolerates typos. Both requests
+ * share one timeout; if the second one fails, the hybrid hits are returned.
+ */
 export async function searchDocsApi(
   query: string,
   config: DocsSearchApiConfig,
@@ -79,16 +122,15 @@ export async function searchDocsApi(
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const res = await fetchImpl(`${config.url}/indexes/${indexConfig.uid}/search`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...indexConfig.search, q: query }),
-      signal: controller.signal,
-    })
-    if (!res.ok) throw new Error(`docs search API returned ${res.status}`)
-    const body = (await res.json()) as { hits?: unknown }
-    if (!Array.isArray(body?.hits)) throw new Error('docs search API returned no hits array')
-    return mapHitsToResults(body.hits as SearchHit[], query)
+    const hybrid = await fetchHits(query, config, fetchImpl, controller.signal)
+    if (hasLexicalMatch(hybrid[0], query)) return mapHitsToResults(hybrid, query)
+    try {
+      const keyword = await fetchHits(query, config, fetchImpl, controller.signal, 0)
+      if (keyword.length > 0) return mapHitsToResults(keyword, query)
+    } catch {
+      // Keep the hybrid order when the keyword request fails or runs out of time.
+    }
+    return mapHitsToResults(hybrid, query)
   } finally {
     clearTimeout(timer)
   }

@@ -159,6 +159,8 @@ import {
   MousePointerClick,
   TextCursorInput,
   ToggleRight,
+  Paperclip,
+  Files,
 } from 'lucide-react'
 
 const icons: Record<string, ReactElement> = {
@@ -168,6 +170,8 @@ const icons: Record<string, ReactElement> = {
   MousePointerClick: <MousePointerClick />,
   TextCursorInput: <TextCursorInput />,
   ToggleRight: <ToggleRight />,
+  Paperclip: <Paperclip />,
+  Files: <Files />,
   Rocket: <Rocket />,
   Sparkles: <Sparkles />,
   Monitor: <Monitor />,

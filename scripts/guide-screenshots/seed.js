@@ -4,20 +4,29 @@
  *   mongosh "$GUIDE_MONGO_URI" --eval 'GUIDE_EMAIL="alex@example.com"; ACTION="reset"' seed.js
  *
  * ACTION:
- *   reset   delete the account and everything it owns, so sign-up can run again
- *   seed    add the demo conversations shown in the interface tour
+ *   reset                   delete the account and everything it owns, so sign-up can run again
+ *   seed                    add the demo conversations shown in the interface tour
+ *   slack-origin            add one generic conversation started from a Slack channel (#general)
+ *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
+ *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *
  * Optional with seed:
- *   ROLE="USER"      set the account's role (the first account on a server is ADMIN)
- *   EXTRAS="1"       also add saved memories and two archived chats, and let
- *                    regular users create Agent API keys
+ *   ROLE="USER"       set the account's role (the first account on a server is ADMIN)
+ *   EXTRAS="1"        also add saved memories and two archived chats, and let
+ *                     regular users create Agent API keys
+ *   SHARE_PERMS="1"   grant the USER role people-picker, project-sharing, and
+ *                     shared-link permissions, and seed the demo "Design Team" group
+ *   SHARE_CHATS="0"   when combined with SHARE_PERMS="1" (or ACTION="set-share-perms"),
+ *                     disable PROJECTS.SHARE_CHATS so the dialog opens as "Share link to chat"
  *
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
+const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
+const DEMO_GROUP_NAME = 'Design Team'
 
 if (typeof GUIDE_EMAIL === 'undefined' || !GUIDE_EMAIL) {
   print('ERROR: pass GUIDE_EMAIL')
@@ -26,14 +35,20 @@ if (typeof GUIDE_EMAIL === 'undefined' || !GUIDE_EMAIL) {
 
 const user = db.users.findOne({ email: GUIDE_EMAIL })
 
-if (ACTION === 'reset') {
-  if (!user) {
-    print('nothing to reset')
-    quit(0)
+function deleteUserData(target) {
+  if (!target) {
+    return
   }
-  const id = user._id
+  const id = target._id
   const userId = String(id)
-  for (const name of ['conversations', 'messages', 'presets', 'files', 'sharedlinks']) {
+  for (const name of [
+    'conversations',
+    'messages',
+    'presets',
+    'files',
+    'sharedlinks',
+    'conversationtags',
+  ]) {
     db.getCollection(name).deleteMany({ user: userId })
   }
   for (const name of [
@@ -47,16 +62,181 @@ if (ACTION === 'reset') {
     'agentapikeys',
   ]) {
     db.getCollection(name).deleteMany({
-      $or: [{ user: id }, { userId: id }, { email: GUIDE_EMAIL }],
+      $or: [{ user: id }, { userId: id }, { email: target.email }],
     })
   }
+  const projectIds = db.chatprojects
+    .find({ user: userId }, { _id: 1 })
+    .toArray()
+    .map((project) => project._id)
+  const agentIds = db.agents
+    .find({ author: id }, { _id: 1 })
+    .toArray()
+    .map((agent) => agent._id)
+  const promptGroupIds = db.promptgroups
+    .find({ author: id }, { _id: 1 })
+    .toArray()
+    .map((group) => group._id)
+  db.aclentries.deleteMany({
+    $or: [
+      { principalId: id },
+      { resourceId: { $in: [...agentIds, ...promptGroupIds, ...projectIds] } },
+    ],
+  })
+  if (projectIds.length > 0) {
+    db.projectchats.deleteMany({
+      $or: [{ projectId: { $in: projectIds } }, { user: userId }],
+    })
+  } else {
+    db.projectchats.deleteMany({ user: userId })
+  }
+  db.chatprojects.deleteMany({ user: userId })
+  db.prompts.deleteMany({ $or: [{ author: id }, { groupId: { $in: promptGroupIds } }] })
+  db.promptgroups.deleteMany({ author: id })
+  db.agents.deleteMany({ author: id })
+  db.actions.deleteMany({ user: id })
   db.users.deleteOne({ _id: id })
+}
+
+if (ACTION === 'reset') {
+  const teammate = db.users.findOne({ email: DEMO_TEAMMATE_EMAIL })
+  const demoGroup = db.groups.findOne({ name: DEMO_GROUP_NAME, source: 'local' })
+  if (demoGroup) {
+    db.aclentries.deleteMany({ principalId: demoGroup._id })
+    db.groups.deleteOne({ _id: demoGroup._id })
+  }
+  deleteUserData(teammate)
+  if (!user) {
+    print('nothing to reset')
+    quit(0)
+  }
+  deleteUserData(user)
   print(`reset ${GUIDE_EMAIL}`)
   quit(0)
 }
 
+if (ACTION === 'set-share-perms') {
+  const allowProjectChats = typeof SHARE_CHATS === 'undefined' || SHARE_CHATS !== '0'
+  db.roles.updateOne(
+    { name: 'USER' },
+    {
+      $set: {
+        'permissions.PEOPLE_PICKER.VIEW_USERS': true,
+        'permissions.PEOPLE_PICKER.VIEW_GROUPS': true,
+        'permissions.PEOPLE_PICKER.VIEW_ROLES': true,
+        'permissions.SHARED_LINKS.CREATE': true,
+        'permissions.SHARED_LINKS.SHARE': true,
+        'permissions.SHARED_LINKS.SHARE_PUBLIC': true,
+        'permissions.PROJECTS.USE': true,
+        'permissions.PROJECTS.CREATE': true,
+        'permissions.PROJECTS.SHARE': true,
+        'permissions.PROJECTS.SHARE_GROUPS': true,
+        'permissions.PROJECTS.SHARE_PUBLIC': true,
+        'permissions.PROJECTS.SHARE_CHATS': allowProjectChats,
+        'permissions.PROMPTS.SHARE': true,
+        'permissions.PROMPTS.SHARE_GROUPS': true,
+        'permissions.PROMPTS.SHARE_PUBLIC': true,
+        'permissions.AGENTS.SHARE': true,
+        'permissions.AGENTS.SHARE_GROUPS': true,
+        'permissions.AGENTS.SHARE_PUBLIC': true,
+      },
+    },
+  )
+  print(`set-share-perms shareChats=${allowProjectChats}`)
+  quit(0)
+}
+
+if (ACTION === 'slack-origin') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Release checklist for Friday',
+    user: userId,
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    channel: {
+      provider: 'slack',
+      teamId: 'T0DEMO0001',
+      channelId: 'C0DEMO0001',
+      threadTs: '1700000000.000100',
+      name: 'general',
+      url: 'https://acme-demo.slack.com/archives/C0DEMO0001/p1700000000000100',
+    },
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: "Summarize our release checklist for Friday's deploy.",
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: crypto.randomUUID(),
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender: 'GPT-4o',
+      text: 'Here is the release checklist for Friday:\n\n1. **Freeze merges** by 14:00 UTC and verify CI is green.\n2. **Run staging smoke tests** after applying migrations.\n3. **Tag the release** and share the rollout link in `#general`.',
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      endpoint: 'openAI',
+      model: 'gpt-4o',
+      createdAt: new Date(at.getTime() + 5000),
+      updatedAt: new Date(at.getTime() + 5000),
+    },
+  ])
+  print(`SLACK_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
+if (ACTION === 'mark-context-reloaded' || ACTION === 'clear-context-reloaded') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const latest = db.messages
+    .find({ user: String(user._id), isCreatedByUser: false })
+    .sort({ createdAt: -1 })
+    .limit(1)
+    .toArray()[0]
+  if (!latest) {
+    print('ERROR: no assistant message found')
+    quit(1)
+  }
+  const update =
+    ACTION === 'mark-context-reloaded'
+      ? { $set: { 'metadata.promptCacheReset': ['mcp_hidden'] } }
+      : { $unset: { 'metadata.promptCacheReset': '' } }
+  db.messages.updateOne({ _id: latest._id }, update)
+  print(`${ACTION} ${latest.messageId}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
-  print('ERROR: ACTION must be "reset" or "seed"')
+  print(
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", or "clear-context-reloaded"',
+  )
   quit(1)
 }
 if (!user) {
@@ -226,5 +406,65 @@ if (withExtras) {
   )
 }
 
+if (typeof SHARE_PERMS !== 'undefined' && SHARE_PERMS === '1') {
+  const allowProjectChats = typeof SHARE_CHATS === 'undefined' || SHARE_CHATS !== '0'
+  db.roles.updateOne(
+    { name: 'USER' },
+    {
+      $set: {
+        'permissions.PEOPLE_PICKER.VIEW_USERS': true,
+        'permissions.PEOPLE_PICKER.VIEW_GROUPS': true,
+        'permissions.PEOPLE_PICKER.VIEW_ROLES': true,
+        'permissions.SHARED_LINKS.CREATE': true,
+        'permissions.SHARED_LINKS.SHARE': true,
+        'permissions.SHARED_LINKS.SHARE_PUBLIC': true,
+        'permissions.PROJECTS.USE': true,
+        'permissions.PROJECTS.CREATE': true,
+        'permissions.PROJECTS.SHARE': true,
+        'permissions.PROJECTS.SHARE_GROUPS': true,
+        'permissions.PROJECTS.SHARE_PUBLIC': true,
+        'permissions.PROJECTS.SHARE_CHATS': allowProjectChats,
+        'permissions.PROMPTS.SHARE': true,
+        'permissions.PROMPTS.SHARE_GROUPS': true,
+        'permissions.PROMPTS.SHARE_PUBLIC': true,
+        'permissions.AGENTS.SHARE': true,
+        'permissions.AGENTS.SHARE_GROUPS': true,
+        'permissions.AGENTS.SHARE_PUBLIC': true,
+      },
+    },
+  )
+  const existingTeammate = db.users.findOne({ email: DEMO_TEAMMATE_EMAIL })
+  if (!existingTeammate) {
+    db.users.insertOne({
+      name: 'Sam Rivera',
+      username: 'samrivera',
+      email: DEMO_TEAMMATE_EMAIL,
+      emailVerified: true,
+      provider: 'local',
+      role: 'USER',
+      nameTokens: ['sam', 'rivera'],
+      emailTokens: ['sam@example.com', 'sam', 'example', 'com'],
+      usernameTokens: ['samrivera'],
+      createdAt: now,
+      updatedAt: now,
+    })
+  }
+  const existingGroup = db.groups.findOne({ name: DEMO_GROUP_NAME, source: 'local' })
+  if (!existingGroup) {
+    db.groups.insertOne({
+      name: DEMO_GROUP_NAME,
+      description: 'Product design and research team',
+      email: 'design@example.com',
+      memberIds: [],
+      source: 'local',
+      nameTokens: ['design', 'team'],
+      emailTokens: ['design@example.com', 'design', 'example', 'com'],
+      createdAt: now,
+      updatedAt: now,
+    })
+  }
+}
+
 print(`seeded ${conversations.length} conversations`)
 print(`FIRST_CONVERSATION=${conversations[0].conversationId}`)
+print(`SECOND_CONVERSATION=${conversations[1].conversationId}`)
