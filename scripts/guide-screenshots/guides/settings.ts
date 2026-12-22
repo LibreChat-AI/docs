@@ -75,6 +75,19 @@ export default async function settings(ctx: GuideContext) {
   await shootTab(ctx, 'Chat', 'settings-chat')
   await shootTab(ctx, 'Speech', 'settings-speech')
   await shootTab(ctx, 'Data controls', 'settings-data-controls')
+  const chooser = page.waitForEvent('filechooser')
+  await page.getByRole('button', { name: 'Choose file', exact: true }).click()
+  await (await chooser).setFiles('scripts/guide-screenshots/fixtures/imports/conversations.json')
+  const confirmImport = page.getByRole('button', { name: 'Import', exact: true })
+  await confirmImport.waitFor()
+  await settle(page)
+  await shoot('data-import-preview', {
+    clip: settingsPanel(page).locator('[data-row]').filter({ has: confirmImport }),
+    padding: 0,
+  })
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: 'Done', exact: true }).click()
+
   await shootTab(ctx, 'Memories', 'settings-memories')
 
   // --- Data controls dialogs ------------------------------------------------
