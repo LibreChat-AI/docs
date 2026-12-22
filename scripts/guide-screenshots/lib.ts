@@ -343,6 +343,7 @@ export class ModelStandIn {
           function: { name: tool.name, arguments: tool.args },
         }))
       : undefined
+    const usage = { prompt_tokens: 20, completion_tokens: 40, total_tokens: 60 }
     if (!stream) {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(
@@ -358,7 +359,7 @@ export class ModelStandIn {
               finish_reason: finish,
             },
           ],
-          usage: { prompt_tokens: 20, completion_tokens: 40, total_tokens: 60 },
+          usage,
         }),
       )
       return
@@ -382,6 +383,10 @@ export class ModelStandIn {
       }
     }
     send({}, finish)
+    // Report usage after the final token so the composer can price a streamed reply.
+    res.write(
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`,
+    )
     res.write('data: [DONE]\n\n')
     res.end()
   }
