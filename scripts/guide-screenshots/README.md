@@ -20,6 +20,7 @@ pnpm guide-shots sharing-and-organizing
 pnpm guide-shots skills
 pnpm guide-shots marketplace
 pnpm guide-shots agent-marketplace
+pnpm guide-shots voice
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -101,6 +102,7 @@ pnpm guide-shots getting-started
 | `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
 | `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
 | `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
+| `GUIDE_SPEECH_PORT`  | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
 
@@ -133,6 +135,29 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 | `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml` | A 5 MB limit, so a generated CSV triggers the size limit notice             |
 
 Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
+
+## The `voice` guide
+
+`pnpm guide-shots voice` shoots the microphone button, a recording, its transcription and the text it leaves, a blocked microphone, a silent recording, reading a reply aloud, and the Speech tab with either engine. It uses the same server and model stand-in as the `chatting` guide, needs no search service, and starts a small OpenAI-compatible speech stand-in on `GUIDE_SPEECH_PORT`. Add it to `librechat.yaml`, without a `speechTab`, so the run starts on the **Browser** engine:
+
+```yaml
+speech:
+  stt:
+    allowedAddresses: ['127.0.0.1:4012']
+    openai:
+      url: 'http://127.0.0.1:4012/v1/audio/transcriptions'
+      apiKey: 'sk-demo'
+      model: 'whisper-1'
+  tts:
+    allowedAddresses: ['127.0.0.1:4012']
+    openai:
+      url: 'http://127.0.0.1:4012/v1/audio/speech'
+      apiKey: 'sk-demo'
+      model: 'tts-1'
+      voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer']
+```
+
+It runs the full Chromium build, because the headless shell has no microphone; point `GUIDE_BROWSER_PATH` at a full build too. Chromium records a WAV file the script generates, once with sound and once silent, and permission is really denied before the blocked shot. A headless browser has no speech recognition service and no installed voices, so the **Browser** engine is shown only in Settings, with an empty **Voice** row.
 
 ## The `agents` guide
 
