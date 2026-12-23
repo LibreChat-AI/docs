@@ -14,7 +14,7 @@ import type { Locator, Page } from 'playwright'
 import { DEMO_USER, mongosh } from '../lib'
 import type { ScriptedReply } from '../lib'
 import type { GuideContext } from './types'
-import { SEED_SCRIPT, blurActive, openSettings, signIn } from './account'
+import { SEED_SCRIPT, blurActive, openSettings } from './account'
 import { signUp } from './chatting'
 
 const DESKTOP = { width: 1280, height: 800 }
@@ -611,20 +611,26 @@ export default async function automations(ctx: GuideContext): Promise<void> {
       console.log(`  ${res.status()} ${res.request().method()} ${new URL(res.url()).pathname}`)
     }
   })
-  // `GUIDE_STEPS=creating` repeats one section with the account of an earlier full run.
-  const only = process.env.GUIDE_STEPS?.trim()
-  if (only === 'backgroundSignIn') {
-    // This section brings its own account.
-  } else if (only) {
-    await signIn(page, baseURL)
-    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-  } else {
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
-    await signUp(page, baseURL)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
-    await prepare(page)
+  // `GUIDE_STEPS=events` shoots one section. The sections before it still run, without shooting,
+  // because they create what it needs and `backgroundSignIn` leaves no account to reuse.
+  const names = Object.keys(SECTIONS)
+  const steps = process.env.GUIDE_STEPS?.trim()
+  const chosen = steps ? steps.split(',').map((name) => name.trim()) : names
+  const unknown = chosen.filter((name) => !names.includes(name))
+  if (unknown.length > 0) {
+    throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${names.join(', ')}.`)
   }
-  for (const [name, section] of Object.entries(SECTIONS)) {
-    if (!only || only.split(',').includes(name)) await section(ctx)
+  if (chosen.length === 1 && chosen[0] === 'backgroundSignIn') {
+    // This section brings its own account.
+    await backgroundSignIn(ctx)
+    return
+  }
+  mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+  await signUp(page, baseURL)
+  mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+  await prepare(page)
+  const last = Math.max(...chosen.map((name) => names.indexOf(name)))
+  for (const name of names.slice(0, last + 1)) {
+    await SECTIONS[name](chosen.includes(name) ? ctx : { ...ctx, shoot: async () => {} })
   }
 }

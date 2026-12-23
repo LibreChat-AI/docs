@@ -212,7 +212,7 @@ Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, t
    - `ALLOW_SOCIAL_LOGIN=true`, `ALLOW_SOCIAL_REGISTRATION=true`, `OPENID_CLIENT_ID=librechat`, any `OPENID_CLIENT_SECRET` and `OPENID_SESSION_SECRET`, `OPENID_ISSUER=https://localhost:4014`, `OPENID_SCOPE="openid profile email offline_access"`, `OPENID_CALLBACK_URL=/oauth/openid/callback` and `OPENID_BUTTON_LABEL="Continue with Acme"`.
    - `NODE_EXTRA_CA_CERTS` pointing at that certificate.
 
-The script plays the event source itself: it adds a webhook source and posts a signed delivery to it. `GUIDE_STEPS=events,activity` repeats single sections with the account of an earlier full run, and `GUIDE_SNAPSHOTS=1` saves the accessibility tree of each state in `screenshot-diagnostics/`. The `backgroundSignIn` section starts the demo account over, so it runs last.
+The script plays the event source itself: it adds a webhook source and posts a signed delivery to it. `GUIDE_STEPS=events,activity` shoots only those sections (the sections before them still run, without shooting), and `GUIDE_SNAPSHOTS=1` saves the accessibility tree of each state in `screenshot-diagnostics/`. The `backgroundSignIn` section starts the demo account over, so it runs last.
 
 ## The `projects`, `sharing-and-organizing`, and `skills` targets
 
