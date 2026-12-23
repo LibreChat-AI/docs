@@ -9,6 +9,7 @@
  *   slack-origin            add one generic conversation started from a Slack channel (#general)
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
+ *   set-role                set only the account's role (pass ROLE), without seeding chats
  *
  * Optional with seed:
  *   ROLE="USER"       set the account's role (the first account on a server is ADMIN)
@@ -97,6 +98,17 @@ function deleteUserData(target) {
     db.projectchats.deleteMany({ user: userId })
   }
   db.chatprojects.deleteMany({ user: userId })
+  // Marketplace data: the account's listings with their versions, reports and installs.
+  const listingIds = db.listings
+    .find({ ownerId: id }, { _id: 1 })
+    .toArray()
+    .map((listing) => listing._id)
+  for (const name of ['listingversions', 'listingreports', 'listingjobs', 'installs']) {
+    db.getCollection(name).deleteMany({ listingId: { $in: listingIds } })
+  }
+  db.installs.deleteMany({ userId: id })
+  db.listings.deleteMany({ ownerId: id })
+  db.aclentries.deleteMany({ resourceId: { $in: listingIds } })
   db.prompts.deleteMany({ $or: [{ author: id }, { groupId: { $in: promptGroupIds } }] })
   db.promptgroups.deleteMany({ author: id })
   db.agents.deleteMany({ author: id })
@@ -242,9 +254,19 @@ if (ACTION === 'mark-context-reloaded' || ACTION === 'clear-context-reloaded') {
   quit(0)
 }
 
+if (ACTION === 'set-role') {
+  if (!user || typeof ROLE === 'undefined' || !ROLE) {
+    print(`ERROR: set-role needs ROLE and an existing account (${GUIDE_EMAIL})`)
+    quit(1)
+  }
+  db.users.updateOne({ _id: user._id }, { $set: { role: ROLE } })
+  print(`set-role ${GUIDE_EMAIL} ${ROLE}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
   print(
-    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", or "clear-context-reloaded"',
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", "clear-context-reloaded", or "set-role"',
   )
   quit(1)
 }
