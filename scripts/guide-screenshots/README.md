@@ -197,7 +197,7 @@ endpoints:
 1. Run `node scripts/guide-screenshots/fixtures/mcp/servers.mjs` and leave it running. It serves six small MCP servers with fixed answers, and a stand-in OAuth sign-in with its own consent page. No real service or account is involved.
 2. Start LibreChat after it, with `fixtures/mcp/librechat.yaml` as its `librechat.yaml`. If you change `GUIDE_MCP_PORT`, change the port in that file too.
 
-The guide takes servers down and ends sign-ins through the demo servers' `/control` address, so every state is one LibreChat really reached. Two things differ on screen: links that would show this machine's address show an `example.com` host instead, and the sign-in result pages open on the client port, because a dev backend serves no client.
+The guide takes servers down and ends sign-ins through the demo servers' `/control` address, so every state is one LibreChat really reached. A full run reconnects often enough that LibreChat's MCP circuit breaker can still be open for the failed call, whose line then shows that instead of the server's error: retake it on a freshly started server with `GUIDE_STEPS=trouble`. Two things differ on screen: links that would show this machine's address show an `example.com` host instead, and the sign-in result pages open on the client port, because a dev backend serves no client.
 
 Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, to repeat them with the account of an earlier full run. The names are the keys of `SECTIONS` in `guides/mcp.ts`.
 
