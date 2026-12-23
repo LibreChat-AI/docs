@@ -207,7 +207,7 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await form.getByRole('button', { name: 'Back to builder' }).waitFor()
     await form.getByRole('button', { name: /^Model/ }).click()
     await page
-      .getByRole('option', { name: /^OpenAI/ })
+      .getByRole('treeitem', { name: /^OpenAI/ })
       .first()
       .hover()
     await page.waitForTimeout(600)
@@ -394,7 +394,7 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     }
     await page.getByTestId('model-selector-button').click()
     await page
-      .getByRole('option', { name: /^My Agents/ })
+      .getByRole('treeitem', { name: /^My Agents/ })
       .first()
       .hover()
     const mine = page.getByRole('dialog', { name: /^My Agents/ })

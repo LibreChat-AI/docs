@@ -43,6 +43,23 @@ async function settle(page: Page): Promise<void> {
   await page.waitForTimeout(400)
 }
 
+/** Stores a placeholder OpenAI key with no expiry; no provider is contacted. */
+async function saveDemoKey(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const auth = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+    const { token } = (await auth.json()) as { token: string }
+    const saved = await fetch('/api/keys', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'openAI',
+        value: JSON.stringify({ apiKey: 'sk-demo-not-a-real-key' }),
+      }),
+    })
+    if (!saved.ok) throw new Error(`Saving the demo key failed: ${saved.status}`)
+  })
+}
+
 async function closeTopDialog(page: Page): Promise<void> {
   await page.keyboard.press('Escape')
   await page.waitForTimeout(400)
@@ -102,6 +119,11 @@ export default async function settings(ctx: GuideContext) {
   await shoot('data-archived-chats', { clip: topDialog(page), padding: 0 })
   await closeTopDialog(page)
 
+  // One saved key, so the list shows both a stored key and providers without one.
+  await saveDemoKey(page)
+  // Reload so the list reads the stored key rather than the cached status.
+  await page.reload()
+  await openSettings(page, 'Data controls')
   await panel.getByRole('button', { name: 'Provider API keys', exact: true }).click()
   await topDialog(page).getByText('Anthropic').first().waitFor()
   await page.waitForTimeout(500)
