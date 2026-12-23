@@ -62,6 +62,8 @@ const GUIDES: Record<string, GuideRunner> = {
 
 /** Launch options for guides that need more than the default headless shell. */
 const LAUNCH_OPTIONS: Record<string, LaunchOptions> = {
+  // The local identity provider for background sign-in has a self-signed certificate.
+  automations: { args: ['--ignore-certificate-errors'] },
   // The headless shell has no microphone support, so this one runs the full Chromium.
   voice: { channel: 'chromium', args: VOICE_BROWSER_ARGS },
 }
