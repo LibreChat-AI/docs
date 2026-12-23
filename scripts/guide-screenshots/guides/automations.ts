@@ -128,15 +128,26 @@ async function findSchedule(page: Page, name: string): Promise<Schedule> {
   return found
 }
 
-/** Waits until the schedule's last run has one of these statuses. */
-async function waitForRun(page: Page, name: string, statuses: string[]): Promise<Schedule> {
-  for (let i = 0; i < 60; i++) {
+/** Waits for a schedule to reach a state, and stops the run rather than shoot another one. */
+async function waitForSchedule(
+  page: Page,
+  name: string,
+  state: string,
+  reached: (schedule: Schedule) => boolean,
+  seconds = 60,
+): Promise<Schedule> {
+  for (let i = 0; i < seconds; i++) {
     const schedule = await findSchedule(page, name)
-    if (schedule.lastRun && statuses.includes(schedule.lastRun.status)) return schedule
+    if (reached(schedule)) return schedule
     await page.waitForTimeout(1000)
   }
-  throw new Error(`${name} did not reach ${statuses.join(' or ')}`)
+  throw new Error(`${name} did not reach ${state}`)
 }
+
+const waitForRun = (page: Page, name: string, statuses: string[]) =>
+  waitForSchedule(page, name, statuses.join(' or '), ({ lastRun }) =>
+    Boolean(lastRun && statuses.includes(lastRun.status)),
+  )
 
 async function createAgent(
   page: Page,
@@ -342,12 +353,14 @@ async function trouble({ page, baseURL, shoot }: GuideContext): Promise<void> {
   for (let i = 0; i < 5; i++) {
     const before = (await findSchedule(page, 'Nightly figures')).failureCount ?? 0
     await run('Nightly figures')
-    for (let tries = 0; tries < 60; tries++) {
-      const { failureCount, enabled } = await findSchedule(page, 'Nightly figures')
-      if (!enabled || (failureCount ?? 0) > before) break
-      await page.waitForTimeout(500)
-    }
+    await waitForSchedule(
+      page,
+      'Nightly figures',
+      `failure ${before + 1}`,
+      ({ failureCount, enabled }) => !enabled || (failureCount ?? 0) > before,
+    )
   }
+  await waitForSchedule(page, 'Nightly figures', 'off', ({ enabled }) => !enabled)
   await openPanel(page, baseURL)
   await settle(page)
   await snapshot(page, 'attention')
@@ -517,10 +530,7 @@ async function backgroundSignIn({ page, baseURL, mongoURI, shoot }: GuideContext
 
   // The schedule comes due without a stored sign-in and turns itself off.
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'schedules-due' })
-  for (let tries = 0; tries < 90; tries++) {
-    if (!(await findSchedule(page, 'Morning briefing')).enabled) break
-    await page.waitForTimeout(1000)
-  }
+  await waitForSchedule(page, 'Morning briefing', 'off', ({ enabled }) => !enabled, 90)
   await openPanel(page, baseURL)
   await openRow(page, 'Morning briefing')
   await editor(page).waitFor()
