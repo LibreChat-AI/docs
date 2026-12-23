@@ -74,7 +74,7 @@ async function openPicker(page: Page): Promise<Locator> {
 /** Opens an endpoint's model list beside the picker and returns it. */
 async function openEndpoint(page: Page, name: string): Promise<Locator> {
   await page
-    .getByRole('option', { name: new RegExp(`^${name}`) })
+    .getByRole('treeitem', { name: new RegExp(`^${name}`) })
     .first()
     .hover()
   const submenu = page.getByRole('dialog', { name: new RegExp(`^${name}`) })

@@ -286,10 +286,6 @@ async function artifactsInChat({ page, baseURL, shoot }: GuideContext): Promise<
 
   await ask(page, TIMER_UPDATE_PROMPT, 1)
   await page.waitForTimeout(1500)
-  // After the Code tab was open, the preview keeps the old version until the tabs are switched.
-  await panel(page).getByRole('radio', { name: 'Code' }).click()
-  await page.waitForTimeout(1500)
-  await panel(page).getByRole('radio', { name: 'Preview' }).click()
   await preview.getByRole('button', { name: 'Herbal' }).waitFor({ timeout: 60_000 })
   await panel(page).getByRole('button', { name: 'Change Version' }).click()
   await page.getByRole('menuitem', { name: 'Version 2' }).waitFor()
@@ -348,7 +344,7 @@ async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<v
   await form.getByRole('button', { name: /^Model/ }).click()
   await form.getByRole('button', { name: /^Model/ }).click()
   await page
-    .getByRole('option', { name: /^OpenAI/ })
+    .getByRole('treeitem', { name: /^OpenAI/ })
     .first()
     .hover()
   await page
