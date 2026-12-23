@@ -348,7 +348,7 @@ async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<v
   await form.getByRole('button', { name: /^Model/ }).click()
   await form.getByRole('button', { name: /^Model/ }).click()
   await page
-    .getByRole('option', { name: /^OpenAI/ })
+    .getByRole('treeitem', { name: /^OpenAI/ })
     .first()
     .hover()
   await page

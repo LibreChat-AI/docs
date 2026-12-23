@@ -319,7 +319,7 @@ export default async function sharingAndOrganizing({
   await page.getByText('Trip packing list').first().waitFor({ timeout: 15_000 })
   await page.getByText('Book club questions').first().waitFor({ timeout: 15_000 })
   // Open the row menu on Trip packing list to show Unarchive & Delete.
-  const archivedRow = page.getByRole('button', { name: /Trip packing list/ }).first()
+  const archivedRow = page.getByRole('link', { name: /Trip packing list/ }).first()
   await archivedRow.hover()
   await page.waitForTimeout(250)
   const archivedRowOptions = archivedRow
