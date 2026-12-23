@@ -2,7 +2,8 @@
  * Marketplace: the empty page, browsing, filters, a listing, installing, updating and
  * uninstalling, reporting, publishing, the author's own listings, and the moderator's
  * Review queue. `agentMarketplace` shoots the page LibreChat shows while
- * `marketplace.enabled` is off.
+ * `marketplace.enabled` is off, and `agentCategories` that page with the categories changed by
+ * `fixtures/agent-categories/librechat.yaml`.
  *
  * Needs `marketplace.enabled: true` and `interface.marketplace` with `use` and `publish`
  * in librechat.yaml (see the README). Sends no messages, so it needs no model stand-in.
@@ -33,6 +34,8 @@ interface DemoAgent {
   card: Card
   instructions: string
   conversation_starters?: string[]
+  /** The agent's own category, which the Agent Marketplace groups by. Default: `general`. */
+  category?: string
 }
 
 const SOURCE_TYPE: Record<Kind, string> = {
@@ -231,7 +234,7 @@ async function createAgent(api: Api, agent: DemoAgent, skills: string[] = []): P
     instructions: agent.instructions,
     provider: 'openAI',
     model: 'gpt-4o',
-    category: 'general',
+    category: agent.category ?? 'general',
     ...(agent.conversation_starters && { conversation_starters: agent.conversation_starters }),
     ...(skills.length > 0 && { skills, skills_enabled: true, skills_scope: 'selected' }),
   })
@@ -552,4 +555,41 @@ export async function agentMarketplace(ctx: GuideContext) {
   await page.getByText(SUPPORT_AGENT.card.name).first().waitFor({ timeout: 30_000 })
   await settle(page, 900)
   await shoot('agent-marketplace')
+}
+
+/** One agent for a built-in category, one for the renamed one and one for the added one. */
+const CATEGORIZED_AGENTS: DemoAgent[] = [
+  { ...SUPPORT_AGENT, category: 'aftersales' },
+  {
+    card: {
+      name: 'Study Buddy',
+      summary: 'Explains a topic, then quizzes you on it',
+      category: 'Learning',
+    },
+    instructions: 'Explain the topic simply, then ask three short questions about it.',
+    category: 'Education',
+  },
+  {
+    card: {
+      name: 'Onboarding Helper',
+      summary: 'Answers common questions from new colleagues',
+      category: 'People',
+    },
+    instructions: 'Answer questions about a first week at work in short, friendly steps.',
+    category: 'hr',
+  },
+]
+
+/** The Agent Marketplace after `librechat.yaml` adds one category and renames another. */
+export async function agentCategories(ctx: GuideContext) {
+  const { page, baseURL, shoot } = ctx
+  const { sam } = await prepareAccounts(ctx)
+  for (const agent of CATEGORIZED_AGENTS) {
+    await shareWithEveryone(sam, 'agent', await createAgent(sam, agent))
+  }
+  await page.goto(`${baseURL}${MARKETPLACE}/all`)
+  await page.getByRole('tab', { name: /Customer Success/ }).waitFor({ timeout: 30_000 })
+  await page.getByText(SUPPORT_AGENT.card.name).first().waitFor({ timeout: 30_000 })
+  await settle(page, 900)
+  await shoot('agent-categories')
 }

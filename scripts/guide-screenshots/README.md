@@ -21,6 +21,7 @@ pnpm guide-shots skills
 pnpm guide-shots mcp
 pnpm guide-shots marketplace
 pnpm guide-shots agent-marketplace
+pnpm guide-shots agent-categories
 pnpm guide-shots voice
 ```
 
@@ -222,6 +223,7 @@ The script plays the event source itself: it adds a webhook source and posts a s
 - `pnpm guide-shots skills` shoots the [Skills](/docs/user_guides/skills) guide and refreshes the skills screens on the [Skills](/docs/features/skills) feature page, the [Agents](/docs/user_guides/agents#add-skills) guide and the [Composer](/docs/features/composer) page: the empty and filled **Skills** panel, the **New skill**, **Upload skill** and **Install from GitHub** dialogs, the `$` and **+** menus, chats where a skill is picked or chosen by the model, a skill's files, the edit, share and delete dialogs, the skill picker in the Agent Builder, and the full-page editor. Uses the `chatting` server and model stand-in (`GUIDE_MODEL_PORT`), with default `interface.skills.githubImport` (`true`). The GitHub response that lists several skills is mocked in the browser, so nothing is downloaded during capture. Resetting the demo account also deletes its skills.
 - `pnpm guide-shots marketplace` shoots the [Marketplace](/docs/user_guides/marketplace) guide and refreshes the [Marketplace](/docs/features/marketplace) and [Agents](/docs/features/agents#agent-marketplace) pages: the empty page, browsing, filters, a listing, installing, updating and uninstalling, a report, the publish dialog, the author's listings, the Review queue with its dot, reports, a takedown and the empty queue. It creates three demo accounts and all listings through the API. Set `marketplace.enabled: true` and `interface.marketplace` with `use: true` and `publish: true` in `librechat.yaml`, with registration enabled and email unset. It sends no messages, so it needs no model stand-in. It gives the `USER` role permission to share prompts, skills and agents, so use a throwaway database.
 - `pnpm guide-shots agent-marketplace` shoots the default Agent Marketplace for the [Agents](/docs/features/agents#agent-marketplace) page. Uses the same server with `marketplace.enabled: false`.
+- `pnpm guide-shots agent-categories` shoots that page again with its categories changed, for the same section. Start LibreChat with `fixtures/agent-categories/librechat.yaml` as its `librechat.yaml`, with registration enabled and email unset. It needs no model stand-in.
 
 ## Reviewing a refresh
 
