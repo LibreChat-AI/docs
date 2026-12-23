@@ -113,6 +113,7 @@ function deleteUserData(target) {
   db.promptgroups.deleteMany({ author: id })
   db.agents.deleteMany({ author: id })
   db.actions.deleteMany({ user: id })
+  db.mcpservers.deleteMany({ author: id })
   db.users.deleteOne({ _id: id })
 }
 
