@@ -223,6 +223,8 @@ export interface ScriptedReply {
   toolCall?: { name: string; args: Record<string, unknown>; preface?: string }
   /** Calls several tools in one turn, when each matching tool is offered by the request. */
   toolCalls?: { name: string; args: Record<string, unknown> }[]
+  /** Refuses the request instead of answering, as a provider that rejects it does. */
+  refuse?: boolean
 }
 
 const FALLBACK_REPLY: ScriptedReply = {
@@ -302,6 +304,11 @@ export class ModelStandIn {
 
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
     const reply = this.find(messageText(lastUser))
+    if (reply.refuse) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'The model refused the request.' } }))
+      return
+    }
     const afterTool = messages[messages.length - 1]?.role === 'tool'
     const requestedTools = reply.toolCalls ?? (reply.toolCall ? [reply.toolCall] : [])
     if (requestedTools.length > 0 && !afterTool) {

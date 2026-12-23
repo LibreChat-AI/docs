@@ -9,12 +9,14 @@
  *   slack-origin            add one generic conversation started from a Slack channel (#general)
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
+ *   schedules-due           make the account's active schedules due now, so the next pass runs them
+ *   set-role                set only the account's role (pass ROLE), without seeding chats
  *
  * Optional with seed:
  *   ROLE="USER"       set the account's role (the first account on a server is ADMIN)
  *   EXTRAS="1"        also add saved memories and two archived chats, and let
  *                     regular users create Agent API keys
- *   SHARE_PERMS="1"   grant the USER role people-picker, project-sharing, and
+ *   SHARE_PERMS="1"   grant the USER role people-picker, project-sharing, skill-sharing, and
  *                     shared-link permissions, and seed the demo "Design Team" group
  *   SHARE_CHATS="0"   when combined with SHARE_PERMS="1" (or ACTION="set-share-perms"),
  *                     disable PROJECTS.SHARE_CHATS so the dialog opens as "Share link to chat"
@@ -77,12 +79,18 @@ function deleteUserData(target) {
     .find({ author: id }, { _id: 1 })
     .toArray()
     .map((group) => group._id)
+  const skillIds = db.skills
+    .find({ author: id }, { _id: 1 })
+    .toArray()
+    .map((skill) => skill._id)
   db.aclentries.deleteMany({
     $or: [
       { principalId: id },
-      { resourceId: { $in: [...agentIds, ...promptGroupIds, ...projectIds] } },
+      { resourceId: { $in: [...agentIds, ...promptGroupIds, ...projectIds, ...skillIds] } },
     ],
   })
+  db.skillfiles.deleteMany({ skillId: { $in: skillIds } })
+  db.skills.deleteMany({ author: id })
   if (projectIds.length > 0) {
     db.projectchats.deleteMany({
       $or: [{ projectId: { $in: projectIds } }, { user: userId }],
@@ -91,10 +99,24 @@ function deleteUserData(target) {
     db.projectchats.deleteMany({ user: userId })
   }
   db.chatprojects.deleteMany({ user: userId })
+  // Marketplace data: the account's listings with their versions, reports and installs.
+  const listingIds = db.listings
+    .find({ ownerId: id }, { _id: 1 })
+    .toArray()
+    .map((listing) => listing._id)
+  for (const name of ['listingversions', 'listingreports', 'listingjobs', 'installs']) {
+    db.getCollection(name).deleteMany({ listingId: { $in: listingIds } })
+  }
+  db.installs.deleteMany({ userId: id })
+  db.listings.deleteMany({ ownerId: id })
+  db.aclentries.deleteMany({ resourceId: { $in: listingIds } })
   db.prompts.deleteMany({ $or: [{ author: id }, { groupId: { $in: promptGroupIds } }] })
   db.promptgroups.deleteMany({ author: id })
   db.agents.deleteMany({ author: id })
   db.actions.deleteMany({ user: id })
+  db.schedules.deleteMany({ user: id })
+  db.scheduleruns.deleteMany({ user: id })
+  db.mcpservers.deleteMany({ author: id })
   db.users.deleteOne({ _id: id })
 }
 
@@ -139,6 +161,9 @@ if (ACTION === 'set-share-perms') {
         'permissions.AGENTS.SHARE': true,
         'permissions.AGENTS.SHARE_GROUPS': true,
         'permissions.AGENTS.SHARE_PUBLIC': true,
+        'permissions.SKILLS.SHARE': true,
+        'permissions.SKILLS.SHARE_GROUPS': true,
+        'permissions.SKILLS.SHARE_PUBLIC': true,
       },
     },
   )
@@ -233,9 +258,29 @@ if (ACTION === 'mark-context-reloaded' || ACTION === 'clear-context-reloaded') {
   quit(0)
 }
 
+if (ACTION === 'set-role') {
+  if (!user || typeof ROLE === 'undefined' || !ROLE) {
+    print(`ERROR: set-role needs ROLE and an existing account (${GUIDE_EMAIL})`)
+    quit(1)
+  }
+  db.users.updateOne({ _id: user._id }, { $set: { role: ROLE } })
+  print(`set-role ${GUIDE_EMAIL} ${ROLE}`)
+  quit(0)
+}
+
+if (ACTION === 'schedules-due') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  db.schedules.updateMany({ user: user._id, enabled: true }, { $set: { nextRunAt: new Date() } })
+  print(`schedules-due ${GUIDE_EMAIL}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
   print(
-    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", or "clear-context-reloaded"',
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", "clear-context-reloaded", "schedules-due", or "set-role"',
   )
   quit(1)
 }
@@ -430,6 +475,9 @@ if (typeof SHARE_PERMS !== 'undefined' && SHARE_PERMS === '1') {
         'permissions.AGENTS.SHARE': true,
         'permissions.AGENTS.SHARE_GROUPS': true,
         'permissions.AGENTS.SHARE_PUBLIC': true,
+        'permissions.SKILLS.SHARE': true,
+        'permissions.SKILLS.SHARE_GROUPS': true,
+        'permissions.SKILLS.SHARE_PUBLIC': true,
       },
     },
   )

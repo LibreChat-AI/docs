@@ -12,11 +12,17 @@ pnpm guide-shots memories
 pnpm guide-shots chatting
 pnpm guide-shots models
 pnpm guide-shots files
+pnpm guide-shots code-and-artifacts
 pnpm guide-shots agents
 pnpm guide-shots automations
 pnpm guide-shots projects
 pnpm guide-shots sharing-and-organizing
 pnpm guide-shots skills
+pnpm guide-shots mcp
+pnpm guide-shots marketplace
+pnpm guide-shots agent-marketplace
+pnpm guide-shots agent-categories
+pnpm guide-shots voice
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -98,6 +104,8 @@ pnpm guide-shots getting-started
 | `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
 | `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
 | `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
+| `GUIDE_SPEECH_PORT`  | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
+| `GUIDE_MCP_PORT`     | `4013`                | Port of the demo MCP servers (the `mcp` guide)                  |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
 
@@ -131,6 +139,29 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 
 Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
 
+## The `voice` guide
+
+`pnpm guide-shots voice` shoots the microphone button, a recording, its transcription and the text it leaves, a blocked microphone, a silent recording, reading a reply aloud, and the Speech tab with either engine. It uses the same server and model stand-in as the `chatting` guide, needs no search service, and starts a small OpenAI-compatible speech stand-in on `GUIDE_SPEECH_PORT`. Add it to `librechat.yaml`, without a `speechTab`, so the run starts on the **Browser** engine:
+
+```yaml
+speech:
+  stt:
+    allowedAddresses: ['127.0.0.1:4012']
+    openai:
+      url: 'http://127.0.0.1:4012/v1/audio/transcriptions'
+      apiKey: 'sk-demo'
+      model: 'whisper-1'
+  tts:
+    allowedAddresses: ['127.0.0.1:4012']
+    openai:
+      url: 'http://127.0.0.1:4012/v1/audio/speech'
+      apiKey: 'sk-demo'
+      model: 'tts-1'
+      voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer']
+```
+
+It runs the full Chromium build, because the headless shell has no microphone; point `GUIDE_BROWSER_PATH` at a full build too. Chromium records a WAV file the script generates, once with sound and once silent, and permission is really denied before the blocked shot. A headless browser has no speech recognition service and no installed voices, so the **Browser** engine is shown only in Settings, with an empty **Voice** row.
+
 ## The `agents` guide
 
 `pnpm guide-shots agents` shoots the Agent Builder (empty and filled in), Model Parameters, the Tool Library, the Web Search keys dialog, an Action, File Search files, an MCP server's tools and approval modes, Version History, the Share dialog, the agent list with a copy, the Delete Agent dialog, the agent in the model picker, a new chat with the agent, and a tool approval before and after **Always allow**. It uses the same server and model stand-in as the `chatting` guide and the RAG API stand-in of the `files` guide (`RAG_API_URL=http://127.0.0.1:4011`), plus a `librechat.yaml` with one MCP server and tool approval:
@@ -160,12 +191,39 @@ endpoints:
 
 `fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
 
-## The `automations`, `projects`, `sharing-and-organizing`, and `skills` targets
+## The `mcp` guide
 
-- `pnpm guide-shots automations` shoots the [Scheduled Chats](/docs/features/scheduled_chats) screens: the Automations side panel with active and paused schedules and an open **More options** menu, the schedule editor in the side panel, and the time picker popover. Set `interface.schedules: true` in `librechat.yaml` and `SCHEDULES_SINGLE_PROCESS=true` (or `USE_REDIS_STREAMS=true`) in the server environment, with email unset.
+`pnpm guide-shots mcp` shoots servers in the composer menu, the **Show All** dialog and the side panel, the values a server asks for, an OAuth sign-in and its result pages, the messages for a server that is down or refuses a key, tool calls with an approval, a sign-in inside a reply and a failed call, and adding, editing, sharing, deleting and revoking. It uses the same server and model stand-in as the `chatting` guide, without a search service, plus demo MCP servers:
+
+1. Run `node scripts/guide-screenshots/fixtures/mcp/servers.mjs` and leave it running. It serves six small MCP servers with fixed answers, and a stand-in OAuth sign-in with its own consent page. No real service or account is involved.
+2. Start LibreChat after it, with `fixtures/mcp/librechat.yaml` as its `librechat.yaml`. If you change `GUIDE_MCP_PORT`, change the port in that file too.
+
+The guide takes servers down and ends sign-ins through the demo servers' `/control` address, so every state is one LibreChat really reached. A full run reconnects often enough that LibreChat's MCP circuit breaker can still be open for the failed call, whose line then shows that instead of the server's error: retake it on a freshly started server with `GUIDE_STEPS=trouble`. Two things differ on screen: links that would show this machine's address show an `example.com` host instead, and the sign-in result pages open on the client port, because a dev backend serves no client.
+
+Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, to repeat them with the account of an earlier full run. The names are the keys of `SECTIONS` in `guides/mcp.ts`.
+
+## The `automations` target
+
+`pnpm guide-shots automations` shoots the [Automations](/docs/user_guides/automations) guide and the [Scheduled Chats](/docs/features/scheduled_chats) screens: creating, running, editing and deleting a schedule, a run's chat, the **Activity** page, a run that waits for an approval, one that went without an MCP server, a schedule that turned itself off, an event trigger on a webhook source with its **Tool access** and test dialogs, and **Background sign-in**. It uses the same server and model stand-in as the `chatting` guide, plus local stand-ins for everything else:
+
+1. Run `node scripts/guide-screenshots/fixtures/mcp/servers.mjs`, as for the `mcp` target.
+2. Run `node scripts/guide-screenshots/fixtures/automations/identity.mjs`, a local OpenID provider that signs in the demo person. Its header has the command that makes its certificate.
+3. Start LibreChat after both, with `fixtures/automations/librechat.yaml` as its `librechat.yaml` and:
+   - `USE_REDIS=true` and `USE_REDIS_STREAMS=true` with a Redis server, which a run that waits for an approval needs.
+   - `ALLOW_SOCIAL_LOGIN=true`, `ALLOW_SOCIAL_REGISTRATION=true`, `OPENID_CLIENT_ID=librechat`, any `OPENID_CLIENT_SECRET` and `OPENID_SESSION_SECRET`, `OPENID_ISSUER=https://localhost:4014`, `OPENID_SCOPE="openid profile email offline_access"`, `OPENID_CALLBACK_URL=/oauth/openid/callback` and `OPENID_BUTTON_LABEL="Continue with Acme"`.
+   - `NODE_EXTRA_CA_CERTS` pointing at that certificate.
+
+The script plays the event source itself: it adds a webhook source and posts a signed delivery to it. `GUIDE_STEPS=events,activity` shoots only those sections (the sections before them still run, without shooting), and `GUIDE_SNAPSHOTS=1` saves the accessibility tree of each state in `screenshot-diagnostics/`. The `backgroundSignIn` section starts the demo account over, so it runs last.
+
+## The `projects`, `sharing-and-organizing`, and `skills` targets
+
+- `pnpm guide-shots code-and-artifacts` shoots the [Running Code and Artifacts](/docs/user_guides/code_and_artifacts) guide and refreshes the [Code Interpreter](/docs/features/code_interpreter) and [Artifacts](/docs/features/artifacts) pages: the **Run Code** and **Artifacts** switches, an attached CSV, the error after turning **Run Code** off, code block buttons, **Wrap lines**, the Artifacts panel (preview, code, versions, shared chat, diagram export), and both tools on an agent. Uses the `chatting` server and model stand-in with `interface.runCode: true` and shared links on (`ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`). No code runs, so it needs no Code Interpreter service. The React preview loads the Sandpack bundler from the internet.
 - `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) and [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) project screens: the **New Project** dialog, the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), the file removal confirmation dialog, the **Share** project dialog with people and groups, and the full `/workspace/projects/<id>` workspace with **Shared chats**. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset.
 - `pnpm guide-shots sharing-and-organizing` shoots the [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) guide and refreshes the [Shareable Links](/docs/features/shareable_links) and [Sidebar and Navigation](/docs/features/navigation) screens: the **Chat options** menu with a pinned chat in the sidebar, the **Filter and sort chats** menu with its **Filter** submenu open, the **Add Bookmarks** header menu, the **Bookmarks** side panel, archived chats in the sidebar, the **Share link to chat** dialog, the **Manage Access** dialog, the **Share chat** dialog with **Share with project**, the **Shared chats** table in **Settings > Data controls**, and the read-only shared link view. Uses the `chatting` server and model stand-in with `ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`, and `SHARED_LINKS_SNAPSHOT_FILES=true`. Any localhost share URL is rewritten to `https://chat.example.com/share/demo-launch-plan` before shooting.
-- `pnpm guide-shots skills` shoots the [Skills](/docs/features/skills) feature page and the [Agents](/docs/user_guides/agents#add-skills) guide's skills screens: the **Skills** side panel with the **Create Skill** menu open (**New skill**, **Import from file**, **Install from GitHub**) and the **Install from GitHub** dialog filled with a public demo command (`npx skills add vercel-labs/agent-skills@web-design-guidelines`). Uses a standard server with registration enabled, email unset, and default `interface.skills.githubImport` (`true`), with no live GitHub download during capture.
+- `pnpm guide-shots skills` shoots the [Skills](/docs/user_guides/skills) guide and refreshes the skills screens on the [Skills](/docs/features/skills) feature page, the [Agents](/docs/user_guides/agents#add-skills) guide and the [Composer](/docs/features/composer) page: the empty and filled **Skills** panel, the **New skill**, **Upload skill** and **Install from GitHub** dialogs, the `$` and **+** menus, chats where a skill is picked or chosen by the model, a skill's files, the edit, share and delete dialogs, the skill picker in the Agent Builder, and the full-page editor. Uses the `chatting` server and model stand-in (`GUIDE_MODEL_PORT`), with default `interface.skills.githubImport` (`true`). The GitHub response that lists several skills is mocked in the browser, so nothing is downloaded during capture. Resetting the demo account also deletes its skills.
+- `pnpm guide-shots marketplace` shoots the [Marketplace](/docs/user_guides/marketplace) guide and refreshes the [Marketplace](/docs/features/marketplace) and [Agents](/docs/features/agents#agent-marketplace) pages: the empty page, browsing, filters, a listing, installing, updating and uninstalling, a report, the publish dialog, the author's listings, the Review queue with its dot, reports, a takedown and the empty queue. It creates three demo accounts and all listings through the API. Set `marketplace.enabled: true` and `interface.marketplace` with `use: true` and `publish: true` in `librechat.yaml`, with registration enabled and email unset. It sends no messages, so it needs no model stand-in. It gives the `USER` role permission to share prompts, skills and agents, so use a throwaway database.
+- `pnpm guide-shots agent-marketplace` shoots the default Agent Marketplace for the [Agents](/docs/features/agents#agent-marketplace) page. Uses the same server with `marketplace.enabled: false`.
+- `pnpm guide-shots agent-categories` shoots that page again with its categories changed, for the same section. Start LibreChat with `fixtures/agent-categories/librechat.yaml` as its `librechat.yaml`, with registration enabled and email unset. It needs no model stand-in.
 
 ## Reviewing a refresh
 

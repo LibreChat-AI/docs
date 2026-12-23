@@ -6,6 +6,7 @@
  * See scripts/guide-screenshots/README.md for the server setup this expects.
  */
 import { chromium } from 'playwright'
+import type { LaunchOptions } from 'playwright'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
@@ -21,6 +22,7 @@ import type { GuideContext, GuideRunner } from './guides/types'
 import agents from './guides/agents'
 import automations from './guides/automations'
 import chatting from './guides/chatting'
+import codeAndArtifacts from './guides/code-and-artifacts'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
 import projects from './guides/projects'
@@ -29,9 +31,12 @@ import settings from './guides/settings'
 import sharingAndOrganizing from './guides/sharing-and-organizing'
 import skills from './guides/skills'
 import integrations from './guides/integrations'
+import marketplace, { agentCategories, agentMarketplace } from './guides/marketplace'
+import mcp from './guides/mcp'
 import memories from './guides/memories'
 import models from './guides/models'
 import toolApproval from './guides/tool-approval'
+import voice, { VOICE_BROWSER_ARGS } from './guides/voice'
 
 const GUIDES: Record<string, GuideRunner> = {
   'getting-started': gettingStarted,
@@ -40,14 +45,28 @@ const GUIDES: Record<string, GuideRunner> = {
   integrations,
   'tool-approval': toolApproval,
   chatting,
+  marketplace,
+  'agent-marketplace': agentMarketplace,
+  'agent-categories': agentCategories,
+  mcp,
   memories,
   models,
   files,
+  'code-and-artifacts': codeAndArtifacts,
   agents,
   automations,
   projects,
   'sharing-and-organizing': sharingAndOrganizing,
   skills,
+  voice,
+}
+
+/** Launch options for guides that need more than the default headless shell. */
+const LAUNCH_OPTIONS: Record<string, LaunchOptions> = {
+  // The local identity provider for background sign-in has a self-signed certificate.
+  automations: { args: ['--ignore-certificate-errors'] },
+  // The headless shell has no microphone support, so this one runs the full Chromium.
+  voice: { channel: 'chromium', args: VOICE_BROWSER_ARGS },
 }
 
 function env(name: string, fallback?: string): string {
@@ -74,9 +93,8 @@ async function main() {
   const mail = new MailSink()
   await mail.start(smtpPort)
 
-  const browser = await chromium.launch({
-    executablePath: process.env.GUIDE_BROWSER_PATH?.trim() || undefined,
-  })
+  const executablePath = process.env.GUIDE_BROWSER_PATH?.trim() || undefined
+  const browser = await chromium.launch({ ...LAUNCH_OPTIONS[guide], executablePath })
   const context = await browser.newContext({
     viewport: DESKTOP,
     deviceScaleFactor: DEVICE_SCALE_FACTOR,
