@@ -18,6 +18,7 @@ pnpm guide-shots automations
 pnpm guide-shots projects
 pnpm guide-shots sharing-and-organizing
 pnpm guide-shots skills
+pnpm guide-shots mcp
 pnpm guide-shots marketplace
 pnpm guide-shots agent-marketplace
 pnpm guide-shots voice
@@ -103,6 +104,7 @@ pnpm guide-shots getting-started
 | `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
 | `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
 | `GUIDE_SPEECH_PORT`  | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
+| `GUIDE_MCP_PORT`     | `4013`                | Port of the demo MCP servers (the `mcp` guide)                  |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
 
@@ -187,6 +189,17 @@ endpoints:
 ```
 
 `fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
+
+## The `mcp` guide
+
+`pnpm guide-shots mcp` shoots servers in the composer menu, the **Show All** dialog and the side panel, the values a server asks for, an OAuth sign-in and its result pages, the messages for a server that is down or refuses a key, tool calls with an approval, a sign-in inside a reply and a failed call, and adding, editing, sharing, deleting and revoking. It uses the same server and model stand-in as the `chatting` guide, without a search service, plus demo MCP servers:
+
+1. Run `node scripts/guide-screenshots/fixtures/mcp/servers.mjs` and leave it running. It serves six small MCP servers with fixed answers, and a stand-in OAuth sign-in with its own consent page. No real service or account is involved.
+2. Start LibreChat after it, with `fixtures/mcp/librechat.yaml` as its `librechat.yaml`. If you change `GUIDE_MCP_PORT`, change the port in that file too.
+
+The guide takes servers down and ends sign-ins through the demo servers' `/control` address, so every state is one LibreChat really reached. Two things differ on screen: links that would show this machine's address show an `example.com` host instead, and the sign-in result pages open on the client port, because a dev backend serves no client.
+
+Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, to repeat them with the account of an earlier full run. The names are the keys of `SECTIONS` in `guides/mcp.ts`.
 
 ## The `automations`, `projects`, `sharing-and-organizing`, and `skills` targets
 
