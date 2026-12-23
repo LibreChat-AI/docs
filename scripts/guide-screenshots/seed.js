@@ -9,6 +9,7 @@
  *   slack-origin            add one generic conversation started from a Slack channel (#general)
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
+ *   schedules-due           make the account's active schedules due now, so the next pass runs them
  *   set-role                set only the account's role (pass ROLE), without seeding chats
  *
  * Optional with seed:
@@ -113,6 +114,8 @@ function deleteUserData(target) {
   db.promptgroups.deleteMany({ author: id })
   db.agents.deleteMany({ author: id })
   db.actions.deleteMany({ user: id })
+  db.schedules.deleteMany({ user: id })
+  db.scheduleruns.deleteMany({ user: id })
   db.mcpservers.deleteMany({ author: id })
   db.users.deleteOne({ _id: id })
 }
@@ -265,9 +268,19 @@ if (ACTION === 'set-role') {
   quit(0)
 }
 
+if (ACTION === 'schedules-due') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  db.schedules.updateMany({ user: user._id, enabled: true }, { $set: { nextRunAt: new Date() } })
+  print(`schedules-due ${GUIDE_EMAIL}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
   print(
-    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", "clear-context-reloaded", or "set-role"',
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", "clear-context-reloaded", "schedules-due", or "set-role"',
   )
   quit(1)
 }
