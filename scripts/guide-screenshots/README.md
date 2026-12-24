@@ -10,6 +10,7 @@ pnpm guide-shots tool-approval
 pnpm guide-shots prompts
 pnpm guide-shots memories
 pnpm guide-shots chatting
+pnpm guide-shots conversation-summary
 pnpm guide-shots models
 pnpm guide-shots files
 pnpm guide-shots code-and-artifacts
@@ -123,6 +124,10 @@ Every run starts by deleting the demo account, so it can be repeated. Run it aga
 | `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
 
 Set `interface.contextCost: true` in `librechat.yaml` so the context popover shows **Last response** and **Cost so far**. Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are. The run also seeds one generic Slack-origin conversation (`#general` in `acme-demo`) directly in MongoDB to capture the sidebar Slack mark, header chip, and **Open in Slack** button.
+
+## The `conversation-summary` target
+
+`pnpm guide-shots conversation-summary` shoots the opened summary card of a compacted chat for [Usage and Context](/docs/features/usage#conversation-summary). The chat and its stored summary are seeded, so it sends no messages and needs no model stand-in or search service. Use the server settings of the `chatting` guide: sign-up open, email unset, two-factor authentication optional, and `OPENAI_API_KEY` set to any placeholder.
 
 ## The `models` guide
 
