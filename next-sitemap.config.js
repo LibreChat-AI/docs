@@ -1,6 +1,14 @@
-const { isPageAddress } = require('./scripts/sitemap.cjs')
+const { isPageAddress, lastModifiedByPage } = require('./scripts/sitemap.cjs')
 
 const ARCHIVED_DOCS_PATH_RE = /^\/v\d+\.\d+(?:\.\d+|\.x)?(?:-rc\d*)?(?:\/|$)/
+
+const { VERCEL, VERCEL_GIT_REPO_OWNER, VERCEL_GIT_REPO_SLUG } = process.env
+const lastModified = lastModifiedByPage(__dirname, {
+  // Only the Vercel build deepens its clone; a developer's checkout is left alone.
+  remote: VERCEL
+    ? `https://github.com/${VERCEL_GIT_REPO_OWNER || 'LibreChat-AI'}/${VERCEL_GIT_REPO_SLUG || 'docs'}.git`
+    : undefined,
+})
 
 /** @type {import('next-sitemap').IConfig} */
 module.exports = {
@@ -15,6 +23,7 @@ module.exports = {
   },
   changefreq: 'weekly',
   priority: 0.7,
+  autoLastmod: false,
   exclude: ['*/_meta', '/v*.*.x/docs*', '/v*.*.*/docs*', '/v*.*-rc*/docs*', '/v*.*.*-rc*/docs*'],
   // Per-route freshness + priority so search engines crawl the home page and
   // docs more aggressively than legal/utility pages.
@@ -42,7 +51,8 @@ module.exports = {
       loc: path,
       changefreq,
       priority,
-      lastmod: new Date().toISOString(),
+      // Pages built from code rather than a content file have no date.
+      lastmod: lastModified.get(path),
     }
   },
 }
