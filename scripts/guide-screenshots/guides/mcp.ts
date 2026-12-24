@@ -1,8 +1,8 @@
 /**
- * MCP tools: finding servers in the composer, the Show All dialog and the side panel, saving
- * the values a server asks for, signing in with OAuth, the messages for a server that is down,
- * refuses a key or needs a new sign-in, tool calls and their approval in a reply, and adding,
- * editing, sharing and deleting a server.
+ * MCP tools: finding servers in the composer, the Show All dialog and the side panel, the
+ * dialog for a server's values and connection, signing in with OAuth, the messages for a server
+ * that is down, refuses a key or needs a new sign-in, tool calls and their approval in a reply,
+ * and adding, editing, sharing, deleting and disconnecting a server.
  *
  * Uses the `chatting` server and model stand-in with `fixtures/mcp/librechat.yaml`, and the demo
  * MCP servers in `fixtures/mcp/servers.mjs`, which have to run before LibreChat starts.
@@ -89,6 +89,12 @@ async function closeDialogs(page: Page): Promise<void> {
     await page.keyboard.press('Escape')
     await page.waitForTimeout(300)
   }
+}
+
+/** Closes one dialog with its own button: Escape is lost once `settle` has moved focus away. */
+async function closeDialog(dialog: Locator): Promise<void> {
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+  await dialog.waitFor({ state: 'hidden' })
 }
 
 /** Changes what the demo servers do, such as taking one down. */
@@ -214,7 +220,7 @@ async function printPublicLinks(page: Page, origin: string): Promise<void> {
   }, origin)
 }
 
-/** Values to enter, a refused key, an OAuth sign-in, and a server that is down. */
+/** The values a server asks for, a refused key, a changed value and an OAuth sign-in. */
 async function connecting({ page, baseURL, shoot }: GuideContext) {
   await newChat(page, baseURL)
   const palette = await openPalette(page)
@@ -225,12 +231,14 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
   await snapshot(page, 'variables')
   await shoot('configure-variables', { clip: dialog })
 
-  await dialog.locator('input').nth(0).fill('an-old-key')
-  await dialog.locator('input').nth(1).fill('metric')
+  await dialog.getByLabel(/^Weather API key/).fill('an-old-key')
+  await dialog.getByLabel(/^Units/).fill('metric')
   await dialog.getByRole('button', { name: 'Connect', exact: true }).click()
-  await page.waitForTimeout(2500)
-  await snapshot(page, 'variables-saved')
-  await closeDialogs(page)
+  await dialog.getByText(/refused these values/).waitFor({ timeout: 30_000 })
+  await settle(page, 800)
+  await snapshot(page, 'values-refused')
+  await shoot('values-refused', { clip: dialog })
+  await closeDialog(dialog)
 
   await openPanel(page)
   await rowMenu(page, 'City Weather')
@@ -243,30 +251,33 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
   await rowMenu(page, 'City Weather')
   await page.getByRole('menuitem', { name: 'Configure' }).click()
   await dialog.waitFor()
-  await dialog.locator('input').nth(0).fill('demo-weather-key')
+  await dialog.getByLabel(/^Weather API key/).fill('demo-weather-key')
+  await dialog.getByLabel(/^Default city/).fill('Lisbon')
   await dialog.getByRole('button', { name: 'Connect', exact: true }).click()
-  await page.waitForTimeout(2500)
-  await snapshot(page, 'weather-saved')
-  await closeDialogs(page)
+  await dialog.getByRole('button', { name: 'Reconnect', exact: true }).waitFor({ timeout: 30_000 })
+  // A changed value turns the main button into Save.
+  await dialog.getByLabel(/^Units/).fill('imperial')
+  await dialog.getByRole('button', { name: 'Save', exact: true }).waitFor()
+  await settle(page, 800)
+  await snapshot(page, 'change-value')
+  await shoot('change-value', { clip: dialog })
+  await closeDialog(dialog)
 
   const menu = await rowMenu(page, 'Team Calendar')
   await shoot('server-actions', { clip: [row(page, 'Team Calendar'), menu], padding: 32 })
   await page.getByRole('menuitem', { name: 'Connect' }).click()
   const connect = page.getByRole('dialog', { name: /^Team Calendar/ })
-  await connect.waitFor({ timeout: 30_000 })
+  const signInLink = connect.getByRole('link', { name: /^Sign in/ })
+  await signInLink.waitFor({ timeout: 30_000 })
   await settle(page, 800)
   await snapshot(page, 'connect')
   await printPublicLinks(page, 'https://calendar.example.com')
   await shoot('connect-sign-in', { clip: connect })
 
-  const [popup] = await Promise.all([
-    page.context().waitForEvent('page'),
-    connect
-      .getByRole('link', { name: /^Sign.in/ })
-      .or(connect.getByRole('button', { name: /^Sign.in/ }))
-      .click(),
-  ])
+  const [popup] = await Promise.all([page.context().waitForEvent('page'), signInLink.click()])
   await popup.getByRole('link', { name: 'Allow' }).click()
+  // The dialog closes once connected and hands focus back, which would let the toast run out.
+  await connect.waitFor({ state: 'hidden', timeout: 45_000 })
   await holdToast(page, /authenticated successfully/)
   await snapshot(page, 'signed-in')
   await shoot('signed-in')
@@ -335,7 +346,7 @@ async function trouble({ page, baseURL, shoot }: GuideContext) {
   await control({ up: 'docs' })
 }
 
-/** Adding, editing, sharing and deleting a server, and revoking a sign-in. */
+/** Adding a server with each way of signing in. */
 async function managing({ page, baseURL, shoot }: GuideContext) {
   await page.setViewportSize(TALL)
   await newChat(page, baseURL)
@@ -383,7 +394,7 @@ async function managing({ page, baseURL, shoot }: GuideContext) {
   await snapshot(page, 'two-made')
 }
 
-/** Changing a server made in `managing`, and revoking a sign-in. */
+/** Changing a server made in `managing`, and disconnecting from one. */
 async function changing({ page, baseURL, shoot }: GuideContext) {
   await page.setViewportSize(TALL)
   await newChat(page, baseURL)
@@ -405,8 +416,7 @@ async function changing({ page, baseURL, shoot }: GuideContext) {
   await settle(page, 1000)
   await snapshot(page, 'share')
   await shoot('share-server', { clip: share })
-  await page.keyboard.press('Escape')
-  await share.waitFor({ state: 'hidden' })
+  await closeDialog(share)
 
   await edit.getByRole('button', { name: 'Delete MCP server Recipe Box' }).click()
   const remove = page
@@ -421,17 +431,22 @@ async function changing({ page, baseURL, shoot }: GuideContext) {
   await snapshot(page, 'deleted')
 
   await rowMenu(page, 'Team Calendar')
-  await page.getByRole('menuitem', { name: 'Revoke' }).click()
-  const revoke = page
-    .getByRole('dialog', { name: /^Revoke access/ })
-    .or(page.getByRole('alertdialog'))
-  await revoke.waitFor()
+  const disconnect = page.getByRole('menuitem', { name: 'Disconnect' })
+  if (!(await disconnect.isVisible())) {
+    // The idle connection was closed: connect again with the stored sign-in.
+    await page.getByRole('menuitem', { name: 'Connect' }).click()
+    await page.waitForTimeout(5000)
+    await rowMenu(page, 'Team Calendar')
+  }
+  await disconnect.click()
+  const confirm = page.getByRole('alertdialog')
+  await confirm.waitFor()
   await settle(page, 800)
-  await snapshot(page, 'revoke')
-  await shoot('revoke-access', { clip: revoke })
-  await revoke.getByRole('button', { name: 'Revoke' }).click()
+  await snapshot(page, 'disconnect')
+  await shoot('disconnect-confirm', { clip: confirm })
+  await confirm.getByRole('button', { name: 'Disconnect' }).click()
   await page.waitForTimeout(2500)
-  await snapshot(page, 'revoked')
+  await snapshot(page, 'disconnected')
 }
 
 /** The pages LibreChat shows after a sign-in, opened from the copied link as on another device. */
@@ -446,8 +461,8 @@ async function signInPages({ page, baseURL, shoot }: GuideContext) {
     await rowMenu(page, 'Team Calendar')
     await page.getByRole('menuitem', { name: /^(Connect|Reconnect)$/ }).click()
     const link = page
-      .getByRole('dialog', { name: /^Connect/ })
-      .getByRole('link', { name: /^Sign-in/ })
+      .getByRole('dialog', { name: /^Team Calendar/ })
+      .getByRole('link', { name: /^Sign in/ })
     await link.waitFor({ timeout: 30_000 })
     await page.goto((await link.getAttribute('href')) ?? '')
     await page.getByRole('link', { name: choice }).click()
