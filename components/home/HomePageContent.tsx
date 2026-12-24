@@ -504,6 +504,8 @@ function TrustedBySection({ t }: { t: HomeStrings }) {
                 height={company.imgHeight}
                 sizes="224px"
                 loading="eager"
+                // Without this React preloads every logo ahead of the hero image.
+                fetchPriority="low"
                 unoptimized={company.isSvg}
               />
               {/* Dark mode logo */}
@@ -516,6 +518,8 @@ function TrustedBySection({ t }: { t: HomeStrings }) {
                 height={company.imgHeight}
                 sizes="224px"
                 loading="eager"
+                // Without this React preloads every logo ahead of the hero image.
+                fetchPriority="low"
                 unoptimized={company.isSvg}
               />
             </figure>

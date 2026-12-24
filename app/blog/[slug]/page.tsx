@@ -46,6 +46,7 @@ export default async function BlogPostPage(props: PageProps) {
               post.ogMetaImage ?? post.ogImage ?? ogImageUrl({ title: post.title, type: 'blog' }),
             datePublished: new Date(date).toISOString(),
             authorName,
+            authorUrl: author ? `/authors/${author.id}` : undefined,
           }),
           breadcrumbSchema([
             { name: 'Blog', url: '/blog' },
@@ -111,6 +112,10 @@ export default async function BlogPostPage(props: PageProps) {
             width={post.ogImageWidth ?? 1200}
             height={post.ogImageHeight ?? 630}
             className="mt-6 h-auto w-full rounded-2xl border"
+            // The largest element of the first screen, shown at the article's 48rem width.
+            loading="eager"
+            fetchPriority="high"
+            sizes="(max-width: 768px) 100vw, 768px"
             unoptimized={post.ogImage.endsWith('.gif')}
           />
         )}
