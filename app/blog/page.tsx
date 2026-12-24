@@ -9,8 +9,9 @@ import { breadcrumbSchema } from '@/lib/structured-data'
 import type { Metadata } from 'next'
 
 export const metadata: Metadata = {
-  title: 'Blog',
-  description: 'Latest news and guides from the LibreChat team.',
+  title: { absolute: 'LibreChat Blog: News, Roadmaps and Setup Guides' },
+  description:
+    'Read the LibreChat blog: yearly roadmaps, project news, and step-by-step guides for running LibreChat with tools such as Ollama, LiteLLM and Podman.',
   alternates: { canonical: '/blog' },
 }
 
