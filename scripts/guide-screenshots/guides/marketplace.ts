@@ -148,6 +148,16 @@ const REJECTED_SKILL = {
 const REJECTION =
   'Please say which spreadsheet apps this works with, then submit it again. The rest looks good.'
 
+/** Alex's skill that is approved after their role lost the right to share with all users. */
+const UNSHARED_SKILL = {
+  card: {
+    name: 'meeting-minutes',
+    summary: 'Use when turning meeting notes into short minutes.',
+    category: 'Writing',
+  },
+  body: 'List who attended, what was decided and who does what next.',
+}
+
 /** Sam's submission, waiting in the Review queue. */
 const SUBMITTED_SKILL = {
   card: {
@@ -247,10 +257,12 @@ interface Published {
   versionId: string
 }
 
-const publish = (api: Api, kind: Kind, id: string, card: Card) =>
+/** `audience: 'tenant'` is what **All users** sends: the server shares the listing on approval. */
+const publish = (api: Api, kind: Kind, id: string, card: Card, audience?: 'tenant') =>
   api<Published>('POST', '/api/marketplace/listings', {
     source: { type: SOURCE_TYPE[kind], id },
     card,
+    ...(audience && { audience }),
   })
 
 /** What "All users" does: every account on the server can open the resource. */
@@ -489,7 +501,8 @@ export default async function marketplace(ctx: GuideContext) {
   await shoot('review-history')
 
   // --- Moderation, with Alex as a moderator --------------------------------------
-  await publish(sam, 'skill', await createSkill(sam, SUBMITTED_SKILL), SUBMITTED_SKILL.card)
+  const submitted = await createSkill(sam, SUBMITTED_SKILL)
+  await publish(sam, 'skill', submitted, SUBMITTED_SKILL.card, 'tenant')
   setRole(mongoURI, DEMO_USER.email, 'ADMIN')
   const queueButton = page.getByRole('link', { name: /Review queue/ })
   await goto(MARKETPLACE, queueButton)
@@ -542,6 +555,28 @@ export default async function marketplace(ctx: GuideContext) {
   }
   await goto(REVIEW, page.getByText('No pending reviews'))
   await shoot('review-empty')
+
+  // --- Approved, but not shared: the author may no longer share with all users ------
+  setRole(mongoURI, DEMO_USER.email, 'USER')
+  const unshared = await publish(
+    alex,
+    'skill',
+    await createSkill(alex, UNSHARED_SKILL),
+    UNSHARED_SKILL.card,
+    'tenant',
+  )
+  await morgan('PUT', '/api/roles/USER/skills', { SHARE_PUBLIC: false })
+  const { shared } = await morgan<{ shared?: boolean }>(
+    'POST',
+    `/api/marketplace/versions/${unshared.versionId}/approve`,
+    {},
+  )
+  if (shared !== false) {
+    throw new Error(`Expected an approval that could not share, got shared=${shared}`)
+  }
+  await morgan('PUT', '/api/roles/USER/skills', { SHARE_PUBLIC: true })
+  await goto(listing(unshared), page.getByText('Approved, but not shared with all users'))
+  await shoot('listing-unshared')
 }
 
 /** The Agent Marketplace: what the same address shows while `marketplace.enabled` is off. */
