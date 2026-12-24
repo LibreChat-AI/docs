@@ -193,7 +193,7 @@ endpoints:
 
 ## The `mcp` guide
 
-`pnpm guide-shots mcp` shoots servers in the composer menu, the **Show All** dialog and the side panel, the values a server asks for, an OAuth sign-in and its result pages, the messages for a server that is down or refuses a key, tool calls with an approval, a sign-in inside a reply and a failed call, and adding, editing, sharing, deleting and revoking. It uses the same server and model stand-in as the `chatting` guide, without a search service, plus demo MCP servers:
+`pnpm guide-shots mcp` shoots servers in the composer menu, the **Show All** dialog and the side panel, a server's dialog (empty, with refused values, with a changed value and at the sign-in step), the OAuth sign-in result pages, the messages for a server that is down or refuses a key, tool calls with an approval, a sign-in inside a reply and a failed call, and adding, editing, sharing, deleting and disconnecting. It uses the same server and model stand-in as the `chatting` guide, without a search service, plus demo MCP servers:
 
 1. Run `node scripts/guide-screenshots/fixtures/mcp/servers.mjs` and leave it running. It serves six small MCP servers with fixed answers, and a stand-in OAuth sign-in with its own consent page. No real service or account is involved.
 2. Start LibreChat after it, with `fixtures/mcp/librechat.yaml` as its `librechat.yaml`. If you change `GUIDE_MCP_PORT`, change the port in that file too.
