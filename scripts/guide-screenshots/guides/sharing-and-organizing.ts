@@ -225,7 +225,7 @@ export default async function sharingAndOrganizing({
   await settle(page, 600)
 
   // Pin Summarize meeting notes through the sidebar menu so the Pinned section is visible.
-  const pinRow = page.getByRole('button', { name: /Summarize meeting notes/ }).first()
+  const pinRow = page.getByRole('link', { name: /Summarize meeting notes/ }).first()
   await pinRow.hover()
   await page.waitForTimeout(250)
   await pinRow
@@ -245,6 +245,16 @@ export default async function sharingAndOrganizing({
   await page.getByRole('menuitem', { name: 'Share' }).waitFor({ timeout: 10_000 })
   await settle(page, 400)
   await shoot('chat-options-menu')
+
+  // --- The delete dialog with the files option ticked ------------------------
+  await page.getByRole('menuitem', { name: 'Delete' }).click()
+  const deleteDialog = page.getByRole('dialog', { name: 'Delete chat?' })
+  await deleteDialog.getByRole('checkbox', { name: 'Also move its files to Trash' }).click()
+  await blurActive(page)
+  await settle(page, 400)
+  await shoot('delete-chat', { clip: deleteDialog, padding: 24 })
+  await deleteDialog.getByRole('button', { name: 'Cancel' }).click()
+  await deleteDialog.waitFor({ state: 'hidden' })
   await closeMenus(page)
 
   // --- 2. Filter and sort chats menu with Filter submenu open ---------------
@@ -343,11 +353,10 @@ export default async function sharingAndOrganizing({
   const shareDialog = page.getByRole('dialog', { name: /Share chat|Share link to chat/i })
   await shareDialog.waitFor({ timeout: 15_000 })
   const projectCombo = shareDialog.getByRole('combobox', { name: 'Project' })
-  if (await projectCombo.isVisible().catch(() => false)) {
-    await projectCombo.click()
-    await page.getByRole('option', { name: 'Product launch' }).click()
-    await page.waitForTimeout(250)
-  }
+  // The picker appears once the project list has loaded.
+  await projectCombo.click()
+  await page.getByRole('option', { name: 'Product launch' }).click()
+  await page.waitForTimeout(250)
   await blurActive(page)
   await settle(page, 400)
   await shoot('share-chat-with-project', { clip: shareDialog, padding: 24 })
