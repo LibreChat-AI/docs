@@ -46,6 +46,7 @@ export default async function BlogPostPage(props: PageProps) {
               post.ogMetaImage ?? post.ogImage ?? ogImageUrl({ title: post.title, type: 'blog' }),
             datePublished: new Date(date).toISOString(),
             authorName,
+            authorUrl: author ? `/authors/${author.id}` : undefined,
           }),
           breadcrumbSchema([
             { name: 'Blog', url: '/blog' },
