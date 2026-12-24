@@ -262,9 +262,9 @@ export const pl: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Open-source platforma AI',
+    metaTitle: 'LibreChat: otwartoźródłowa alternatywa dla ChatGPT na własnym serwerze',
     metaDescription:
-      'LibreChat łączy wszystkie rozmowy AI w jednym ujednoliconym, konfigurowalnym interfejsie.',
+      'Uruchom własny czat AI z OpenAI, Anthropic, Google i modelami lokalnymi. LibreChat jest darmowy, otwartoźródłowy i działa na Twoim serwerze, z agentami, MCP i logowaniem SSO.',
     starOnGitHub: 'Dodaj gwiazdkę na GitHub',
     starAria: 'Dodaj gwiazdkę LibreChat na GitHub — {count} gwiazdek',
     heroTitleTop: 'Open-source',

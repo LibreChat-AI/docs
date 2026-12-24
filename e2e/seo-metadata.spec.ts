@@ -17,3 +17,14 @@ test.describe('Canonical and breadcrumbs', () => {
     })
   }
 })
+
+test.describe('Home page titles', () => {
+  for (const path of ['/', '/de']) {
+    test(`${path} names LibreChat once`, async ({ request }) => {
+      const html = await (await request.get(path)).text()
+      const title = html.match(/<title>(.*?)<\/title>/)?.[1] ?? ''
+
+      expect(title.match(/LibreChat/g)).toHaveLength(1)
+    })
+  }
+})

@@ -258,9 +258,9 @@ export const vi: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Nền tảng AI open-source',
+    metaTitle: 'LibreChat: giải pháp mã nguồn mở, tự lưu trữ thay thế ChatGPT',
     metaDescription:
-      'LibreChat gom tất cả cuộc trò chuyện AI của bạn vào một giao diện thống nhất, có thể tùy chỉnh.',
+      'Chạy chat AI của riêng bạn với OpenAI, Anthropic, Google và mô hình cục bộ. LibreChat miễn phí, mã nguồn mở và tự lưu trữ, có tác nhân, MCP và đăng nhập một lần.',
     starOnGitHub: 'Gắn sao trên GitHub',
     starAria: 'Gắn sao LibreChat trên GitHub — {count} sao',
     heroTitleTop: 'Nền tảng',

@@ -22,7 +22,8 @@ export async function generateMetadata(props: PageProps): Promise<Metadata> {
   const { lang } = await props.params
   const t = getUI(lang).home
   return {
-    title: t.metaTitle,
+    // Absolute: the titles start with "LibreChat", so the layout template would name it twice.
+    title: { absolute: t.metaTitle },
     description: t.metaDescription,
     alternates: {
       canonical: `/${lang}`,
