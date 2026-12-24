@@ -1,10 +1,19 @@
 import { defineDocs, defineCollections, defineConfig } from 'fumadocs-mdx/config'
 import { rehypeCodeDefaultOptions } from 'fumadocs-core/mdx-plugins'
+import { pageSchema } from 'fumadocs-core/source/schema'
 import { z } from 'zod'
 import { remarkOptionTableStructure } from './lib/option-table-structure'
 
+/**
+ * Optional title for search results and social cards, for pages whose visible
+ * title is too generic there ("Overview"). Never shown on the page or in the
+ * sidebar. See lib/search-title.ts.
+ */
+const seoTitle = z.string().optional()
+
 export const docs = defineDocs({
   dir: 'content/docs',
+  docs: { schema: pageSchema.extend({ seoTitle }) },
 })
 
 /**
@@ -34,6 +43,7 @@ export const blog = defineCollections({
   dir: 'content/blog',
   schema: z.object({
     title: z.string(),
+    seoTitle,
     description: z.string().optional(),
     date: z.string().or(z.date()),
     author: z.string().optional(),
@@ -53,6 +63,7 @@ export const changelog = defineCollections({
   dir: 'content/changelog',
   schema: z.object({
     title: z.string(),
+    seoTitle,
     description: z.string().optional(),
     date: z.string().or(z.date()),
     version: z.string().optional(),
