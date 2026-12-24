@@ -178,12 +178,13 @@ fileConfig:
 
 <OptionTable
   options={[
-    ['imageGeneration', 'Object', 'Contrôle la manière dont LibreChat enregistre les images renvoyées par les outils de génération d\'images.', 'Keep the original file, resize the image, or add a visible watermark.'],
+    ['imageGeneration', 'Object', 'Contrôle la manière dont LibreChat enregistre les images renvoyées par les outils de génération d\'images.', 'Keep the original file, resize the image, add a visible watermark, or sign it with Content Credentials.'],
   ]}
 />
 
 - `keepOriginal` (Booléen, par défaut `false`)
   - Définissez sur `true` pour enregistrer les fichiers PNG, JPEG, WebP et GIF octet par octet, sans redimensionnement ni réencodage. Cela préserve les métadonnées intégrées, telles que les Content Credentials C2PA signés.
+  - LibreChat n'ajoute pas ses propres [Content Credentials](#content-credentials) aux images enregistrées de cette manière.
   - Pour ces formats, `keepOriginal: true` prévaut sur `percentage` et `px`. LibreChat convertit tout de même les SVG et les autres formats non raster.
 - `percentage` (Nombre)
   - Mettez l'image à l'échelle par rapport à ses dimensions d'origine. Utilisez `100` pour conserver les dimensions d'origine tout en réencodant l'image.
@@ -222,6 +223,85 @@ fileConfig:
 | `includeMcp` | `false` | Définissez `true` pour également étiqueter les images renvoyées par les outils MCP. |
 
 LibreChat rejette les configurations qui activent à la fois `keepOriginal` et `watermark.enabled`. L'ajout d'un filigrane réencode l'image et supprime les métadonnées signées, telles que les Content Credentials C2PA.
+
+### Identifiants de contenu [#content-credentials]
+
+LibreChat peut signer les images générées par ses outils d'image avec les Content Credentials C2PA : un enregistrement signé intégré au fichier image qui indique comment l'image a été créée. La signature est désactivée par défaut et nécessite à la fois `contentCredentials.enabled: true` et une clé et un certificat définis via [`IMAGE_SIGNING_KEY_PATH` et `IMAGE_SIGNING_CERT_PATH`](/docs/configuration/dotenv#generated-image-signing).
+
+<Callout type="warn" title="Les visionneurs publics ont besoin d'un certificat issu de la liste de confiance C2PA">
+  Les visiteurs publics n'affichent l'enregistrement comme fiable que lorsque le certificat provient d'une autorité figurant sur la liste de confiance C2PA. Avec tout autre certificat, l'enregistrement est bien présent, mais affiché comme provenant d'une source inconnue.
+</Callout>
+
+```yaml filename="fileConfig / imageGeneration / contentCredentials"
+fileConfig:
+  imageGeneration:
+    contentCredentials:
+      enabled: true
+      includeMcp: false
+      timestampUrl: 'https://timestamp.example.com'
+      timeoutMs: 10000
+      maxSizeMB: 50
+```
+
+| Option | Défaut | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Signe les images produites par les outils intégrés de génération et d'édition d'images. |
+| `includeMcp` | `false` | Signe également les images renvoyées par les outils MCP. |
+| `timestampUrl` | Non défini | Adresse d'un serveur d'horodatage RFC 3161, au format `http` ou `https`, sans identifiants dans l'URL. |
+| `timeoutMs` | `10000` | Durée maximale pendant laquelle une image peut attendre d'être signée avant d'être enregistrée sans signature, de `1000` à `60000` millisecondes. |
+| `maxSizeMB` | `50` | Taille maximale de l'original, de `1` à `100` Mo, dont les Content Credentials propres sont conservées dans l'image signée. Un original plus volumineux est tout de même signé, mais sans ces credentials. |
+
+[Surcharges de configuration](/docs/configuration/admin_panel) pour un locataire, un rôle ou un utilisateur peuvent modifier `enabled`, `includeMcp`, `timeoutMs` et `maxSizeMB`. `timestampUrl` est lu depuis `librechat.yaml` uniquement au démarrage, et les surcharges de cette valeur sont ignorées.
+
+#### Ce qui est signé [#what-is-signed]
+
+La signature intervient en dernière étape avant l'enregistrement d'une image PNG, JPEG, WebP ou GIF, après le redimensionnement et le [filigrane visible](#visible-watermarks).
+
+| Image | Ce que l'enregistrement indique |
+| --- | --- |
+| Issue d'un outil de génération intégré | Créée par IA |
+| Issue d'un outil de modification intégré, y compris Gemini Image Tools lorsqu'il a reçu des images | Modifiée avec IA |
+| Issue d'un outil MCP, uniquement avec `includeMcp: true` | Aucune indication sur son origine |
+
+Si l'image provenant du service comporte déjà des Content Credentials lisibles, ceux-ci sont repris dans l'enregistrement signé. Les fichiers téléversés et les graphiques issus de l'exécution de code ne sont jamais signés, et rien n'est signé lorsque `keepOriginal: true`.
+
+#### Clé et certificat [#key-and-certificate]
+
+Les deux fichiers sont au format PEM :
+
+- La clé privée doit être non chiffrée. Elle peut être EC P-256, P-384 ou P-521, Ed25519, ou RSA de 2048 bits ou plus.
+- Le fichier de certificat contient d'abord le certificat correspondant à la clé, suivi de tous les certificats intermédiaires.
+- Le premier certificat doit être un certificat de signature : non certificat d'autorité de certification (`CA:FALSE`), avec l'utilisation de clé `digitalSignature` et une utilisation étendue de la clé destinée à la signature, comme `emailProtection` ou la signature de documents.
+
+<Callout type="warn">
+  Un certificat de serveur TLS ne fonctionne pas, et le certificat créé par `openssl req -x509` avec ses paramètres par défaut ne fonctionne pas non plus. LibreChat accepte ce certificat au démarrage, puis enregistre chaque image non signée avec `sign_failed`.
+</Callout>
+
+LibreChat vérifie à nouveau les fichiers pour chaque image, de sorte qu'une paire renouvelée est appliquée sans redémarrage. Si le remplacement ne peut pas être utilisé, la paire précédente reste en service jusqu'à son expiration. À partir de 30 jours avant l'expiration, le journal émet un avertissement à ce sujet.
+
+Lorsqu'une variable ou un fichier est manquant, ou lorsque la clé ou le certificat ne peut pas être lu, ne correspond pas, n'est pas encore valide ou a expiré, la signature reste désactivée et une seule erreur est consignée dans le journal. Le serveur démarre malgré tout, et les images sont enregistrées sans signature.
+
+#### Horodatages [#time-stamps]
+
+Sans horodatage, les images apparaissent comme invalides une fois le certificat expiré. Avec `timestampUrl` défini, LibreChat effectue un appel réseau vers ce serveur pour chaque image. Il envoie un hachage, jamais l'image. L'adresse doit répondre directement, car les redirections ne sont pas suivies.
+
+#### Images enregistrées non signées [#images-saved-unsigned]
+
+Une image qui ne peut pas être signée est tout de même enregistrée, sans Content Credentials, et le journal reçoit un avertissement avec un code :
+
+| Code | Signification |
+| --- | --- |
+| `queue_full` | 32 images étaient déjà en attente d'être signées. |
+| `queue_timeout` | `timeoutMs` s'est écoulé pendant que l'image attendait. |
+| `timeout` | La signature n'a pas pu se terminer dans le délai `timeoutMs`. |
+| `worker_stopped` | Le worker de signature s'est arrêté. |
+| `sign_failed` | La signature a échoué, par exemple parce que le certificat n'est pas un certificat de signature. |
+| `unsupported_format` | L'image n'est pas un PNG, un JPEG, un WebP ou un GIF. |
+| `original_unavailable` | LibreChat n'a pas pu télécharger l'image depuis le service d'images afin de la signer. |
+
+Le code `timestamp_failed` est différent : l'image a bien été signée, mais sans horodatage.
+
+Chaque processus serveur signe une image à la fois, et 32 autres peuvent attendre. Une 33e est enregistrée non signée immédiatement. `timeoutMs` inclut le temps passé en attente.
 
 ## clientImageResize
 

@@ -178,12 +178,13 @@ fileConfig:
 
 <OptionTable
   options={[
-    ['imageGeneration', 'Object', 'Controlla il modo in cui LibreChat salva le immagini restituite dagli strumenti di generazione di immagini.', 'Keep the original file, resize the image, or add a visible watermark.'],
+    ['imageGeneration', 'Object', 'Controlla il modo in cui LibreChat salva le immagini restituite dagli strumenti di generazione di immagini.', 'Keep the original file, resize the image, add a visible watermark, or sign it with Content Credentials.'],
   ]}
 />
 
 - `keepOriginal` (Booleano, predefinito `false`)
   - Imposta su `true` per salvare i file PNG, JPEG, WebP e GIF byte per byte, senza ridimensionamento o ricodifica. In questo modo vengono preservati i metadati incorporati, come le Content Credentials C2PA firmate.
+  - LibreChat non aggiunge le proprie [Content Credentials](#content-credentials) alle immagini salvate in questo modo.
   - Per questi formati, `keepOriginal: true` ha la precedenza su `percentage` e `px`. LibreChat converte comunque SVG e gli altri formati non raster.
 - `percentage` (Number)
   - Ridimensiona l'immagine in base alle sue dimensioni originali. Usa `100` per mantenere le dimensioni originali continuando comunque a ricodificare l'immagine.
@@ -222,6 +223,85 @@ fileConfig:
 | `includeMcp` | `false` | Imposta su `true` per etichettare anche le immagini restituite dagli strumenti MCP. |
 
 LibreChat rifiuta le configurazioni che abilitano contemporaneamente `keepOriginal` e `watermark.enabled`. Aggiungere una filigrana ricodifica l'immagine e rimuove i metadati firmati, come le Content Credentials C2PA.
+
+### Credenziali dei contenuti [#content-credentials]
+
+LibreChat può firmare le immagini generate dai suoi strumenti di immagine con le C2PA Content Credentials: un registro firmato all'interno del file immagine che indica come l'immagine è stata creata. La firma è disattivata per impostazione predefinita e richiede sia `contentCredentials.enabled: true` sia l'impostazione di una chiave e di un certificato tramite [`IMAGE_SIGNING_KEY_PATH` e `IMAGE_SIGNING_CERT_PATH`](/docs/configuration/dotenv#generated-image-signing).
+
+<Callout type="warn" title="I visitatori pubblici hanno bisogno di un certificato presente nell'elenco di fiducia C2PA">
+  I visitatori pubblici mostrano il record come attendibile solo quando il certificato proviene da un'autorità presente nell'elenco di fiducia C2PA. Con qualsiasi altro certificato il record è comunque presente, ma viene mostrato come proveniente da una fonte sconosciuta.
+</Callout>
+
+```yaml filename="fileConfig / imageGeneration / contentCredentials"
+fileConfig:
+  imageGeneration:
+    contentCredentials:
+      enabled: true
+      includeMcp: false
+      timestampUrl: 'https://timestamp.example.com'
+      timeoutMs: 10000
+      maxSizeMB: 50
+```
+
+| Opzione | Predefinito | Descrizione |
+| --- | --- | --- |
+| `enabled` | `false` | Firma le immagini generate e modificate dagli strumenti integrati di generazione e modifica delle immagini. |
+| `includeMcp` | `false` | Firma anche le immagini restituite dagli strumenti MCP. |
+| `timestampUrl` | Non impostato | Indirizzo di un server di marcatura temporale RFC 3161, come `http` o `https` senza credenziali al suo interno. |
+| `timeoutMs` | `10000` | Tempo massimo che un'immagine può attendere per essere firmata, e il tempo impiegato per la firma, prima di essere salvata senza firma; da `1000` a `60000` millisecondi. |
+| `maxSizeMB` | `50` | Dimensione massima dell'originale, da `1` a `100` MB, le cui Content Credentials proprie vengono riportate nell'immagine firmata. Un originale più grande viene comunque firmato, ma senza tali credenziali. |
+
+[Override di configurazione](/docs/configuration/admin_panel) per un tenant, un ruolo o un utente possono modificare `enabled`, `includeMcp`, `timeoutMs` e `maxSizeMB`. `timestampUrl` viene letto da `librechat.yaml` solo all'avvio, e gli override di questo valore vengono ignorati.
+
+#### Cosa viene firmato [#what-is-signed]
+
+La firma è l'ultimo passaggio prima che un'immagine PNG, JPEG, WebP o GIF venga salvata, dopo il ridimensionamento e la [filigrana visibile](#visible-watermarks).
+
+| Immagine | Cosa indica il record |
+| --- | --- |
+| Da uno strumento di generazione integrato | Creata con l'AI |
+| Da uno strumento di modifica integrato, inclusi Gemini Image Tools quando sono state fornite immagini | Modificata con l'AI |
+| Da uno strumento MCP, solo con `includeMcp: true` | Nessuna indicazione sulla sua origine |
+
+Se l'immagine proveniente dal servizio contiene già delle Content Credentials leggibili, queste vengono incluse nel record firmato. I caricamenti e i grafici generati dall'esecuzione di codice non vengono mai firmati, e nulla viene firmato con `keepOriginal: true`.
+
+#### Chiave e certificato [#key-and-certificate]
+
+Entrambi i file sono in formato PEM:
+
+- La chiave privata deve essere non crittografata. Può essere EC P-256, P-384 o P-521, Ed25519, oppure RSA con 2048 bit o più.
+- Il file del certificato contiene prima il certificato corrispondente alla chiave, seguito da eventuali certificati intermedi.
+- Il primo certificato deve essere un certificato di firma: non un'autorità di certificazione (`CA:FALSE`), con l'uso della chiave `digitalSignature` e un uso esteso della chiave per la firma, come `emailProtection` o la firma di documenti.
+
+<Callout type="warn">
+  Un certificato server TLS non funziona, e non funziona nemmeno il certificato creato da `openssl req -x509` con le impostazioni predefinite. LibreChat accetta tale certificato all'avvio, quindi salva ogni immagine senza firma con `sign_failed`.
+</Callout>
+
+LibreChat controlla di nuovo i file per ogni immagine, quindi una coppia rinnovata viene applicata senza riavviare. Se la sostituzione non può essere utilizzata, la coppia precedente resta in uso fino alla sua scadenza. A partire da 30 giorni prima della scadenza, il log segnala l'avviso.
+
+Quando una variabile o un file è mancante, oppure la chiave o il certificato non possono essere letti, non corrispondono, non sono ancora validi o sono scaduti, la firma rimane disattivata e viene registrato un solo errore nel log. Il server si avvia comunque e le immagini vengono salvate senza firma.
+
+#### Marcature temporali [#time-stamps]
+
+Senza una marca temporale, le immagini risultano non valide una volta scaduto il certificato. Con `timestampUrl` impostato, LibreChat effettua una chiamata di rete a quel server per ogni immagine. Viene inviato un hash, mai l'immagine. L'indirizzo deve rispondere direttamente, poiché i reindirizzamenti non vengono seguiti.
+
+#### Immagini salvate senza firma [#images-saved-unsigned]
+
+Un'immagine che non può essere firmata viene comunque salvata, senza Content Credentials, e nel log viene registrato un solo avviso con un codice:
+
+| Codice | Significato |
+| --- | --- |
+| `queue_full` | 32 immagini erano già in attesa di essere firmate. |
+| `queue_timeout` | `timeoutMs` è trascorso mentre l'immagine era in attesa. |
+| `timeout` | La firma non è terminata entro `timeoutMs`. |
+| `worker_stopped` | Il worker di firma si è arrestato. |
+| `sign_failed` | La firma non è riuscita, ad esempio perché il certificato non è un certificato di firma. |
+| `unsupported_format` | L'immagine non è un file PNG, JPEG, WebP o GIF. |
+| `original_unavailable` | LibreChat non è riuscito a scaricare l'immagine dal servizio di immagini per poterla firmare. |
+
+Il codice `timestamp_failed` è diverso: l'immagine è stata firmata, ma senza una marca temporale.
+
+Ogni processo del server firma un'immagine alla volta, e fino a 32 possono attendere in coda. Una trentatreesima viene salvata subito senza firma. `timeoutMs` include anche il tempo trascorso in attesa.
 
 ## clientImageResize
 
