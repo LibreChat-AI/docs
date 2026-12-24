@@ -7,6 +7,7 @@
  *   reset                   delete the account and everything it owns, so sign-up can run again
  *   seed                    add the demo conversations shown in the interface tour
  *   slack-origin            add one generic conversation started from a Slack channel (#general)
+ *   compacted-chat          add one conversation whose context was compacted, with a stored summary
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *   schedules-due           make the account's active schedules due now, so the next pass runs them
@@ -237,6 +238,99 @@ if (ACTION === 'slack-origin') {
   quit(0)
 }
 
+if (ACTION === 'compacted-chat') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  // A few minutes back, so no message is dated in the future and this chat stays on top.
+  const at = new Date(Date.now() - 3 * 60 * 1000)
+  const conversationId = crypto.randomUUID()
+  const questionId = crypto.randomUUID()
+  const replyId = crypto.randomUUID()
+  const summary = [
+    '## Launch plan so far',
+    '',
+    '- Audience: people who signed up on **our website**',
+    '- Tone: short and friendly, one topic per issue',
+    '- Open question: which day to send it',
+    '',
+    '| Step | Owner | Status |',
+    '| --- | --- | --- |',
+    '| Write the first issue | Alex | Done |',
+    '| Set up the sign-up form | Sam | In progress |',
+    '| Send a test email | Alex | Not started |',
+  ].join('\n')
+  const reply = {
+    conversationId,
+    user: userId,
+    sender: 'GPT-4o',
+    isCreatedByUser: false,
+    error: false,
+    unfinished: false,
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+  }
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Plan the newsletter launch',
+    user: userId,
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: questionId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: 'Help me plan the launch of our monthly newsletter.',
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      ...reply,
+      messageId: replyId,
+      parentMessageId: questionId,
+      text: 'Start with three steps: write the first issue, set up a sign-up form, and send a test email to yourself.',
+      createdAt: new Date(at.getTime() + 5000),
+      updatedAt: new Date(at.getTime() + 5000),
+    },
+    {
+      ...reply,
+      messageId: crypto.randomUUID(),
+      parentMessageId: replyId,
+      text: '',
+      content: [
+        {
+          type: 'summary',
+          content: [{ type: 'text', text: summary }],
+          tokenCount: 118,
+          provider: 'openAI',
+          model: 'gpt-4o-mini',
+          initiatedBy: 'user',
+          boundary: { messageId: replyId, contentIndex: 0 },
+        },
+      ],
+      createdAt: new Date(at.getTime() + 60000),
+      updatedAt: new Date(at.getTime() + 60000),
+    },
+  ])
+  print(`COMPACTED_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
 if (ACTION === 'mark-context-reloaded' || ACTION === 'clear-context-reloaded') {
   if (!user) {
     print(`ERROR: no user ${GUIDE_EMAIL}`)
@@ -312,7 +406,7 @@ if (ACTION === 'schedules-due') {
 
 if (ACTION !== 'seed') {
   print(
-    'ERROR: ACTION must be "reset", "seed", "slack-origin", "mark-context-reloaded", "clear-context-reloaded", "schedules-due", or "set-role"',
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "compacted-chat", "mark-context-reloaded","clear-context-reloaded", "schedules-due", or "set-role"',
   )
   quit(1)
 }
