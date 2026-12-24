@@ -299,6 +299,10 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     await page.getByTestId('text-input').fill('')
 
     // --- Size limit ------------------------------------------------------------------
+    // Earlier notifications stack behind a new one, so start from a page without any.
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1000)
     await attach(page, 'From Local Computer', [fixtures.big])
     const toast = page.getByText(/^File\(s\) over the 5 MB size limit/)
     await toast.waitFor({ timeout: 15_000 })
