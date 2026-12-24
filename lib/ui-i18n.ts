@@ -286,9 +286,9 @@ const en = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - The Open-Source AI Platform',
+    metaTitle: 'LibreChat: Open-Source, Self-Hosted ChatGPT Alternative',
     metaDescription:
-      'LibreChat brings together all your AI conversations in one unified, customizable interface.',
+      'Run your own AI chat with OpenAI, Anthropic, Google and local models. LibreChat is free, open source and self-hosted, with agents, MCP and single sign-on.',
     starOnGitHub: 'Star on GitHub',
     starAria: 'Star LibreChat on GitHub — {count} stars',
     heroTitleTop: 'The Open-Source',

@@ -270,9 +270,9 @@ export const es: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - La plataforma de IA de código abierto',
+    metaTitle: 'LibreChat: alternativa a ChatGPT de código abierto y autoalojada',
     metaDescription:
-      'LibreChat reúne todas tus conversaciones de IA en una interfaz unificada y personalizable.',
+      'Monta tu propio chat de IA con OpenAI, Anthropic, Google y modelos locales. LibreChat es gratuito, de código abierto y autoalojado, con agentes, MCP e inicio de sesión único.',
     starOnGitHub: 'Dar estrella en GitHub',
     starAria: 'Dale una estrella a LibreChat en GitHub — {count} estrellas',
     heroTitleTop: 'La plataforma de IA',

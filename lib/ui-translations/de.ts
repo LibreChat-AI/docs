@@ -269,9 +269,9 @@ export const de: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Die Open-Source-KI-Plattform',
+    metaTitle: 'LibreChat: Open-Source-Alternative zu ChatGPT zum Selbsthosten',
     metaDescription:
-      'LibreChat vereint all Ihre KI-Unterhaltungen in einer einheitlichen, anpassbaren Oberfläche.',
+      'Betreiben Sie Ihren eigenen KI-Chat mit OpenAI, Anthropic, Google und lokalen Modellen. LibreChat ist kostenlos, Open Source und selbst gehostet, mit Agenten, MCP und Single Sign-on.',
     starOnGitHub: 'Auf GitHub mit Stern markieren',
     starAria: 'LibreChat auf GitHub mit Stern markieren — {count} Sterne',
     heroTitleTop: 'Die Open-Source-',
