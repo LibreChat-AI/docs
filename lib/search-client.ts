@@ -2,6 +2,7 @@ import { create, load, type AnyOrama } from '@orama/orama'
 import type { SearchClient } from 'fumadocs-core/search/client'
 import { SEARCH_LANGUAGE_BY_LOCALE } from '@/lib/search-languages'
 import { searchRanked } from '@/lib/search-ranking'
+import { getDocsSearchApiConfig, withDocsSearchApi } from '@/lib/docs-search-api'
 
 /**
  * Build the same locale-specific tokenizer used by the static search route.
@@ -63,14 +64,17 @@ function getLocaleDB(locale: string): Promise<AnyOrama | undefined> {
 
 /**
  * Static search over the per-locale index, ranked by page (see
- * lib/search-ranking.ts) instead of fumadocs' per-fragment ordering.
+ * lib/search-ranking.ts) instead of fumadocs' per-fragment ordering. English
+ * queries use the hosted hybrid index first when NEXT_PUBLIC_DOCS_SEARCH_API is
+ * set (lib/docs-search-api.ts) and fall back to this static search.
  */
 export function createDocsSearchClient(locale: string): SearchClient {
-  return {
+  const staticClient: SearchClient = {
     deps: [locale],
     async search(query) {
       const db = await getLocaleDB(locale)
       return db ? searchRanked(db, query) : []
     },
   }
+  return withDocsSearchApi({ locale, config: getDocsSearchApiConfig(), fallback: staticClient })
 }

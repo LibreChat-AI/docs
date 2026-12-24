@@ -46,6 +46,7 @@ import {
   SalesforceIcon,
   SharePointIcon,
   ShuttleAIIcon,
+  SlackIcon,
   TogetherAIIcon,
   TraefikIcon,
   TrueFoundryIcon,
@@ -159,6 +160,8 @@ import {
   MousePointerClick,
   TextCursorInput,
   ToggleRight,
+  Paperclip,
+  Files,
 } from 'lucide-react'
 
 const icons: Record<string, ReactElement> = {
@@ -168,6 +171,8 @@ const icons: Record<string, ReactElement> = {
   MousePointerClick: <MousePointerClick />,
   TextCursorInput: <TextCursorInput />,
   ToggleRight: <ToggleRight />,
+  Paperclip: <Paperclip />,
+  Files: <Files />,
   Rocket: <Rocket />,
   Sparkles: <Sparkles />,
   Monitor: <Monitor />,
@@ -305,6 +310,7 @@ const icons: Record<string, ReactElement> = {
   Salesforce: <SalesforceIcon />,
   SharePoint: <SharePointIcon />,
   ShuttleAI: <ShuttleAIIcon />,
+  Slack: <SlackIcon />,
   TogetherAI: <TogetherAIIcon />,
   Traefik: <TraefikIcon />,
   TrueFoundry: <TrueFoundryIcon />,

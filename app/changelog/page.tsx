@@ -1,10 +1,14 @@
 import { changelog } from '@/lib/source'
 import { ChangelogFeed } from './changelog-feed'
+import { JsonLd } from '@/components/JsonLd'
+import { breadcrumbSchema } from '@/lib/structured-data'
 import type { Metadata } from 'next'
 
 export const metadata: Metadata = {
-  title: 'Changelog',
-  description: 'Release notes and configuration updates for LibreChat.',
+  title: { absolute: 'LibreChat Changelog: Release Notes and Config Versions' },
+  description:
+    'What changed in each LibreChat release and in each librechat.yaml config version: new features, fixes, breaking changes and new settings.',
+  alternates: { canonical: '/changelog' },
 }
 
 function getSlug(path: string): string {
@@ -40,6 +44,12 @@ export default function ChangelogPage() {
 
   return (
     <div>
+      <JsonLd
+        data={breadcrumbSchema([
+          { name: 'Home', url: '/' },
+          { name: 'Changelog', url: '/changelog' },
+        ])}
+      />
       <header className="mb-12">
         <h1 className="text-4xl font-bold tracking-tight text-foreground">Changelog</h1>
         <p className="mt-4 text-lg text-muted-foreground">

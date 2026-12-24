@@ -1,0 +1,182 @@
+import { createContentHighlighter, type SortedResult } from 'fumadocs-core/search'
+import type { SearchClient } from 'fumadocs-core/search/client'
+import indexConfig from '@/lib/docs-search-index.json'
+
+/**
+ * Hosted hybrid search (Meilisearch) for English docs, behind a flag.
+ *
+ * Enabled only when both NEXT_PUBLIC_DOCS_SEARCH_API (base URL that forwards
+ * `POST /indexes/docs/search`) and NEXT_PUBLIC_DOCS_SEARCH_KEY (a search-only
+ * key) are set at build time, and only for the `en` locale. Every other case,
+ * and every failed or slow request, uses the static Orama search instead.
+ */
+
+export type DocsSearchApiConfig = { url: string; key: string }
+
+export const DOCS_SEARCH_API_TIMEOUT_MS = 800
+/** After a failure, skip the API for this long so every keystroke does not wait out the timeout. */
+export const DOCS_SEARCH_API_COOLDOWN_MS = 60_000
+
+/** Reads the public flag. Next only inlines `process.env.NEXT_PUBLIC_*` accessed literally. */
+export function getDocsSearchApiConfig(
+  url = process.env.NEXT_PUBLIC_DOCS_SEARCH_API,
+  key = process.env.NEXT_PUBLIC_DOCS_SEARCH_KEY,
+): DocsSearchApiConfig | undefined {
+  const base = url?.trim().replace(/\/+$/, '')
+  const token = key?.trim()
+  if (!base || !token) return undefined
+  return { url: base, key: token }
+}
+
+export type SearchHit = {
+  id: string
+  page_id: string
+  url: string
+  title: string
+  heading?: string
+  breadcrumbs?: string[]
+}
+
+/**
+ * One page row per hit (the index is distinct on page_id), followed by the
+ * matched section when the hit is a heading rather than the page intro. This is
+ * the same page-then-fragments shape lib/search-ranking.ts returns for Orama.
+ */
+export function mapHitsToResults(hits: SearchHit[], query: string): SortedResult[] {
+  const highlighter = createContentHighlighter(query)
+  const seen = new Set<string>()
+  const list: SortedResult[] = []
+  for (const hit of hits) {
+    if (!hit?.page_id || !hit.url || seen.has(hit.page_id)) continue
+    seen.add(hit.page_id)
+    const pageUrl = hit.url.split('#')[0]
+    list.push({
+      id: hit.page_id,
+      type: 'page',
+      content: highlighter.highlightMarkdown(hit.title || pageUrl),
+      breadcrumbs: hit.breadcrumbs,
+      url: pageUrl,
+    })
+    if (hit.heading && hit.url !== pageUrl) {
+      list.push({
+        id: hit.id,
+        type: 'heading',
+        content: highlighter.highlightMarkdown(hit.heading),
+        breadcrumbs: hit.breadcrumbs,
+        url: hit.url,
+      })
+    }
+  }
+  return list
+}
+
+const STOP_WORDS = new Set(indexConfig.settings.stopWords)
+
+/** True when any meaningful query word appears in the hit's title, heading, breadcrumbs or URL. */
+export function hasLexicalMatch(hit: SearchHit | undefined, query: string): boolean {
+  const words = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 1 && !STOP_WORDS.has(word))
+  if (!hit || words.length === 0) return true
+  const haystack = [hit.title, hit.heading, ...(hit.breadcrumbs ?? []), hit.url]
+    .join(' ')
+    .toLowerCase()
+  return words.some((word) => haystack.includes(word))
+}
+
+async function fetchHits(
+  query: string,
+  config: DocsSearchApiConfig,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+  semanticRatio?: number,
+): Promise<SearchHit[]> {
+  const params = { ...indexConfig.search, q: query }
+  if (semanticRatio !== undefined) params.hybrid = { ...params.hybrid, semanticRatio }
+  const res = await fetchImpl(`${config.url}/indexes/${indexConfig.uid}/search`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+    signal,
+  })
+  if (!res.ok) throw new Error(`docs search API returned ${res.status}`)
+  const body = (await res.json()) as { hits?: unknown }
+  if (!Array.isArray(body?.hits)) throw new Error('docs search API returned no hits array')
+  return body.hits as SearchHit[]
+}
+
+/**
+ * Queries the hosted index; rejects on timeout, HTTP errors and malformed bodies.
+ *
+ * Semantic matching ranks typos badly ("deepssek" finds unrelated pages). When
+ * the top hybrid hit shares no word with the query, a second keyword-only
+ * request (semanticRatio 0) re-ranks it, which tolerates typos. Both requests
+ * share one timeout; if the second one fails, the hybrid hits are returned.
+ */
+export async function searchDocsApi(
+  query: string,
+  config: DocsSearchApiConfig,
+  { timeoutMs = DOCS_SEARCH_API_TIMEOUT_MS, fetchImpl = fetch } = {},
+): Promise<SortedResult[]> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const hybrid = await fetchHits(query, config, fetchImpl, controller.signal)
+    if (hasLexicalMatch(hybrid[0], query)) return mapHitsToResults(hybrid, query)
+    try {
+      const keyword = await fetchHits(query, config, fetchImpl, controller.signal, 0)
+      if (keyword.length > 0) return mapHitsToResults(keyword, query)
+    } catch {
+      // Keep the hybrid order when the keyword request fails or runs out of time.
+    }
+    return mapHitsToResults(hybrid, query)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+type HybridOptions = {
+  locale: string
+  config: DocsSearchApiConfig | undefined
+  fallback: SearchClient
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+  now?: () => number
+}
+
+let apiDownUntil = 0
+
+/** Test hook: forget a previous failure. */
+export function resetDocsSearchApiCooldown() {
+  apiDownUntil = 0
+}
+
+/**
+ * Wraps the static client: English queries go to the hosted API when it is
+ * configured and healthy; anything else, or any API failure, runs `fallback`.
+ */
+export function withDocsSearchApi({
+  locale,
+  config,
+  fallback,
+  fetchImpl,
+  timeoutMs,
+  now = Date.now,
+}: HybridOptions): SearchClient {
+  if (locale !== 'en' || !config) return fallback
+  return {
+    deps: fallback.deps,
+    async search(query) {
+      if (!query.trim()) return []
+      if (now() >= apiDownUntil) {
+        try {
+          return await searchDocsApi(query, config, { fetchImpl, timeoutMs })
+        } catch {
+          apiDownUntil = now() + DOCS_SEARCH_API_COOLDOWN_MS
+        }
+      }
+      return fallback.search(query)
+    },
+  }
+}

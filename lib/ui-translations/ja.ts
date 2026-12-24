@@ -132,6 +132,12 @@ export const ja: UIStrings = {
         prereqs: ['Railway アカウント', 'GitHub アカウント'],
       },
     },
+    tryDemo: {
+      title: 'まずは試してみたいですか？',
+      description:
+        'chat.librechat.ai の無料ホスト型デモでチャットできます。インストール不要です。評価専用であり、本番環境での利用は想定していません。',
+      newTab: '（新しいタブで開きます）',
+    },
     afterInstallationHeading: 'インストール後',
     connectProviders: {
       title: 'AI プロバイダーを接続',
@@ -258,9 +264,9 @@ export const ja: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - オープンソースの AI プラットフォーム',
+    metaTitle: 'LibreChat：セルフホストできるオープンソースの ChatGPT 代替',
     metaDescription:
-      'LibreChat は、すべての AI 会話を統一されたカスタマイズ可能なインターフェースに集約します。',
+      'OpenAI、Anthropic、Google、ローカルモデルで自分専用の AI チャットを運用できます。LibreChat は無料のオープンソースでセルフホスト型。エージェント、MCP、シングルサインオンに対応しています。',
     starOnGitHub: 'GitHub でスター',
     starAria: 'GitHub で LibreChat にスター — {count} 個のスター',
     heroTitleTop: 'オープンソースの',

@@ -127,6 +127,12 @@ export const tr: UIStrings = {
         prereqs: ['Railway hesabı', 'GitHub hesabı'],
       },
     },
+    tryDemo: {
+      title: 'Sadece denemek mi istiyorsunuz?',
+      description:
+        'chat.librechat.ai adresindeki ücretsiz barındırılan demoda sohbet edin. Kurulum gerekmez. Yalnızca değerlendirme amaçlıdır, üretim kullanımı için değildir.',
+      newTab: '(yeni sekmede açılır)',
+    },
     afterInstallationHeading: 'Kurulumdan sonra',
     connectProviders: {
       title: 'AI sağlayıcılarını bağla',
@@ -254,9 +260,9 @@ export const tr: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Open-source AI platformu',
+    metaTitle: 'LibreChat: açık kaynaklı, kendi sunucunuzda ChatGPT alternatifi',
     metaDescription:
-      'LibreChat, tüm AI konuşmalarınızı tek, birleşik ve özelleştirilebilir bir arayüzde toplar.',
+      'OpenAI, Anthropic, Google ve yerel modellerle kendi yapay zeka sohbetinizi çalıştırın. LibreChat ücretsiz, açık kaynaklı ve kendi sunucunuzda çalışır; ajanlar, MCP ve tek oturum açma sunar.',
     starOnGitHub: "GitHub'da yıldız ver",
     starAria: "GitHub'da LibreChat'e yıldız ver — {count} yıldız",
     heroTitleTop: 'Open-source',

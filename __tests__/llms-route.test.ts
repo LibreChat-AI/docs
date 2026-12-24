@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { GET } from '@/app/llms.txt/route'
 
 describe('LLM index route', () => {
-  it('returns the curated homepage representation as Markdown', async () => {
+  it('returns the curated documentation index as Markdown', async () => {
     const response = await GET()
 
     expect(response.status).toBe(200)

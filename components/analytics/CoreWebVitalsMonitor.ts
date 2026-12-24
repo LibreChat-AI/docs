@@ -106,7 +106,7 @@ export function CoreWebVitalsMonitor({
   sampleRate = 1,
 }: CoreWebVitalsMonitorProps) {
   const pathname = usePathname()
-  const params = useParams() as unknown as NextParams
+  const params = useParams()
   const route = useMemo(() => reconstructRoute(pathname, params), [pathname, params])
   const ingestUrl = useMemo(() => buildIngestUrl(endpoint), [endpoint])
   const normalizedSampleRate = useMemo(() => parseSampleRate(sampleRate), [sampleRate])

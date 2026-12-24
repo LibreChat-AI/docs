@@ -6,11 +6,14 @@ import { authors } from '@/lib/authors'
 import { getAuthorAccent } from '@/lib/author-profile'
 import { cn } from '@/lib/utils'
 import { ogImageUrl } from '@/lib/og'
+import { JsonLd } from '@/components/JsonLd'
+import { breadcrumbSchema } from '@/lib/structured-data'
 import type { Metadata } from 'next'
 
 export const metadata: Metadata = {
   title: 'Authors',
   description: 'Meet the people writing, maintaining, and shaping LibreChat.',
+  alternates: { canonical: '/authors' },
   openGraph: {
     title: 'Authors | LibreChat',
     description: 'Meet the people writing, maintaining, and shaping LibreChat.',
@@ -23,6 +26,12 @@ export default function AuthorsPage() {
 
   return (
     <main id="main-content" tabIndex={-1} className="overflow-hidden bg-background">
+      <JsonLd
+        data={breadcrumbSchema([
+          { name: 'Home', url: '/' },
+          { name: 'Authors', url: '/authors' },
+        ])}
+      />
       <section className="relative isolate border-b border-border/70 px-4 py-14 sm:px-6 sm:py-20 lg:px-8">
         <div
           aria-hidden="true"

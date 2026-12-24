@@ -137,6 +137,12 @@ export const fr: UIStrings = {
         prereqs: ['Compte Railway', 'Compte GitHub'],
       },
     },
+    tryDemo: {
+      title: "Vous voulez simplement l'essayer ?",
+      description:
+        "Discutez dans la démo hébergée gratuite sur chat.librechat.ai. Aucune installation requise. Réservée à l'évaluation, pas à la production.",
+      newTab: "(s'ouvre dans un nouvel onglet)",
+    },
     afterInstallationHeading: "Après l'installation",
     connectProviders: {
       title: 'Connecter des fournisseurs IA',
@@ -266,9 +272,9 @@ export const fr: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - La plateforme IA open source',
+    metaTitle: 'LibreChat : l’alternative à ChatGPT open source et auto-hébergée',
     metaDescription:
-      'LibreChat réunit toutes vos conversations IA dans une seule interface unifiée et personnalisable.',
+      'Lancez votre propre chat IA avec OpenAI, Anthropic, Google et des modèles locaux. LibreChat est gratuit, open source et auto-hébergé, avec agents, MCP et authentification unique.',
     starOnGitHub: 'Mettre une étoile sur GitHub',
     starAria: 'Mettre une étoile à LibreChat sur GitHub — {count} étoiles',
     heroTitleTop: 'La plateforme IA',

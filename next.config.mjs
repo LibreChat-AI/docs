@@ -49,6 +49,19 @@ const nonPermanentRedirects = [
   ['/docs/configuration/azure', '/docs/configuration/librechat_yaml/ai_endpoints/azure'],
   ['/docs/user_guides/artifacts', '/docs/features/artifacts'],
   ['/docs/user_guides/fork', '/docs/features/fork'],
+  ['/docs/user_guides/presets', '/docs/user_guides/models#presets'],
+  // The translated Presets pages were folded into the English-only models guide, so
+  // localized links go straight to it (a localized models URL would redirect again
+  // and drop the anchor).
+  [
+    '/:lang(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/user_guides/presets',
+    '/docs/user_guides/models#presets',
+  ],
+  ['/docs/configuration/channel_gateway', '/docs/features/agent_channels/deployment'],
+  [
+    '/docs/configuration/channel_gateway_reference',
+    '/docs/features/agent_channels/deployment/reference',
+  ],
   ['/docs/user_guides/authentication', '/docs/features/authentication'],
   ['/docs/user_guides/mod_system', '/docs/features/mod_system'],
   ['/docs/user_guides/search', '/docs/features/search'],
@@ -170,6 +183,19 @@ const markdownNegotiatedVaryHeaders = MARKDOWN_NEGOTIATED_PATHS.map((source) => 
   headers: [{ key: 'Vary', value: 'Accept' }],
 }))
 
+const LLMS_PATHS = ['/llms.txt', '/llms-full.txt', '/llms.mdx/:path*']
+
+// Raw Markdown copies repeat the HTML pages, so search engines must not index them. Only
+// addresses that always answer with Markdown are listed. A page address asked for with
+// `Accept: text/markdown` answers with Markdown too, but it shares its CDN cache key with
+// the HTML (see above), so a noindex there could end up on the page itself.
+const MARKDOWN_ONLY_PATHS = ['/llms.mdx/:path*', '/docs/:path*.md', '/docs/:path*.mdx', '/auth.md']
+
+const markdownNoindexHeaders = MARKDOWN_ONLY_PATHS.map((source) => ({
+  source,
+  headers: [{ key: 'X-Robots-Tag', value: 'noindex' }],
+}))
+
 // The narrower live-data rules come last so their Cache-Control overrides the
 // shared value on the paths they match.
 const cdnCacheHeaders = [
@@ -181,6 +207,12 @@ const cdnCacheHeaders = [
     '/(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/:path*',
     '/(blog|changelog|authors|privacy|tos|cookie)(.*)',
   ].flatMap((source) => cdnRulesFor(source, SHARED_CDN_CACHE)),
+  // Dedicated Markdown routes always serve one representation regardless of
+  // Accept or RSC headers, so they can be edge-cached unconditionally.
+  ...LLMS_PATHS.map((source) => ({
+    source,
+    headers: [{ key: 'Cache-Control', value: SHARED_CDN_CACHE }],
+  })),
   ...LIVE_DATA_PATHS.flatMap((source) => cdnRulesFor(source, LIVE_DATA_CDN_CACHE)),
 ]
 
@@ -341,6 +373,7 @@ const config = {
         ],
       },
       ...markdownNegotiatedVaryHeaders,
+      ...markdownNoindexHeaders,
       // The component previews are embedded in the docs' own pages, so they may be framed by
       // this origin and no other. Later rules override earlier ones for the same header.
       {

@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+const SHARED_CDN_CACHE = 'public, s-maxage=86400, stale-while-revalidate=604800'
+
 test.describe('LLM markdown routes', () => {
   test('advertises agent discovery resources from the homepage', async ({ request }) => {
     const response = await request.head('/', {
@@ -14,19 +16,48 @@ test.describe('LLM markdown routes', () => {
     expect(link).toContain('</llms.txt>; rel="describedby"')
   })
 
-  test('serves the curated LLM index as markdown', async ({ request }) => {
+  test('@scenario:llms-txt-edge-cacheable serves the curated LLM index as edge-cacheable markdown', async ({
+    request,
+  }) => {
     const response = await request.get('/llms.txt')
 
     expect(response.ok()).toBe(true)
     expect(response.headers()['content-type']).toContain('text/markdown')
+    expect(response.headers()['cache-control']).toBe(SHARED_CDN_CACHE)
     await expect(response.text()).resolves.toContain('Full documentation text')
+
+    const markdownAcceptResponse = await request.get('/llms.txt', {
+      headers: { Accept: 'text/markdown' },
+    })
+
+    expect(markdownAcceptResponse.ok()).toBe(true)
+    expect(markdownAcceptResponse.headers()['content-type']).toContain('text/markdown')
+    expect(markdownAcceptResponse.headers()['cache-control']).toBe(SHARED_CDN_CACHE)
   })
 
-  test('serves the full docs export as markdown', async ({ request }) => {
+  test('@scenario:llms-full-edge-cacheable serves the full docs export as edge-cacheable markdown', async ({
+    request,
+  }) => {
     const response = await request.get('/llms-full.txt')
 
     expect(response.ok()).toBe(true)
     expect(response.headers()['content-type']).toContain('text/markdown')
+    expect(response.headers()['cache-control']).toBe(SHARED_CDN_CACHE)
+    await expect(response.text()).resolves.toContain(
+      '# Custom Config (https://www.librechat.ai/docs/configuration/librechat_yaml)',
+    )
+  })
+
+  test('@scenario:llms-mdx-edge-cacheable serves direct llms.mdx docs routes as edge-cacheable markdown', async ({
+    request,
+  }) => {
+    const response = await request.get('/llms.mdx/docs/configuration/librechat_yaml', {
+      headers: { Accept: 'text/markdown' },
+    })
+
+    expect(response.ok()).toBe(true)
+    expect(response.headers()['content-type']).toContain('text/markdown')
+    expect(response.headers()['cache-control']).toBe(SHARED_CDN_CACHE)
     await expect(response.text()).resolves.toContain(
       '# Custom Config (https://www.librechat.ai/docs/configuration/librechat_yaml)',
     )

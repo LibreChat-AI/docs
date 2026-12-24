@@ -133,6 +133,12 @@ export const it: UIStrings = {
         prereqs: ['Account Railway', 'Account GitHub'],
       },
     },
+    tryDemo: {
+      title: 'Vuoi solo provarlo?',
+      description:
+        'Chatta nella demo ospitata gratuita su chat.librechat.ai. Nessuna installazione richiesta. Solo per valutazione, non per uso in produzione.',
+      newTab: '(si apre in una nuova scheda)',
+    },
     afterInstallationHeading: "Dopo l'installazione",
     connectProviders: {
       title: 'Connetti provider AI',
@@ -259,9 +265,9 @@ export const it: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - La piattaforma AI open-source',
+    metaTitle: 'LibreChat: l’alternativa a ChatGPT open source e self-hosted',
     metaDescription:
-      'LibreChat riunisce tutte le tue conversazioni AI in un’unica interfaccia personalizzabile.',
+      'Crea la tua chat AI con OpenAI, Anthropic, Google e modelli locali. LibreChat è gratuito, open source e self-hosted, con agenti, MCP e single sign-on.',
     starOnGitHub: 'Aggiungi una stella su GitHub',
     starAria: 'Aggiungi una stella a LibreChat su GitHub — {count} stelle',
     heroTitleTop: 'La piattaforma',

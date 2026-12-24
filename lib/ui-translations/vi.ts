@@ -128,6 +128,12 @@ export const vi: UIStrings = {
         prereqs: ['Tài khoản Railway', 'Tài khoản GitHub'],
       },
     },
+    tryDemo: {
+      title: 'Chỉ muốn dùng thử?',
+      description:
+        'Trò chuyện trên bản demo được lưu trữ miễn phí tại chat.librechat.ai. Không cần cài đặt. Chỉ dùng để đánh giá, không dành cho môi trường production.',
+      newTab: '(mở trong tab mới)',
+    },
     afterInstallationHeading: 'Sau khi cài đặt',
     connectProviders: {
       title: 'Kết nối nhà cung cấp AI',
@@ -252,9 +258,9 @@ export const vi: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Nền tảng AI open-source',
+    metaTitle: 'LibreChat: giải pháp mã nguồn mở, tự lưu trữ thay thế ChatGPT',
     metaDescription:
-      'LibreChat gom tất cả cuộc trò chuyện AI của bạn vào một giao diện thống nhất, có thể tùy chỉnh.',
+      'Chạy chat AI của riêng bạn với OpenAI, Anthropic, Google và mô hình cục bộ. LibreChat miễn phí, mã nguồn mở và tự lưu trữ, có tác nhân, MCP và đăng nhập một lần.',
     starOnGitHub: 'Gắn sao trên GitHub',
     starAria: 'Gắn sao LibreChat trên GitHub — {count} sao',
     heroTitleTop: 'Nền tảng',

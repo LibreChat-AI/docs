@@ -128,6 +128,12 @@ export const ko: UIStrings = {
         prereqs: ['Railway 계정', 'GitHub 계정'],
       },
     },
+    tryDemo: {
+      title: '일단 사용해 보고 싶으신가요?',
+      description:
+        'chat.librechat.ai의 무료 호스팅 데모에서 채팅해 보세요. 설치가 필요 없습니다. 평가용으로만 제공되며 프로덕션용이 아닙니다.',
+      newTab: '(새 탭에서 열림)',
+    },
     afterInstallationHeading: '설치 후',
     connectProviders: {
       title: 'AI 제공자 연결',
@@ -252,9 +258,9 @@ export const ko: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - 오픈소스 AI 플랫폼',
+    metaTitle: 'LibreChat: 오픈소스 셀프 호스팅 ChatGPT 대안',
     metaDescription:
-      'LibreChat은 모든 AI 대화를 하나의 통합되고 사용자 지정 가능한 인터페이스로 모읍니다.',
+      'OpenAI, Anthropic, Google 및 로컬 모델로 나만의 AI 채팅을 운영하세요. LibreChat은 무료 오픈소스 셀프 호스팅 앱으로 에이전트, MCP, 싱글 사인온을 지원합니다.',
     starOnGitHub: 'GitHub에서 스타 주기',
     starAria: 'GitHub에서 LibreChat에 스타 주기 — {count}개 스타',
     heroTitleTop: '오픈소스',

@@ -8,6 +8,7 @@ import { getAuthorById } from '@/lib/authors'
 import { JsonLd } from '@/components/JsonLd'
 import { articleSchema, breadcrumbSchema } from '@/lib/structured-data'
 import { ogImageUrl } from '@/lib/og'
+import { searchTitle, searchTitleText } from '@/lib/search-title'
 import type { Metadata } from 'next'
 
 interface PageProps {
@@ -46,6 +47,7 @@ export default async function BlogPostPage(props: PageProps) {
               post.ogMetaImage ?? post.ogImage ?? ogImageUrl({ title: post.title, type: 'blog' }),
             datePublished: new Date(date).toISOString(),
             authorName,
+            authorUrl: author ? `/authors/${author.id}` : undefined,
           }),
           breadcrumbSchema([
             { name: 'Blog', url: '/blog' },
@@ -111,6 +113,10 @@ export default async function BlogPostPage(props: PageProps) {
             width={post.ogImageWidth ?? 1200}
             height={post.ogImageHeight ?? 630}
             className="mt-6 h-auto w-full rounded-2xl border"
+            // The largest element of the first screen, shown at the article's 48rem width.
+            loading="eager"
+            fetchPriority="high"
+            sizes="(max-width: 768px) 100vw, 768px"
             unoptimized={post.ogImage.endsWith('.gif')}
           />
         )}
@@ -157,11 +163,11 @@ export async function generateMetadata(props: PageProps): Promise<Metadata> {
     typeof post.date === 'string' ? post.date : new Date(post.date).toISOString()
 
   return {
-    title: post.title,
+    title: searchTitle(post),
     description: post.description,
     alternates: { canonical: `/blog/${params.slug}` },
     openGraph: {
-      title: post.title,
+      title: searchTitleText(post),
       description: post.description,
       type: 'article',
       url: `/blog/${params.slug}`,
