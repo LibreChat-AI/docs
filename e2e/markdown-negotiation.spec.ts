@@ -79,3 +79,32 @@ test.describe('Markdown content negotiation', () => {
     expect(response.headers().vary).toContain('Accept')
   })
 })
+
+test.describe('Markdown search indexing', () => {
+  test('keeps HTML pages indexable', async ({ request }) => {
+    for (const path of ['/docs', '/docs/local/docker', '/ja/docs', '/blog']) {
+      const response = await request.get(path, { headers: { Accept: 'text/html' } })
+
+      expect(response.headers()['content-type'], path).toContain('text/html')
+      expect(response.headers()['x-robots-tag'], path).toBeUndefined()
+    }
+  })
+
+  test('marks Markdown addresses noindex', async ({ request }) => {
+    for (const path of ['/docs.md', '/docs/local/docker.md', '/llms.mdx/docs/local/docker']) {
+      const response = await request.get(path)
+
+      expect(response.headers()['content-type'], path).toContain('text/markdown')
+      expect(response.headers()['x-robots-tag'], path).toBe('noindex')
+    }
+  })
+
+  test('leaves the Markdown answer of a page address without noindex', async ({ request }) => {
+    const response = await request.get('/docs/local/docker', {
+      headers: { Accept: 'text/markdown' },
+    })
+
+    expect(response.headers()['content-type']).toContain('text/markdown')
+    expect(response.headers()['x-robots-tag']).toBeUndefined()
+  })
+})

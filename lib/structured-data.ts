@@ -74,6 +74,8 @@ export function articleSchema(opts: {
   datePublished?: string
   dateModified?: string
   authorName?: string
+  /** Profile page of the author on this site. */
+  authorUrl?: string
 }): JsonLdObject {
   const schema: JsonLdObject = {
     '@context': 'https://schema.org',
@@ -92,6 +94,12 @@ export function articleSchema(opts: {
   if (opts.datePublished) schema.datePublished = opts.datePublished
   if (opts.dateModified ?? opts.datePublished)
     schema.dateModified = opts.dateModified ?? opts.datePublished
-  if (opts.authorName) schema.author = { '@type': 'Person', name: opts.authorName }
+  if (opts.authorName) {
+    schema.author = {
+      '@type': 'Person',
+      name: opts.authorName,
+      ...(opts.authorUrl && { url: absoluteUrl(opts.authorUrl) }),
+    }
+  }
   return schema
 }
