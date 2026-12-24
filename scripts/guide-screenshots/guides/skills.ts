@@ -2,7 +2,8 @@
  * Skills: the Skills panel (empty, populated, with bundled files), creating a skill,
  * importing one from a file or GitHub, picking a skill with `$` and from the composer's
  * + menu, a skill the model loads by itself, the full-page editor with its Files section,
- * editing, sharing and deleting, and the Agent Builder's Skills section.
+ * editing, sharing and deleting, the Agent Builder's Skills section, and a skill someone else
+ * shared with the demo account.
  *
  * Uses the `chatting` server and model stand-in (see the README). Nothing is downloaded
  * from GitHub: the browser answers the install request with a demo list of skills.
@@ -51,6 +52,13 @@ const BUNDLED_FILES = [
     text: '# {{Product}} update\n\nWhat changed and why.\n',
   },
 ]
+
+/** Created by the demo account and then handed to the teammate, so the account only views it. */
+const SHARED_SKILL = {
+  name: 'customer-reply',
+  description: 'Use when drafting an answer to a customer question or complaint.',
+  body: '# Customer replies\n\nAnswer the question first, then give the next step.\nKeep it under five sentences and never promise a date.\n',
+}
 
 const DEMO_GITHUB_COMMAND = 'npx skills add vercel-labs/agent-skills@web-design-guidelines'
 const DEMO_GITHUB_REPO = 'acme-demo/team-skills'
@@ -447,4 +455,25 @@ export default async function skills({
   await settle(page, 600)
   await snapshot(page, 'skill-page')
   await shoot('skill-page')
+
+  // --- A skill shared with the demo account, with the switch for agents that selected it ---
+  await createSkills(page, [SHARED_SKILL])
+  mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'share-skill',
+    SKILL_NAME: SHARED_SKILL.name,
+  })
+  await page.evaluate(() => localStorage.removeItem('sidebarPresentation'))
+  await newChat(page, baseURL)
+  await openSkillsPanel(page)
+  await page.getByRole('button', { name: SHARED_SKILL.name, exact: true }).click()
+  const shared = page.getByRole('dialog')
+  await shared.getByText('Allow in agents that selected it', { exact: true }).waitFor()
+  await page.setViewportSize({ ...TALL, height: 1400 })
+  await toastsGone(page)
+  // The dialog opens with the name selected, which a click elsewhere in it clears.
+  await shared.getByRole('heading', { name: 'Edit skill' }).click()
+  await settle(page, 600)
+  await snapshot(page, 'shared-skill')
+  await shoot('shared-skill', { clip: shared, padding: 24 })
 }
