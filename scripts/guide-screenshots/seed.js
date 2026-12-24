@@ -11,6 +11,8 @@
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *   schedules-due           make the account's active schedules due now, so the next pass runs them
  *   set-role                set only the account's role (pass ROLE), without seeding chats
+ *   share-skill             hand the account's skill named SKILL_NAME to the demo teammate and
+ *                           leave the account as its Viewer, to show a skill shared with someone
  *
  * Optional with seed:
  *   ROLE="USER"       set the account's role (the first account on a server is ADMIN)
@@ -24,7 +26,7 @@
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
@@ -265,6 +267,36 @@ if (ACTION === 'set-role') {
   }
   db.users.updateOne({ _id: user._id }, { $set: { role: ROLE } })
   print(`set-role ${GUIDE_EMAIL} ${ROLE}`)
+  quit(0)
+}
+
+if (ACTION === 'share-skill') {
+  const teammate = db.users.findOne({ email: DEMO_TEAMMATE_EMAIL })
+  const viewer = db.accessroles.findOne({ accessRoleId: 'skill_viewer' })
+  const skill =
+    user && typeof SKILL_NAME !== 'undefined'
+      ? db.skills.findOne({ author: user._id, name: SKILL_NAME })
+      : null
+  if (!teammate || !viewer || !skill) {
+    print('ERROR: share-skill needs SKILL_NAME, the teammate (SHARE_PERMS) and the viewer role')
+    quit(1)
+  }
+  db.skills.updateOne(
+    { _id: skill._id },
+    { $set: { author: teammate._id, authorName: teammate.name } },
+  )
+  const owner = db.aclentries.findOne({
+    resourceType: 'skill',
+    resourceId: skill._id,
+    principalId: user._id,
+  })
+  const { _id, ...entry } = owner
+  db.aclentries.insertOne({ ...entry, principalId: teammate._id })
+  db.aclentries.updateOne(
+    { _id },
+    { $set: { roleId: viewer._id, permBits: viewer.permBits, grantedBy: teammate._id } },
+  )
+  print(`shared ${SKILL_NAME}`)
   quit(0)
 }
 
