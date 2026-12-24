@@ -171,6 +171,8 @@ Only pages listed in the `pages` array appear in the sidebar, in the order given
 
 **User guides:** end-user guides in `content/docs/user_guides/` start from `scripts/guide-screenshots/TEMPLATE.mdx` and get their light and dark screenshots from `pnpm guide-shots <guide>` (see `scripts/guide-screenshots/README.md`).
 
+**Titles and descriptions:** `title` is the page heading and the sidebar name. Add `seoTitle` when a search result needs more words than the heading, for example `title: Ollama` with `seoTitle: 'Ollama: Chat with Local Models in LibreChat'`. It only changes the `<title>` and the social title. Without `LibreChat` in it, the site name is appended. Write a `description` of about 110 to 160 characters for every page.
+
 **Localization:** English (`.mdx`) is the source of truth. Translated pages use a locale suffix (for example `index.es.mdx`), and each locale's search index only includes pages that have a real translated file. Keep new content in English and let the translation workflow handle the rest.
 
 ## Docs Versions
