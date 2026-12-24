@@ -252,8 +252,9 @@ export const zh: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - 开源 AI 平台',
-    metaDescription: 'LibreChat 将你所有的 AI 对话汇聚到一个统一、可定制的界面中。',
+    metaTitle: 'LibreChat：开源、可自托管的 ChatGPT 替代方案',
+    metaDescription:
+      '使用 OpenAI、Anthropic、Google 和本地模型运行你自己的 AI 聊天。LibreChat 免费、开源、可自托管，支持智能体、MCP 和单点登录。',
     starOnGitHub: '在 GitHub 上加星',
     starAria: '在 GitHub 上为 LibreChat 加星——{count} 颗星',
     heroTitleTop: '开源',

@@ -261,9 +261,9 @@ export const nl: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Het open-source AI-platform',
+    metaTitle: 'LibreChat: open-source, zelfgehost alternatief voor ChatGPT',
     metaDescription:
-      'LibreChat brengt al je AI-gesprekken samen in één uniforme, aanpasbare interface.',
+      'Draai je eigen AI-chat met OpenAI, Anthropic, Google en lokale modellen. LibreChat is gratis, open source en zelfgehost, met agents, MCP en single sign-on.',
     starOnGitHub: 'Ster geven op GitHub',
     starAria: 'Geef LibreChat een ster op GitHub — {count} sterren',
     heroTitleTop: 'Het open-source',

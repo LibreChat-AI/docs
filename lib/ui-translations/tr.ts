@@ -260,9 +260,9 @@ export const tr: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Open-source AI platformu',
+    metaTitle: 'LibreChat: açık kaynaklı, kendi sunucunuzda ChatGPT alternatifi',
     metaDescription:
-      'LibreChat, tüm AI konuşmalarınızı tek, birleşik ve özelleştirilebilir bir arayüzde toplar.',
+      'OpenAI, Anthropic, Google ve yerel modellerle kendi yapay zeka sohbetinizi çalıştırın. LibreChat ücretsiz, açık kaynaklı ve kendi sunucunuzda çalışır; ajanlar, MCP ve tek oturum açma sunar.',
     starOnGitHub: "GitHub'da yıldız ver",
     starAria: "GitHub'da LibreChat'e yıldız ver — {count} yıldız",
     heroTitleTop: 'Open-source',
