@@ -23,6 +23,7 @@ import agents from './guides/agents'
 import automations from './guides/automations'
 import chatting from './guides/chatting'
 import codeAndArtifacts from './guides/code-and-artifacts'
+import conversationSummary from './guides/conversation-summary'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
 import projects from './guides/projects'
@@ -45,6 +46,7 @@ const GUIDES: Record<string, GuideRunner> = {
   integrations,
   'tool-approval': toolApproval,
   chatting,
+  'conversation-summary': conversationSummary,
   marketplace,
   'agent-marketplace': agentMarketplace,
   'agent-categories': agentCategories,
