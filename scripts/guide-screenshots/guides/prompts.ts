@@ -371,7 +371,8 @@ export default async function prompts({
   await page.waitForTimeout(800)
 
   // --- Share a prompt --------------------------------------------------------
-  await editDialog.getByRole('button', { name: 'Share', exact: true }).click()
+  // The button's name ends in who has access, such as "Only you have access".
+  await editDialog.getByRole('button', { name: /^Share / }).click()
   const shareDialog = page.getByRole('dialog', { name: `Share ${NOTES_PROMPT.name}` })
   await shareDialog.waitFor()
   await shareDialog.getByRole('switch').first().click()
