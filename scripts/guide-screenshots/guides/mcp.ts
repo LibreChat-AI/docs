@@ -191,12 +191,17 @@ async function rowMenu(page: Page, title: string): Promise<Locator> {
   return menu
 }
 
-/** Waits for a toast and keeps it open by hovering it, so both themes can be shot. */
+/** Waits for a toast and keeps it open by focusing it, so both themes can be shot. */
 async function holdToast(page: Page, message: RegExp): Promise<void> {
-  const toast = page.getByText(message).first()
+  const toast = page.locator('[data-toast=message]', { hasText: message }).first()
   await toast.waitFor({ timeout: 45_000 })
-  await toast.hover()
-  await page.waitForTimeout(400)
+  // A closing dialog hands focus back to its opener, so wait for that first.
+  await page.waitForTimeout(600)
+  // Focus pauses the timer; the pointer leaves the server rows so none looks hovered.
+  await toast.locator('xpath=ancestor::li[1]').focus()
+  await page.mouse.move(900, 700)
+  // Let the server rows behind it settle.
+  await page.waitForTimeout(8000)
 }
 
 /** Shows a public host in links, which would otherwise carry this machine's address. */
@@ -214,7 +219,7 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
   await newChat(page, baseURL)
   const palette = await openPalette(page)
   await palette.getByRole('button', { name: /^City Weather/ }).click()
-  const dialog = page.getByRole('dialog', { name: /^Configure Variables/ })
+  const dialog = page.getByRole('dialog', { name: /^City Weather/ })
   await dialog.waitFor()
   await settle(page, 800)
   await snapshot(page, 'variables')
@@ -222,7 +227,7 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
 
   await dialog.locator('input').nth(0).fill('an-old-key')
   await dialog.locator('input').nth(1).fill('metric')
-  await dialog.getByRole('button', { name: 'Save' }).click()
+  await dialog.getByRole('button', { name: 'Connect', exact: true }).click()
   await page.waitForTimeout(2500)
   await snapshot(page, 'variables-saved')
   await closeDialogs(page)
@@ -239,7 +244,7 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
   await page.getByRole('menuitem', { name: 'Configure' }).click()
   await dialog.waitFor()
   await dialog.locator('input').nth(0).fill('demo-weather-key')
-  await dialog.getByRole('button', { name: 'Save' }).click()
+  await dialog.getByRole('button', { name: 'Connect', exact: true }).click()
   await page.waitForTimeout(2500)
   await snapshot(page, 'weather-saved')
   await closeDialogs(page)
@@ -247,7 +252,7 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
   const menu = await rowMenu(page, 'Team Calendar')
   await shoot('server-actions', { clip: [row(page, 'Team Calendar'), menu], padding: 32 })
   await page.getByRole('menuitem', { name: 'Connect' }).click()
-  const connect = page.getByRole('dialog', { name: /^Connect/ })
+  const connect = page.getByRole('dialog', { name: /^Team Calendar/ })
   await connect.waitFor({ timeout: 30_000 })
   await settle(page, 800)
   await snapshot(page, 'connect')
@@ -257,8 +262,8 @@ async function connecting({ page, baseURL, shoot }: GuideContext) {
   const [popup] = await Promise.all([
     page.context().waitForEvent('page'),
     connect
-      .getByRole('link', { name: /Sign-in/ })
-      .or(connect.getByRole('button', { name: /Sign-in/ }))
+      .getByRole('link', { name: /^Sign.in/ })
+      .or(connect.getByRole('button', { name: /^Sign.in/ }))
       .click(),
   ])
   await popup.getByRole('link', { name: 'Allow' }).click()
