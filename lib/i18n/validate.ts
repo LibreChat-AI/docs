@@ -1,4 +1,5 @@
 import matter from 'gray-matter'
+import { TRANSLATED_FRONTMATTER_KEYS } from './config'
 import {
   countCodeFences,
   collectInlineCode,
@@ -9,13 +10,13 @@ import {
 } from './segment'
 
 /**
- * Body content plus translatable frontmatter values (title/description), so
+ * Body content plus translatable frontmatter values, so
  * tokens inside frontmatter are checked too — those values are sent to the model
  * as inline text just like prose.
  */
 function corpus(file: matter.GrayMatterFile<string>): string {
   const parts = [file.content]
-  for (const key of ['title', 'description']) {
+  for (const key of TRANSLATED_FRONTMATTER_KEYS) {
     const value = file.data[key]
     if (typeof value === 'string') parts.push(value)
   }
