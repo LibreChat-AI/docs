@@ -218,12 +218,18 @@ export default async function voice({ page, baseURL, mongoURI, shoot, startModel
     await page.locator('#AutoTranscribeAudio').click()
     await page.getByTestId('autoSendTextToggle').click()
     await choose(page, 'LanguageSTTDropdown', 'English (US)')
+    await page.getByTestId('AutomaticPlayback').click()
+    await page.getByTestId('handsFreeConversation').click()
     await settle(page)
     await shoot('speech-tab-external', {
       clip: settingsPanel(page),
       padding: 0,
       maxHeight: await settingsContentHeight(page),
     })
+
+    // Back off, so the later steps record and read aloud by hand.
+    await page.getByTestId('handsFreeConversation').click()
+    await page.getByTestId('AutomaticPlayback').click()
 
     // --- Decibel sensitivity, typed into its number field --------------------
     const sensitivity = page.getByRole('spinbutton', { name: 'Decibel sensitivity' })
@@ -308,10 +314,11 @@ export default async function voice({ page, baseURL, mongoURI, shoot, startModel
     await closeSettings(page)
     const uploaded = speech.transcriptions
     await microphone.click()
+    // The microphone waits 15 seconds for the first words before it gives up.
     await page
       .getByText('No speech was detected, so nothing was transcribed.', { exact: true })
       .first()
-      .waitFor({ timeout: 15_000 })
+      .waitFor({ timeout: 30_000 })
     await page.mouse.move(1, 1)
     await page.waitForTimeout(400)
     await shoot('no-speech')

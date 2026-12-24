@@ -275,7 +275,7 @@ export default async function chatting({
   await shoot('branches')
 
   // --- Chat list, Slack origin and shortcuts -------------------------------
-  await page.getByRole('button', { name: 'Morning routine tips conversation' }).hover()
+  await page.getByRole('link', { name: 'Morning routine tips conversation' }).hover()
   await page.getByRole('button', { name: 'Conversation Menu Options' }).first().click()
   await page.getByRole('menu').first().waitFor()
   await page.waitForTimeout(400)
