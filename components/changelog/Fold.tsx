@@ -1,0 +1,74 @@
+'use client'
+
+import { useEffect, useRef } from 'react'
+import { ChevronRight } from 'lucide-react'
+import type { ReactNode } from 'react'
+
+/** The element a fragment names, if it is this fold or something inside it. */
+function findTarget(fold: HTMLDetailsElement, hash: string): HTMLElement | null {
+  if (hash.length < 2) return null
+  let id = hash.slice(1)
+  try {
+    id = decodeURIComponent(id)
+  } catch {
+    // A malformed escape names no element; look the raw text up instead.
+  }
+  const target = document.getElementById(id)
+  return target && fold.contains(target) ? target : null
+}
+
+/**
+ * A native `<details>` that opens for links into it. Browsers do that only on a full page load,
+ * and not all of them, while links on the site navigate without one.
+ */
+export function Fold({ id, title, children }: { id?: string; title: string; children: ReactNode }) {
+  const ref = useRef<HTMLDetailsElement>(null)
+
+  useEffect(() => {
+    const fold = ref.current
+    if (!fold) return
+
+    const reveal = () => {
+      const target = findTarget(fold, window.location.hash)
+      if (!target) return
+      fold.open = true
+      target.scrollIntoView()
+    }
+
+    /** Runs before the router scrolls, so its target is already visible. */
+    const openForLink = (event: MouseEvent) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return
+      }
+      const link = event.target instanceof Element ? event.target.closest('a') : null
+      if (!link || link.origin !== window.location.origin) return
+      if (link.pathname !== window.location.pathname) return
+      if (findTarget(fold, link.hash)) fold.open = true
+    }
+
+    reveal()
+    window.addEventListener('hashchange', reveal)
+    document.addEventListener('click', openForLink, true)
+    return () => {
+      window.removeEventListener('hashchange', reveal)
+      document.removeEventListener('click', openForLink, true)
+    }
+  }, [])
+
+  return (
+    <details
+      ref={ref}
+      id={id}
+      className="group/fold my-0 scroll-m-28 border-t border-border last-of-type:border-b"
+    >
+      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-sm py-3 font-medium text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          className="size-4 shrink-0 text-muted-foreground transition-transform group-open/fold:rotate-90 motion-reduce:transition-none rtl:-scale-x-100"
+          aria-hidden="true"
+        />
+        {title}
+      </summary>
+      <div className="pb-4">{children}</div>
+    </details>
+  )
+}
