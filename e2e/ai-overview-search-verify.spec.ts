@@ -12,7 +12,7 @@ test.describe('AI Overview search guidance', () => {
     await expect(heading).toBeVisible()
     await expect(heading).toHaveText('Searching')
     await expect(main).toContainText('open the + palette in the message composer')
-    await expect(main).toContainText('enable the Web Search capability in the Agent Builder')
+    await expect(main).toContainText('enable the Web search capability in the Agent Builder')
     await expect(main).toContainText('needs both a search provider and a scraper')
   })
 
@@ -49,8 +49,8 @@ test.describe('AI Overview search guidance', () => {
   }) => {
     await page.goto(PAGE)
     const main = page.locator('main')
-    await expect(main).toContainText('In a regular chat, select File Search from the + palette')
-    await expect(main).toContainText('enable the File Search capability in the Agent Builder')
+    await expect(main).toContainText('In a regular chat, select File search from the + palette')
+    await expect(main).toContainText('enable the File search capability in the Agent Builder')
     await expect(main).toContainText('using the RAG API, which your admin deploys')
     const rag = main.getByRole('link', { name: 'RAG API (Chat with Files)', exact: true })
     await expect(rag).toHaveAttribute('href', /\/docs\/features\/rag_api$/)
