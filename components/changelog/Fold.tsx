@@ -41,7 +41,7 @@ export function Fold({ id, title, children }: { id?: string; title: string; chil
         return
       }
       const link = event.target instanceof Element ? event.target.closest('a') : null
-      if (!link || link.origin !== window.location.origin) return
+      if (link?.origin !== window.location.origin) return
       if (link.pathname !== window.location.pathname) return
       if (findTarget(fold, link.hash)) fold.open = true
     }
