@@ -1,5 +1,5 @@
 /**
- * MCP tools: finding servers in the composer, the Show All dialog and the side panel, the
+ * MCP tools: finding servers in the composer, the Show all dialog and the side panel, the
  * dialog for a server's values and connection, signing in with OAuth, the messages for a server
  * that is down, refuses a key or needs a new sign-in, tool calls and their approval in a reply,
  * and adding, editing, sharing, deleting and disconnecting a server.
@@ -150,7 +150,7 @@ async function pick(page: Page, title: string): Promise<void> {
   await closeDialogs(page)
 }
 
-/** The composer menu, the Show All dialog, the pinned button and the side panel. */
+/** The composer menu, the Show all dialog, the pinned button and the side panel. */
 async function finding({ page, baseURL, shoot }: GuideContext) {
   await newChat(page, baseURL)
   const palette = await openPalette(page)
@@ -351,14 +351,14 @@ async function managing({ page, baseURL, shoot }: GuideContext) {
   await page.setViewportSize(TALL)
   await newChat(page, baseURL)
   const panel = await openPanel(page)
-  await panel.getByRole('button', { name: 'Add MCP' }).click()
-  const add = page.getByRole('dialog', { name: 'Add MCP Server' })
+  await panel.getByRole('button', { name: 'New MCP server' }).click()
+  const add = page.getByRole('dialog', { name: 'Add MCP server' })
   await add.waitFor()
-  await add.getByRole('textbox', { name: 'MCP Server URL' }).fill('https://recipes.example.com/mcp')
+  await add.getByRole('textbox', { name: 'MCP server URL' }).fill('https://recipes.example.com/mcp')
   await add.getByRole('textbox', { name: 'Name' }).fill('Recipe Box')
   await add.getByRole('textbox', { name: 'Description' }).fill('Find recipes by ingredient')
-  await add.getByRole('radio', { name: 'API Key' }).click()
-  await add.getByRole('textbox', { name: 'API Key' }).fill('demo-recipes-key')
+  await add.getByRole('radio', { name: 'API key' }).click()
+  await add.getByRole('textbox', { name: 'API key' }).fill('demo-recipes-key')
   await add.getByRole('checkbox', { name: 'I trust this application' }).click()
   await settle(page, 800)
   await shoot('add-server', { clip: add })
@@ -369,15 +369,15 @@ async function managing({ page, baseURL, shoot }: GuideContext) {
   await shoot('add-server-oauth', { clip: add })
 
   await add.getByRole('radio', { name: /^None/ }).click()
-  await add.getByRole('textbox', { name: 'MCP Server URL' }).fill(`${MCP_ORIGIN}/recipes/mcp`)
+  await add.getByRole('textbox', { name: 'MCP server URL' }).fill(`${MCP_ORIGIN}/recipes/mcp`)
   await add.getByRole('button', { name: 'Create MCP server' }).click()
   await add.waitFor({ state: 'hidden', timeout: 30_000 })
   await page.waitForTimeout(1500)
   await snapshot(page, 'created')
 
-  await panel.getByRole('button', { name: 'Add MCP' }).click()
+  await panel.getByRole('button', { name: 'New MCP server' }).click()
   await add.waitFor()
-  await add.getByRole('textbox', { name: 'MCP Server URL' }).fill(`${MCP_ORIGIN}/calendar/mcp`)
+  await add.getByRole('textbox', { name: 'MCP server URL' }).fill(`${MCP_ORIGIN}/calendar/mcp`)
   await add.getByRole('textbox', { name: 'Name' }).fill('Family Calendar')
   await add.getByRole('radio', { name: 'OAuth' }).click()
   await add.getByRole('textbox', { name: /^Client ID/ }).fill('demo-client')
@@ -403,7 +403,7 @@ async function changing({ page, baseURL, shoot }: GuideContext) {
   await rowMenu(page, 'Recipe Box')
   await snapshot(page, 'made-menu')
   await page.getByRole('menuitem', { name: 'Edit' }).click()
-  const edit = page.getByRole('dialog', { name: 'Edit MCP Server' })
+  const edit = page.getByRole('dialog', { name: 'Edit MCP server' })
   await edit.waitFor()
   await settle(page, 800)
   await snapshot(page, 'edit')
@@ -420,7 +420,7 @@ async function changing({ page, baseURL, shoot }: GuideContext) {
 
   await edit.getByRole('button', { name: 'Delete MCP server Recipe Box' }).click()
   const remove = page
-    .getByRole('dialog', { name: 'Delete MCP Server?' })
+    .getByRole('dialog', { name: 'Delete MCP server?' })
     .or(page.getByRole('alertdialog'))
   await remove.waitFor()
   await settle(page, 800)

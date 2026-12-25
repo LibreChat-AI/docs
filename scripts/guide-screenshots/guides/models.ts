@@ -144,7 +144,7 @@ async function savePreset(
   shoot?: GuideContext['shoot'],
 ) {
   const menu = await openPresets(page)
-  await menu.getByRole('button', { name: 'Save As Preset' }).click()
+  await menu.getByRole('button', { name: 'Save as preset' }).click()
   const dialog = page
     .getByRole('dialog')
     .filter({ has: page.getByRole('textbox').first() })
@@ -195,7 +195,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
 
   // --- Agents in the picker -------------------------------------------------
   await openPicker(page)
-  const agents = await openEndpoint(page, 'My Agents')
+  const agents = await openEndpoint(page, 'My agents')
   await snapshot(page, 'agents')
   await shoot('picker-agents', {
     clip: [page.getByTestId('model-selector-button'), pickerMenu(page), agents],
@@ -260,11 +260,11 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await snapshot(page, 'parameters')
   await shoot('parameters-panel')
 
-  const reset = page.getByRole('button', { name: 'Reset Model Parameters' })
+  const reset = page.getByRole('button', { name: 'Reset Model parameters' })
   await reset.scrollIntoViewIfNeeded()
   await settle(page, 600)
   await snapshot(page, 'parameters-bottom')
-  const saveAs = page.getByRole('button', { name: 'Save As Preset' }).last()
+  const saveAs = page.getByRole('button', { name: 'Save as preset' }).last()
   await shoot('parameters-reset', { clip: [reset, saveAs], padding: 32 })
   await reset.click()
   await page.waitForTimeout(500)

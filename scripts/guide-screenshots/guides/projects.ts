@@ -1,12 +1,12 @@
 /**
- * Projects: the New Project dialog, the full /workspace/projects page, a
+ * Projects: the New project dialog, the full /workspace/projects page, a
  * selected project open in the Projects side panel beside a chat (with
  * Instructions and Files), the simplified file removal confirmation dialog,
  * the Share project dialog, and the full /workspace/projects/<id> workspace
  * with shared chats.
  *
  * Uses a server with registration enabled, email unset, and RAG_API_URL pointed
- * at GUIDE_RAG_PORT (default 4011) so the sample PDF uploads for File Search.
+ * at GUIDE_RAG_PORT (default 4011) so the sample PDF uploads for File search.
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -77,12 +77,12 @@ export default async function projects({
       }
     })
 
-    // --- New Project dialog -------------------------------------------------
+    // --- New project dialog -------------------------------------------------
     await page.goto(`${baseURL}/workspace/projects`)
-    const newProjectBtn = page.getByRole('button', { name: 'New Project' })
+    const newProjectBtn = page.getByRole('button', { name: 'New project' })
     await newProjectBtn.waitFor({ timeout: 20_000 })
     await newProjectBtn.click()
-    const createDialog = page.getByRole('dialog', { name: 'New Project' })
+    const createDialog = page.getByRole('dialog', { name: 'New project' })
     await createDialog.waitFor({ timeout: 10_000 })
     await createDialog.getByLabel('Name').fill('Product launch')
     await createDialog
@@ -143,7 +143,7 @@ export default async function projects({
 
     // --- Full /workspace/projects page --------------------------------------
     await page.goto(`${baseURL}/workspace/projects`)
-    await page.getByRole('button', { name: 'New Project' }).waitFor({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'New project' }).waitFor({ timeout: 20_000 })
     await page.getByText('Product launch').first().waitFor({ timeout: 20_000 })
     await page.getByText('Quarterly roadmap').first().waitFor({ timeout: 20_000 })
     await settle(page, 500)

@@ -198,7 +198,7 @@ export default async function chatting({
   await page.waitForTimeout(300)
   await snapshot(page, 'rate')
   await shoot('rate-response', { clip: [menu, tags], padding: 16 })
-  await tags.getByRole('menuitem', { name: 'Clear and Well-Written' }).focus()
+  await tags.getByRole('menuitem', { name: 'Clear and well-written' }).focus()
   await page.keyboard.press('Enter')
   await page.waitForTimeout(800)
   await closeMenus(page)
@@ -276,7 +276,7 @@ export default async function chatting({
 
   // --- Chat list, Slack origin and shortcuts -------------------------------
   await page.getByRole('link', { name: 'Morning routine tips conversation' }).hover()
-  await page.getByRole('button', { name: 'Conversation Menu Options' }).first().click()
+  await page.getByRole('button', { name: 'Conversation menu options' }).first().click()
   await page.getByRole('menu').first().waitFor()
   await page.waitForTimeout(400)
   await snapshot(page, 'chat-menu')
@@ -310,7 +310,7 @@ export default async function chatting({
   // --- Temporary chat ---------------------------------------------------------
   await page.goto(`${baseURL}/c/new`)
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-  await page.getByRole('button', { name: 'Temporary Chat' }).first().click()
+  await page.getByRole('button', { name: 'Temporary chat' }).first().click()
   await settle(page, 800)
   await snapshot(page, 'temporary')
   await shoot('temporary-chat')

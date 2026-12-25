@@ -148,7 +148,7 @@ async function settle(page: Page, ms = 500): Promise<void> {
 }
 
 async function closeSettings(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Close Settings' }).click()
+  await page.getByRole('button', { name: 'Close settings' }).click()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
 }
 
