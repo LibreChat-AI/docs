@@ -11,6 +11,8 @@
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *   schedules-due           make the account's active schedules due now, so the next pass runs them
+ *   schedule-overdue        make the schedule named SCHEDULE_NAME 20 minutes overdue, so the
+ *                           next pass records that run as missed
  *   set-role                set only the account's role (pass ROLE), without seeding chats
  *   share-skill             hand the account's skill named SKILL_NAME to the demo teammate and
  *                           leave the account as its Viewer, to show a skill shared with someone
@@ -27,7 +29,7 @@
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
@@ -404,9 +406,26 @@ if (ACTION === 'schedules-due') {
   quit(0)
 }
 
+if (ACTION === 'schedule-overdue') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const overdue = db.schedules.updateOne(
+    { user: user._id, name: SCHEDULE_NAME, enabled: true },
+    { $set: { nextRunAt: new Date(Date.now() - 20 * 60 * 1000) } },
+  )
+  if (overdue.matchedCount !== 1) {
+    print(`ERROR: no active schedule named ${SCHEDULE_NAME}`)
+    quit(1)
+  }
+  print(`schedule-overdue ${SCHEDULE_NAME}`)
+  quit(0)
+}
+
 if (ACTION !== 'seed') {
   print(
-    'ERROR: ACTION must be "reset", "seed", "slack-origin", "compacted-chat", "mark-context-reloaded","clear-context-reloaded", "schedules-due", or "set-role"',
+    'ERROR: ACTION must be "reset", "seed", "slack-origin", "compacted-chat", "mark-context-reloaded","clear-context-reloaded", "schedules-due", "schedule-overdue", or "set-role"',
   )
   quit(1)
 }
