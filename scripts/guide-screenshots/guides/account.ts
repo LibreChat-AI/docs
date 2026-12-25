@@ -56,7 +56,7 @@ export async function freshDemoAccount(
 /** The visible Settings panel (the dialog element itself is a zero-size wrapper). */
 export const settingsPanel = (page: Page) =>
   page
-    .getByRole('button', { name: 'Close Settings' })
+    .getByRole('button', { name: 'Close settings' })
     .locator('xpath=ancestor::div[contains(@class, "rounded-theme-surface")][1]')
 
 /** Opens Settings from the account menu and selects `tab` when given. */

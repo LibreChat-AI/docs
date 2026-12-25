@@ -124,7 +124,7 @@ export default async function gettingStarted({
   await signIn(page, baseURL, DEMO_USER.newPassword)
   await waitForAuthHeading(page, 'Set up two-factor')
   await shoot('two-factor-setup-start', { clip: card })
-  await page.getByRole('button', { name: 'Generate QR Code' }).click()
+  await page.getByRole('button', { name: 'Generate QR code' }).click()
   await page.locator('[data-testid="two-factor-setup-phase"] svg').first().waitFor()
   await page.waitForTimeout(300)
   await shoot('two-factor-setup-qr', { clip: card })

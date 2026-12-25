@@ -228,7 +228,7 @@ export default async function skills({
   await newChat(page, baseURL)
 
   const searchBox = page.getByPlaceholder('Search skills')
-  const createButton = page.getByRole('button', { name: 'Create Skill' })
+  const createButton = page.getByRole('button', { name: 'New skill' })
   const openCreateMenu = async (item: string) => {
     await createButton.click()
     await page.getByRole('menuitem', { name: item }).click()
@@ -277,7 +277,7 @@ export default async function skills({
 
   // --- Import from file --------------------------------------------------------
   await openCreateMenu('Import from file')
-  const upload = page.getByRole('dialog').filter({ hasText: 'Upload skill' })
+  const upload = page.getByRole('dialog').filter({ hasText: 'Import skill' })
   await upload.waitFor()
   await settle(page)
   await snapshot(page, 'import-file')
@@ -341,7 +341,7 @@ export default async function skills({
   const input = page.getByTestId('text-input')
   await input.click()
   await input.pressSequentially('$')
-  const picker = page.getByPlaceholder('Select a Skill by name')
+  const picker = page.getByPlaceholder('Select a skill by name')
   await picker.waitFor()
   const list = page.getByRole('listbox').last()
   await list.getByText(BRAND_SKILL.name).first().waitFor()

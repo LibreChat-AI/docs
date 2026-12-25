@@ -1,6 +1,6 @@
 /**
- * Running code and Artifacts: the Run Code switch, a spreadsheet kept for Code Interpreter, the
- * notice when Run Code is switched off again, code blocks and line wrapping, both tools on an
+ * Running code and Artifacts: the Run code switch, a spreadsheet kept for Code Interpreter, the
+ * notice when Run code is switched off again, code blocks and line wrapping, both tools on an
  * agent, and the Artifacts panel (preview, code, versions, shared link, diagram export).
  *
  * Uses the `chatting` server and model stand-in. No code runs, so no Code Interpreter service is
@@ -165,7 +165,7 @@ async function openPalette(page: Page): Promise<Locator> {
 async function toggleRunCode(page: Page): Promise<void> {
   const palette = await openPalette(page)
   await palette
-    .getByRole('button', { name: /^Run Code/ })
+    .getByRole('button', { name: /^Run code/ })
     .first()
     .click()
   await page.waitForTimeout(600)
@@ -179,7 +179,7 @@ async function attachLocal(page: Page, file: string): Promise<void> {
   const palette = await openPalette(page)
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    palette.getByRole('button', { name: 'From Local Computer' }).click(),
+    palette.getByRole('button', { name: 'From local computer' }).click(),
   ])
   await chooser.setFiles(file)
   await page.waitForTimeout(2500)
@@ -199,11 +199,11 @@ async function ask(page: Page, prompt: string, earlier = 0): Promise<void> {
 const codeBlock = (page: Page, text: string): Locator =>
   page.locator('code.hljs').filter({ hasText: text }).locator('xpath=../..')
 
-/** Run Code in a chat: the switch, a routed spreadsheet, and the notice when it is off. */
+/** Run code in a chat: the switch, a routed spreadsheet, and the notice when it is off. */
 async function runCodeInChat({ page, baseURL, shoot }: GuideContext, sales: string): Promise<void> {
   await newChat(page, baseURL)
   let palette = await openPalette(page)
-  await palette.getByRole('button', { name: 'Run Code', exact: true }).click()
+  await palette.getByRole('button', { name: 'Run code', exact: true }).click()
   await settle(page, 600)
   if (!(await palette.isVisible())) {
     palette = await openPalette(page)
@@ -219,7 +219,7 @@ async function runCodeInChat({ page, baseURL, shoot }: GuideContext, sales: stri
   await snapshot(page, 'attached')
   await shoot('spreadsheet-attached', { clip: composer(page), padding: 16 })
 
-  // Switching Run Code off now leaves a spreadsheet nothing can read.
+  // Switching Run code off now leaves a spreadsheet nothing can read.
   await toggleRunCode(page)
   await page.getByTestId('text-input').click()
   await page.keyboard.press('Enter')
@@ -287,7 +287,7 @@ async function artifactsInChat({ page, baseURL, shoot }: GuideContext): Promise<
   await ask(page, TIMER_UPDATE_PROMPT, 1)
   await page.waitForTimeout(1500)
   await preview.getByRole('button', { name: 'Herbal' }).waitFor({ timeout: 60_000 })
-  await panel(page).getByRole('button', { name: 'Change Version' }).click()
+  await panel(page).getByRole('button', { name: 'Change version' }).click()
   await page.getByRole('menuitem', { name: 'Version 2' }).waitFor()
   await settle(page, 800)
   await snapshot(page, 'artifact-versions')
@@ -336,7 +336,7 @@ async function artifactsInChat({ page, baseURL, shoot }: GuideContext): Promise<
   await page.keyboard.press('Escape')
 }
 
-/** The same two tools on an agent: the Run Code settings and the Artifacts mode. */
+/** The same two tools on an agent: the Run code settings and the Artifacts mode. */
 async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await newChat(page, baseURL)
   await page.getByRole('button', { name: 'Agent Builder' }).click()
@@ -360,9 +360,9 @@ async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<v
   await page.waitForTimeout(800)
 
   await form.getByRole('button', { name: 'Add tools' }).click()
-  const library = page.getByRole('dialog', { name: 'Tool Library' })
+  const library = page.getByRole('dialog', { name: 'Tool library' })
   await library.waitFor()
-  await library.getByRole('button', { name: /^Run Code Native/ }).click()
+  await library.getByRole('button', { name: /^Run code Native/ }).click()
   await page.waitForTimeout(600)
   await library.getByRole('button', { name: /^Artifacts Native/ }).click()
   await settle(page, 800)
@@ -388,7 +388,7 @@ async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<v
     await page.waitForTimeout(600)
     return dialog
   }
-  const runCode = await configure('Run Code')
+  const runCode = await configure('Run code')
   await blurActive(page)
   await settle(page)
   await snapshot(page, 'agent-run-code')

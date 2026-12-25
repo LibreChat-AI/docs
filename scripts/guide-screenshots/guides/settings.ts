@@ -130,17 +130,17 @@ export default async function settings(ctx: GuideContext) {
   await shoot('data-provider-keys', { clip: topDialog(page), padding: 0 })
   await closeTopDialog(page)
 
-  await panel.getByRole('button', { name: /Agent API Keys/i }).click()
-  await topDialog(page).getByRole('button', { name: 'Create API Key' }).first().waitFor()
+  await panel.getByRole('button', { name: /Agent API keys/i }).click()
+  await topDialog(page).getByRole('button', { name: 'Create API key' }).first().waitFor()
   await page.waitForTimeout(500)
   await shoot('data-agent-keys', { clip: topDialog(page), padding: 0 })
-  await topDialog(page).getByRole('button', { name: 'Create API Key' }).first().click()
+  await topDialog(page).getByRole('button', { name: 'Create API key' }).first().click()
   await page.waitForTimeout(400)
   await topDialog(page).getByRole('textbox').first().fill('Reporting script')
   await blurActive(page)
   await shoot('data-agent-key-create', { clip: topDialog(page), padding: 0 })
   await topDialog(page).getByRole('button', { name: 'Create', exact: true }).click()
-  await topDialog(page).getByText('Your API Key').first().waitFor()
+  await topDialog(page).getByText('Your API key').first().waitFor()
   // Swap the real key of this throwaway account for an obvious placeholder.
   await topDialog(page).evaluate((root) => {
     const fake = 'sk-demo-0000-this-is-not-a-real-key'
@@ -178,11 +178,11 @@ export default async function settings(ctx: GuideContext) {
   await shootTab(ctx, 'Account', 'settings-account')
 
   await panel.getByRole('button', { name: 'Enable 2FA' }).click()
-  await topDialog(page).getByRole('button', { name: 'Generate QR Code' }).waitFor()
+  await topDialog(page).getByRole('button', { name: 'Generate QR code' }).waitFor()
   await page.waitForTimeout(400)
   await shoot('account-2fa-start', { clip: topDialog(page), padding: 0 })
-  await topDialog(page).getByRole('button', { name: 'Generate QR Code' }).click()
-  const secretInput = topDialog(page).getByRole('textbox', { name: 'Secret Key' })
+  await topDialog(page).getByRole('button', { name: 'Generate QR code' }).click()
+  const secretInput = topDialog(page).getByRole('textbox', { name: 'Secret key' })
   await secretInput.waitFor()
   await page.waitForTimeout(400)
   await shoot('account-2fa-qr', { clip: topDialog(page), padding: 0 })
@@ -211,7 +211,7 @@ export default async function settings(ctx: GuideContext) {
     .click()
   await download
   await topDialog(page)
-    .getByRole('button', { name: /Complete Setup|Continue/ })
+    .getByRole('button', { name: /Complete setup|Continue/ })
     .click()
   await page.waitForTimeout(800)
 

@@ -104,7 +104,7 @@ async function writeFixtures(): Promise<Fixtures> {
 }
 
 /**
- * Answers LibreChat's RAG API calls, so "Upload for File Search" completes
+ * Answers LibreChat's RAG API calls, so "Upload for file search" completes
  * without a vector database. `/embed` confirms the file it was sent.
  */
 export async function startRagStandIn(port: number): Promise<Server> {
@@ -191,7 +191,7 @@ async function dragOver(page: Page, file: { name: string; type: string; path: st
 }
 
 async function openLibrary(page: Page): Promise<Locator> {
-  await page.getByRole('button', { name: 'Account Settings' }).click()
+  await page.getByRole('button', { name: 'Account settings' }).click()
   await page.getByTestId('nav-files').click()
   const library = page.getByRole('dialog', { name: 'File library' })
   await library.waitFor()
@@ -212,7 +212,7 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
 
     // --- Empty library --------------------------------------------------------
     let library = await openLibrary(page)
-    await library.getByText('You have no files yet.').waitFor()
+    await library.getByText('You have no files yet').waitFor()
     await settle(page)
     await shoot('file-library-empty', { clip: library, padding: 0 })
     await page.keyboard.press('Escape')
@@ -221,7 +221,7 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     // --- Attach menu ----------------------------------------------------------
     const palette = await openPalette(page)
     await palette.getByRole('button', { name: 'More upload options' }).click()
-    await palette.getByRole('button', { name: 'Upload for File Search' }).waitFor()
+    await palette.getByRole('button', { name: 'Upload for file search' }).waitFor()
     await settle(page, 400)
     await shoot('attach-menu', {
       clip: [palette.getByRole('row').nth(3), composer(page)],
@@ -243,7 +243,7 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     await waitForUploads(page)
 
     // --- Attachments before sending ----------------------------------------------
-    await attach(page, 'From Local Computer', [fixtures.photo])
+    await attach(page, 'From local computer', [fixtures.photo])
     await waitForUploads(page)
     await page.getByTestId('text-input').fill(PHOTO_PROMPT)
     await settle(page)
@@ -303,7 +303,7 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     await page.reload()
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
     await page.waitForTimeout(1000)
-    await attach(page, 'From Local Computer', [fixtures.big])
+    await attach(page, 'From local computer', [fixtures.big])
     const toast = page.getByText(/^File\(s\) over the 5 MB size limit/)
     await toast.waitFor({ timeout: 15_000 })
     await settle(page, 300)
@@ -311,7 +311,7 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     await toast.waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => {})
 
     // --- File search -----------------------------------------------------------------
-    await attach(page, 'Upload for File Search', [fixtures.pdf])
+    await attach(page, 'Upload for file search', [fixtures.pdf])
     await waitForUploads(page)
     await settle(page)
     await shoot('file-search-upload', { clip: composer(page), padding: 16 })
