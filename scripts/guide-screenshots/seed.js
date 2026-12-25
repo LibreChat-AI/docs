@@ -11,7 +11,7 @@
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *   schedules-due           make the account's active schedules due now, so the next pass runs them
- *   schedule-overdue        make the schedule named SCHEDULE_NAME 20 minutes overdue, so the
+ *   schedule-overdue        make the schedule named SCHEDULE_NAME 70 minutes overdue, so the
  *                           next pass records that run as missed
  *   set-role                set only the account's role (pass ROLE), without seeding chats
  *   share-skill             hand the account's skill named SKILL_NAME to the demo teammate and
@@ -413,7 +413,7 @@ if (ACTION === 'schedule-overdue') {
   }
   const overdue = db.schedules.updateOne(
     { user: user._id, name: SCHEDULE_NAME, enabled: true },
-    { $set: { nextRunAt: new Date(Date.now() - 20 * 60 * 1000) } },
+    { $set: { nextRunAt: new Date(Date.now() - 70 * 60 * 1000) } },
   )
   if (overdue.matchedCount !== 1) {
     print(`ERROR: no active schedule named ${SCHEDULE_NAME}`)
