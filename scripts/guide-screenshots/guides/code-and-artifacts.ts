@@ -304,6 +304,10 @@ async function artifactsInChat({ page, baseURL, shoot }: GuideContext): Promise<
   const id = (await input.inputValue()).match(/\/share\/([^/?#]+)/)?.[1]
   await page.goto(`${baseURL}/share/${id}`)
   await page.getByTestId('authored-artifact-card').last().waitFor({ timeout: 30_000 })
+  // The panel usually opens by itself shortly after the card renders.
+  await panel(page)
+    .waitFor({ timeout: 10_000 })
+    .catch(() => {})
   if (!(await panel(page).isVisible())) {
     await page
       .getByTestId('authored-artifact-card')
