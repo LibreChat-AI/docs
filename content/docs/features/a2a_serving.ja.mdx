@@ -1,0 +1,121 @@
+---
+title: A2Aを通じてエージェントを提供する
+icon: Radar
+description: LibreChatのエージェントを、Agent2Agent (A2A) プロトコル経由で他のアプリやエージェントから呼び出せるようにします。
+---
+
+LibreChat は、保存されたエージェントを、JSON-RPC 上で [Agent2Agent (A2A) プロトコル](https://a2a-protocol.org/latest/specification/) バージョン 1 に対応する任意のクライアントに提供できます。クライアントはエージェントのカードを読み取り、メッセージを送信し、回答が書かれていく様子を追跡し、エージェントからの質問に応答できます。エージェントは LibreChat 内で、独自のモデル、指示、ツールを使って動作します。v0.9.0-rc1 から利用可能です。
+
+このページでは、外部からエージェントを呼び出す方法について説明します。LibreChat内の別の場所で実行されているエージェントを使用する場合は、[リモートA2Aエージェント](/docs/features/a2a_agents)を参照してください。
+
+## 有効にする [#turn-it-on]
+
+デフォルトではオフになっており、有効にするには2つの設定が必要です。これは、すべてのA2Aタスクが[バックグラウンドレスポンス](/docs/features/background_responses)であるためです:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+      a2a:
+        enabled: true
+        provider:
+          organization: 'Example Inc.'
+          url: 'https://example.com'
+```
+
+`DOMAIN_SERVER` には、サーバーの公開アドレスを設定してください。カードがこの値をクライアントに渡すためです。`provider` は省略可能で、エージェントを提供する主体を示します。`a2a` の設定は、デプロイ環境の YAML ファイルからのみ読み込まれます。設定を変更したら、LibreChat を再起動してください。
+
+## 誰がエージェントを呼び出せるか [#who-can-call-an-agent]
+
+キーは、それを作成した人物の代わりに動作します。[Agents API](/docs/features/agents_api#which-agents-you-can-call)と同じエージェントにアクセスできます。つまり、その人物が所有または共有できるエージェントと、所有者が**API Access**の下でアクセスを許可したエージェントです。ロールにはRemote Agents権限が必要で、これはデフォルトでは管理者のみが持っています。[セットアップ](/docs/features/agents_api#setup)を参照してください。[モデルスペックが強制されている](/docs/configuration/librechat_yaml/object_structure/model_specs#enforce)場合は、その人物のスペックのいずれかがそのエージェントを指定している必要もあります。
+
+キーが使用できないエージェントには、存在しないエージェントと同じ `404` が返されます。[リモートA2Aエージェント](/docs/features/a2a_agents)や[SDKエージェント](/docs/features/sdk_agents)のように、別の場所で自ら実行されるエージェントは提供されません。
+
+Agent APIキーのみが機能するため、`remoteApi.auth.apiKey.enabled` を `false` にしてはなりません。OIDCトークンやSlackなどのチャンネル向けに作成されたキーは拒否されます。
+
+## クライアントを接続する [#connect-a-client]
+
+クライアントは次の2つを必要としています。
+
+1. **エージェントの A2A アドレス。** Agent Builder でエージェントを開き、**API Access** を選択するか、**Advanced** 設定のエージェント ID の横を確認してください。次のような形式です:
+
+   ```text
+   https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+   ```
+
+2. **エージェント API キー**。すべてのリクエスト（カードを含む）に `Authorization: Bearer <key>` の形式で送信します。詳しくは [API キーを取得する](/docs/features/agents_api#get-an-api-key) を参照してください。
+
+```bash
+curl -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+```
+
+同じアドレスに対して、`/agent-card.json` を付けずに呼び出しを送信してください。すべての呼び出しには、ヘッダー `A2A-Version: 1.0` が必要です。
+
+```bash
+curl https://chat.example.com/api/agents/a2a/v1/agent_abc123 \
+  -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  -H "A2A-Version: 1.0" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"msg-1","role":"ROLE_USER","parts":[{"text":"Hello"}]}}}'
+```
+
+公開のカードが `/.well-known/agent-card.json` に存在せず、エージェントの一覧もありません。
+
+## クライアントができること [#what-a-client-can-do]
+
+| Method | 機能 |
+| --- | --- |
+| `SendMessage` | タスクを開始するか、質問に回答します。回答を待つか、`returnImmediately` を指定すると、タスクをすぐに返します |
+| `SendStreamingMessage` | 上記と同じですが、回答を書きながら順次送信します |
+| `GetTask`, `ListTasks` | 同じキーで同じエージェントによって開始されたタスクを読み取ります |
+| `SubscribeToTask` | 終了していないタスクを追跡します |
+| `CancelTask` | タスクを停止します |
+
+メッセージはテキストのみです。プッシュ通知と拡張カードはサポートされていません。
+
+- **Conversations**: the first message gets a `contextId`. Send it with the next message to go on in the same conversation. Wait until the last task has ended; until then a new message is refused. The conversation also appears in the chats of the key's owner. A `contextId` that this key did not get from this agent is refused.
+- **繰り返しのメッセージ**: 同じ `messageId` で再送されたメッセージは、すでに開始されているタスクを返します。
+- **長い回答**: 呼び出しやストリームが時間制限に達しても、タスクは継続します。`GetTask` で読み取るか、`SubscribeToTask` で追跡してください。タスクの実行中、クライアントに表示されるのは回答の最初の 12,000 文字です。残りは、タスクが終了したときに届きます。
+
+## エージェントが何かを必要とするとき [#when-the-agent-needs-something]
+
+| 状態 | 意味 | クライアントの対応 |
+| --- | --- | --- |
+| `TASK_STATE_INPUT_REQUIRED` | エージェントが質問しています。メッセージには質問文と、選択肢がデータとして含まれています | 複数の質問がある場合でも、同じ `taskId` を指定して回答を 1 つのメッセージとして送信します |
+| `TASK_STATE_AUTH_REQUIRED` | ツールの承認、またはサインインが必要です | `GetTask` または `SubscribeToTask` でタスクを追跡します。キーの所有者はメッセージ内のリンクを開き、LibreChat にサインインして、そこで決定を行います |
+
+質問や承認に対して期限内に誰も応答しない場合、そのタスクは失敗として終了します。期限は、[`checkpointer.ttl`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) で別の値が設定されていない限り、24時間です。
+
+A2A経由では承認を与えることはできないため、キーを保持しているアプリがオーナーに代わってツールを承認することはできません。リンクが機能するように、`DOMAIN_CLIENT` にWebアプリの公開アドレスを設定してください。
+
+## クライアントに表示される内容 [#what-a-client-sees]
+
+- **カード**: エージェントの名前、説明、バージョン番号、アドレス、会話のスターター、および設定している場合は `provider`。
+- **タスク**: その状態、タスクを開始したメッセージ、テキストとしての回答、およびエージェントが作成したファイルの名前。ファイル自体はオーナーのチャット内にあります。
+
+それはエージェントの指示、モデル、ツール、手順、そのコスト、またはタスクが失敗した詳細な理由を確認できません。回答自体にはエージェントが把握している内容が繰り返し含まれることがありますが、それはAgents APIの場合と同じです。
+
+## エラー [#errors]
+
+間違ったキーの場合は `401` が返されます。キーで使用できないエージェント、および A2A が無効な間のすべてのアドレスには `404` が返されます。その他のエラーは JSON-RPC エラーとして返され、多くの場合 HTTP ステータスは `200` です。そのため、本文の `error` を確認してください。制限や拒否の理由は `error.data[0].reason` に示されます。例としては `RATE_LIMIT_EXCEEDED`、`CONCURRENT_RUNS_EXCEEDED`、`INSUFFICIENT_QUOTA`、`TOO_MANY_STREAMS`、`CONTENT_POLICY_VIOLATION`、`UNAVAILABLE` があります。
+
+## オプション [#options]
+
+これらは `remoteApi.a2a` の下に記述します。時間の単位はミリ秒です。
+
+| オプション | デフォルト | 機能 |
+| --- | --- | --- |
+| `enabled` | `false` | A2A 経由でエージェントを提供します。`remoteApi.background.enabled` が必要です |
+| `provider` | なし | エージェントを提供する組織の `organization` と `url`。エージェントカードに表示されます |
+| `maxMessageBytes` | 1048576 | 1 つのメッセージのテキストの最大長（バイト単位） |
+| `maxWaitMs` | 60000 | `SendMessage` が、その時点のタスクを返すまで待機する時間 |
+| `maxStreamMs` | 900000 | 1 つのストリームが開いたままになる時間 |
+| `streamIntervalMs` | 1000 | ストリームが、それまでの回答を読み取る頻度 |
+| `keepAliveMs` | 15000 | ストリームが無通信のままでいられる時間。この時間を超えるとキープアライブを送信します |
+| `maxStreams` | 200 | サーバープロセスごとの、開いているストリームと待機中の呼び出しの数 |
+| `maxStreamsPerKey` | 20 | 同じ項目を 1 つの API キーごとに適用した場合の上限 |
+
+Redisを使用している場合、開いている各ストリームは`streamIntervalMs`ごとに約1回Redisから回答を読み取るため、開いているストリームが多いほどRedisへの負荷が高まります。Agents APIのレート制限、コンテンツチェック、残高の仕組みは、ここでのメッセージにも適用されます。

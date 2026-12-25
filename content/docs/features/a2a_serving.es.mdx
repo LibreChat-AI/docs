@@ -1,0 +1,123 @@
+---
+title: Ofrecer Agentes a través de A2A
+icon: Radar
+description: >-
+  Permite que otras aplicaciones y agentes llamen a tus agentes de LibreChat a
+  través del protocolo Agent2Agent (A2A).
+---
+
+LibreChat puede ofrecer sus agentes guardados a cualquier cliente que hable el [protocolo Agent2Agent (A2A)](https://a2a-protocol.org/latest/specification/), versión 1, sobre JSON-RPC. El cliente lee la tarjeta del agente, le envía mensajes, sigue la respuesta a medida que se escribe y responde a las preguntas del agente. El agente se ejecuta en LibreChat, con su propio modelo, instrucciones y herramientas. Disponible desde v0.9.0-rc1.
+
+Esta página trata sobre cómo llamar a tus agentes desde el exterior. Para usar un agente que se ejecuta en otro lugar dentro de LibreChat, consulta [Agentes A2A remotos](/docs/features/a2a_agents).
+
+## Actívalo [#turn-it-on]
+
+Está desactivado de forma predeterminada y requiere dos ajustes, porque cada tarea A2A es una [respuesta en segundo plano](/docs/features/background_responses):
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+      a2a:
+        enabled: true
+        provider:
+          organization: 'Example Inc.'
+          url: 'https://example.com'
+```
+
+Establece `DOMAIN_SERVER` en la dirección pública de tu servidor, porque las tarjetas se la entregan a los clientes. `provider` es opcional e indica quién ofrece los agentes. La configuración de `a2a` se lee únicamente desde el archivo YAML de la implementación. Reinicia LibreChat después de cualquier cambio.
+
+## Quién puede llamar a un agente [#who-can-call-an-agent]
+
+Una clave actúa en nombre de la persona que la creó. Llega a los mismos agentes que la [API de Agentes](/docs/features/agents_api#which-agents-you-can-call): los agentes que esa persona posee o puede compartir, y los agentes cuyo propietario le concedió acceso en **API Access**. Su rol necesita el permiso Remote Agents, que solo tienen los administradores de forma predeterminada. Consulta [Configuración](/docs/features/agents_api#setup). Si [las model specs están forzadas](/docs/configuration/librechat_yaml/object_structure/model_specs#enforce), una de las specs de esa persona también debe incluir el agente.
+
+Un agente que la clave no puede usar recibe el mismo `404` que un agente que no existe. Los agentes que se ejecutan en otro lugar por sí mismos, como los [agentes A2A remotos](/docs/features/a2a_agents) y los [agentes SDK](/docs/features/sdk_agents), no se ofrecen.
+
+Solo funcionan las claves de API de agente, por lo que `remoteApi.auth.apiKey.enabled` no debe ser `false`. Los tokens de OIDC y las claves creadas para un canal, como Slack, son rechazados.
+
+## Conectar un cliente [#connect-a-client]
+
+Un cliente necesita dos cosas:
+
+1. **La dirección A2A del agente.** En el Agent Builder, abre el agente y elige **API Access**, o busca junto al ID del agente en la configuración **Advanced**. Tiene este aspecto:
+
+   ```text
+   https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+   ```
+
+2. **Una clave de API de agente**, enviada como `Authorization: Bearer <key>` con cada solicitud, incluida la de la tarjeta. Consulta [Obtener una clave de API](/docs/features/agents_api#get-an-api-key).
+
+```bash
+curl -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+```
+
+Envía las llamadas a la misma dirección sin `/agent-card.json`. Cada llamada necesita el encabezado `A2A-Version: 1.0`:
+
+```bash
+curl https://chat.example.com/api/agents/a2a/v1/agent_abc123 \
+  -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  -H "A2A-Version: 1.0" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"msg-1","role":"ROLE_USER","parts":[{"text":"Hello"}]}}}'
+```
+
+No hay una tarjeta pública en `/.well-known/agent-card.json` ni una lista de agentes.
+
+## Qué puede hacer un cliente [#what-a-client-can-do]
+
+| Método | Qué hace |
+| --- | --- |
+| `SendMessage` | Inicia una tarea o responde a una pregunta. Espera la respuesta, o devuelve la tarea de inmediato con `returnImmediately` |
+| `SendStreamingMessage` | Igual que el anterior, pero con la respuesta enviada mientras se escribe |
+| `GetTask`, `ListTasks` | Leen las tareas que la misma clave inició con el mismo agente |
+| `SubscribeToTask` | Sigue una tarea que aún no ha terminado |
+| `CancelTask` | Detiene una tarea |
+
+Los mensajes son solo de texto. Las notificaciones push y las tarjetas extendidas no son compatibles.
+
+- **Conversaciones**: el primer mensaje recibe un `contextId`. Envíalo junto con el siguiente mensaje para continuar en la misma conversación. Espera hasta que haya finalizado la última tarea; hasta entonces se rechaza un nuevo mensaje. La conversación también aparece en los chats del propietario de la clave. Se rechaza un `contextId` que esta clave no recibió de este agente.
+- **Mensajes repetidos**: un mensaje que se vuelve a enviar con el mismo `messageId` devuelve la tarea que ya había iniciado.
+- **Respuestas largas**: cuando una llamada o un flujo alcanza su límite de tiempo, la tarea continúa. Consúltala con `GetTask` o síguela con `SubscribeToTask`. Mientras una tarea se ejecuta, un cliente ve los primeros 12.000 caracteres de la respuesta. El resto llega cuando la tarea termina.
+
+## Cuando el agente necesita algo [#when-the-agent-needs-something]
+
+| Estado | Qué significa | Qué hace el cliente |
+| --- | --- | --- |
+| `TASK_STATE_INPUT_REQUIRED` | El agente hace una pregunta. El mensaje contiene su texto y sus opciones como datos | Envía la respuesta como un único mensaje con el mismo `taskId`, también cuando hay varias preguntas |
+| `TASK_STATE_AUTH_REQUIRED` | Una herramienta necesita aprobación o un inicio de sesión | Sigue la tarea con `GetTask` o `SubscribeToTask`. El propietario de la clave abre el enlace del mensaje, inicia sesión en LibreChat y decide allí |
+
+Una pregunta o aprobación que nadie responde a tiempo finaliza la tarea como fallida. El tiempo es de 24 horas, salvo que [`checkpointer.ttl`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) establezca otro valor.
+
+Las aprobaciones no se pueden otorgar a través de A2A, por lo que una aplicación que tiene la clave no puede aprobar una herramienta en nombre de su propietario. Configura `DOMAIN_CLIENT` con la dirección pública de la aplicación web para que los enlaces funcionen.
+
+## Lo que ve un cliente [#what-a-client-sees]
+
+- **La tarjeta**: el nombre del agente, la descripción, el número de versión, la dirección y los iniciadores de conversación, además de `provider` si lo configuras.
+- **Una tarea**: su estado, el mensaje que la inició, la respuesta en texto y los nombres de los archivos que generó el agente. Los archivos en sí se encuentran en el chat del propietario.
+
+No ve las instrucciones, el modelo, las herramientas ni los pasos del agente, ni cuánto costó, ni los motivos detallados por los que una tarea falló. La respuesta en sí puede repetir lo que sabe el agente, como ocurre en la API de Agents.
+
+## Errores [#errors]
+
+Una clave incorrecta devuelve `401`. Un agente que la clave no puede usar, y cualquier dirección mientras A2A está desactivado, devuelve `404`. Otros errores llegan como errores JSON-RPC, a menudo con estado HTTP `200`, así que lee `error` en el cuerpo. Para límites y rechazos, `error.data[0].reason` indica el motivo, por ejemplo `RATE_LIMIT_EXCEEDED`, `CONCURRENT_RUNS_EXCEEDED`, `INSUFFICIENT_QUOTA`, `TOO_MANY_STREAMS`, `CONTENT_POLICY_VIOLATION` o `UNAVAILABLE`.
+
+## Opciones [#options]
+
+Estos van en `remoteApi.a2a`. Los tiempos están en milisegundos.
+
+| Opción | Valor predeterminado | Qué hace |
+| --- | --- | --- |
+| `enabled` | `false` | Ofrece agentes a través de A2A. Requiere `remoteApi.background.enabled` |
+| `provider` | Ninguno | `organization` y `url` de quien ofrece los agentes, mostrados en sus tarjetas |
+| `maxMessageBytes` | 1048576 | Longitud máxima del texto de un mensaje, en bytes |
+| `maxWaitMs` | 60000 | Cuánto tiempo espera `SendMessage` antes de devolver la tarea tal como está |
+| `maxStreamMs` | 900000 | Cuánto tiempo permanece abierto un stream |
+| `streamIntervalMs` | 1000 | Con qué frecuencia un stream lee la respuesta hasta ese momento |
+| `keepAliveMs` | 15000 | Cuánto tiempo puede estar un stream sin enviar datos antes de enviar un keep-alive |
+| `maxStreams` | 200 | Streams abiertos y llamadas en espera, por cada proceso del servidor |
+| `maxStreamsPerKey` | 20 | Lo mismo, pero para una sola clave de API |
+
+Con Redis, cada flujo abierto lee la respuesta de él aproximadamente una vez en cada `streamIntervalMs`, por lo que muchos flujos abiertos añaden carga allí. Los límites de velocidad, las comprobaciones de contenido y el saldo de la API de Agents también se aplican a los mensajes en este caso.

@@ -1,0 +1,121 @@
+---
+title: 通过 A2A 提供智能体
+icon: Radar
+description: 让其他应用和智能体通过 Agent2Agent (A2A) 协议调用您的 LibreChat 智能体。
+---
+
+LibreChat 可以将其已保存的智能体提供给任何支持 [Agent2Agent (A2A) 协议](https://a2a-protocol.org/latest/specification/)(版本 1,基于 JSON-RPC)的客户端。客户端读取智能体的卡片(card),向其发送消息,跟随其逐步输出的回答,并回应智能体提出的问题。智能体在 LibreChat 中运行,拥有其自身的模型、指令和工具。该功能自 v0.9.0-rc1 起可用。
+
+本页介绍如何从外部调用你的智能体。若要使用 LibreChat 内部其他位置运行的智能体,请参阅 [远程 A2A 智能体](/docs/features/a2a_agents)。
+
+## 开启它 [#turn-it-on]
+
+它默认处于关闭状态,并且需要配置两个设置项,因为每个 A2A 任务都是一个[后台响应](/docs/features/background_responses)。
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+      a2a:
+        enabled: true
+        provider:
+          organization: 'Example Inc.'
+          url: 'https://example.com'
+```
+
+将 `DOMAIN_SERVER` 设置为服务器的公网地址,因为智能体卡片会将其提供给客户端。`provider` 为可选项,用于说明智能体由谁提供。`a2a` 设置仅从部署的 YAML 文件中读取。修改后请重启 LibreChat。
+
+## 谁可以调用智能体 [#who-can-call-an-agent]
+
+一个密钥代表创建它的人执行操作。它可以访问与 [Agents API](/docs/features/agents_api#which-agents-you-can-call) 相同的智能体:即该用户拥有或可以共享的智能体,以及智能体所有者在 **API Access** 下授予其访问权限的智能体。该用户的角色需要具备 Remote Agents 权限,默认情况下只有管理员拥有此权限。参见 [Setup](/docs/features/agents_api#setup)。如果[强制启用模型规格](/docs/configuration/librechat_yaml/object_structure/model_specs#enforce),则该用户的某个规格还必须指定该智能体。
+
+对于 API 密钥无权使用的智能体，返回的 `404` 与智能体不存在时完全相同。自行在其他地方运行的智能体，例如[远程 A2A 智能体](/docs/features/a2a_agents)和[SDK 智能体](/docs/features/sdk_agents)，不会提供。
+
+只有智能体 API 密钥可以生效,因此 `remoteApi.auth.apiKey.enabled` 不能设置为 `false`。OIDC 令牌以及为 Slack 等渠道生成的密钥都会被拒绝。
+
+## 连接客户端 [#connect-a-client]
+
+A client needs two things:
+
+1. **智能体的 A2A 地址。** 在智能体构建器中打开该智能体并选择 **API Access**,或查看 **Advanced** 设置中智能体 ID 旁边的位置。其格式如下:
+
+   ```text
+   https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+   ```
+
+2. **An agent API key**，随每个请求以 `Authorization: Bearer <key>` 的形式发送，包括卡片所用的请求。参见 [获取 API 密钥](/docs/features/agents_api#get-an-api-key)。
+
+```bash
+curl -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+```
+
+向同一地址发送调用时不要包含 `/agent-card.json`。每次调用都需要带上请求头 `A2A-Version: 1.0`:
+
+```bash
+curl https://chat.example.com/api/agents/a2a/v1/agent_abc123 \
+  -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  -H "A2A-Version: 1.0" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"msg-1","role":"ROLE_USER","parts":[{"text":"Hello"}]}}}'
+```
+
+There is no public card at `/.well-known/agent-card.json` and no list of agents.
+
+## 客户端可以做什么 [#what-a-client-can-do]
+
+| 方法 | 作用 |
+| --- | --- |
+| `SendMessage` | 启动任务或回答问题。它会等待答案,或者在设置 `returnImmediately` 时立即返回任务 |
+| `SendStreamingMessage` | 与上面相同,但答案会在生成时逐步发送 |
+| `GetTask`, `ListTasks` | 读取同一密钥通过同一智能体启动的任务 |
+| `SubscribeToTask` | 订阅尚未结束的任务 |
+| `CancelTask` | 停止任务 |
+
+消息仅支持文本。不支持推送通知和扩展卡片。
+
+- **对话**:第一条消息会获得一个 `contextId`。在下一条消息中带上它即可继续同一个对话。必须等待最后一个任务结束;在此之前,新消息会被拒绝。该对话也会出现在密钥所有者的聊天记录中。如果 `contextId` 不是该密钥从此代理获得的,则会被拒绝。
+- **重复消息**:使用相同 `messageId` 再次发送的消息,将返回其已经启动的任务。
+- **长回答**:当调用或流式传输达到时间限制时,任务会继续执行。可使用 `GetTask` 读取结果,或使用 `SubscribeToTask` 持续跟踪。任务运行期间,客户端只能看到回答的前 12,000 个字符;其余内容会在任务结束后返回。
+
+## 当智能体需要某些东西时 [#when-the-agent-needs-something]
+
+| 状态 | 含义 | 客户端的处理方式 |
+| --- | --- | --- |
+| `TASK_STATE_INPUT_REQUIRED` | 代理提出了一个问题。消息中包含问题文本，以及以数据形式提供的选项 | 将答案作为一条消息发送，并使用相同的 `taskId`，即使存在多个问题也是如此 |
+| `TASK_STATE_AUTH_REQUIRED` | 工具需要批准，或需要登录 | 使用 `GetTask` 或 `SubscribeToTask` 跟踪该任务。密钥的所有者打开消息中的链接，登录 LibreChat，并在那里做出决定 |
+
+如果问题或审批请求在规定时间内无人响应，任务将被标记为失败。默认时限为 24 小时，除非 [`checkpointer.ttl`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) 设置了其他时限。
+
+通过 A2A 无法授予批准，因此持有密钥的应用无法替其所有者批准工具。请将 `DOMAIN_CLIENT` 设置为 Web 应用的公共地址，以确保链接正常工作。
+
+## 客户端所看到的内容 [#what-a-client-sees]
+
+- **名片**:智能体的名称、描述、版本号、地址、对话开场白,以及(如果您设置了的话)`provider`。
+- **一个任务**:其状态、启动它的消息、以文本形式呈现的回答,以及智能体生成的文件名称。文件本身保存在所有者的聊天中。
+
+它看不到智能体的指令、模型、工具和步骤，也无法得知其成本，或任务失败的详细原因。回答本身可能会重复智能体所知道的内容，例如 Agents API 中的情况。
+
+## 错误 [#errors]
+
+错误密钥会返回 `401`。当密钥无权使用某个智能体时,以及 A2A 关闭期间的所有地址,都会返回 `404`。其他错误通常以 JSON-RPC 错误的形式返回,HTTP 状态码往往是 `200`,因此需要读取响应体中的 `error`。对于限流和拒绝请求的情况,`error.data[0].reason` 会说明原因,例如 `RATE_LIMIT_EXCEEDED`、`CONCURRENT_RUNS_EXCEEDED`、`INSUFFICIENT_QUOTA`、`TOO_MANY_STREAMS`、`CONTENT_POLICY_VIOLATION` 或 `UNAVAILABLE`。
+
+## 选项 [#options]
+
+这些配置位于 `remoteApi.a2a` 下。时间单位为毫秒。
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `enabled` | `false` | 通过 A2A 提供智能体。需要 `remoteApi.background.enabled` |
+| `provider` | 无 | 提供智能体的组织的 `organization` 和 `url`,显示在其智能体卡片上 |
+| `maxMessageBytes` | 1048576 | 单条消息文本的最大长度(字节) |
+| `maxWaitMs` | 60000 | `SendMessage` 等待多长时间后按当前状态返回任务 |
+| `maxStreamMs` | 900000 | 单个流保持打开的时长 |
+| `streamIntervalMs` | 1000 | 流读取当前已生成回答的频率 |
+| `keepAliveMs` | 15000 | 流在无数据时最长静默多久,超过后发送保活信号 |
+| `maxStreams` | 200 | 每个服务器进程允许的打开流和等待调用数量 |
+| `maxStreamsPerKey` | 20 | 同样的限制,但针对单个 API 密钥 |
+
+通过 Redis 时,每个打开的流大约每 `streamIntervalMs` 从 Redis 读取一次回答,因此大量打开的流会对 Redis 造成较大负载。Agents API 的速率限制、内容检查和余额同样适用于此处的消息。
