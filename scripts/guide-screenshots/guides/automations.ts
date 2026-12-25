@@ -372,8 +372,19 @@ async function trouble({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await shoot('schedule-disabled', { clip: editor(page), padding: 0, maxHeight: 440 })
 }
 
-/** Every run in one table. */
-async function activity({ page, baseURL, shoot }: GuideContext): Promise<void> {
+/** Every run in one table, a missed one among them. */
+async function activity({ page, baseURL, mongoURI, shoot }: GuideContext): Promise<void> {
+  // A run that could not start in time: the schedule is overdue when the engine next looks. It
+  // has not run before, because a schedule's last run only moves to a later time.
+  const name = 'Daily standup digest'
+  const { id } = await findSchedule(page, name)
+  await api(page, 'PATCH', `/api/schedules/${id}`, { enabled: true })
+  mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'schedule-overdue',
+    SCHEDULE_NAME: name,
+  })
+  await waitForRun(page, name, ['missed'])
   await page.goto(`${baseURL}/workspace/automations/activity`)
   await page.getByTestId('automations-activity-page').waitFor({ timeout: 30_000 })
   await settle(page, 2000)
@@ -486,6 +497,11 @@ async function events({ page, baseURL, shoot }: GuideContext): Promise<void> {
   })
   await page.goto(`${baseURL}/workspace/automations/activity`)
   const row = page.getByRole('row').filter({ hasText: 'Build Watcher' }).filter({ hasText: 'Ran' })
+  // The table is not refreshed while the run is still answering.
+  for (let i = 0; i < 10 && !(await row.first().isVisible()); i++) {
+    await page.waitForTimeout(3000)
+    await page.reload()
+  }
   await row.first().waitFor({ timeout: 30_000 })
   await row.first().getByRole('link', { name: 'Open chat' }).click()
   await page.getByText('Start with the rounding change').first().waitFor({ timeout: 30_000 })
