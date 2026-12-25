@@ -70,6 +70,7 @@ export function ChangelogFeed({ entries }: { entries: ChangelogEntry[] }) {
                         year: 'numeric',
                         month: 'long',
                         day: 'numeric',
+                        timeZone: 'UTC',
                       })}
                     </time>
                     {entry.version && (
