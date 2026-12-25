@@ -1,7 +1,7 @@
 /**
  * Agents and the Agent Builder: the builder panel, avatar, model and parameters, the Tool
- * Library, the Web Search keys dialog, an MCP server's tools and approval mode, an Action,
- * File Search files, the footer actions (share, duplicate, delete), version history, starting
+ * library, the Web search keys dialog, an MCP server's tools and approval mode, an Action,
+ * File search files, the footer actions (share, duplicate, delete), version history, starting
  * a chat with the agent, and the approval prompt when the agent calls a tool.
  *
  * Uses the `chatting` server and model stand-in, the `files` RAG API stand-in, and a
@@ -146,7 +146,7 @@ async function allowAgentSharing(page: Page): Promise<void> {
 
 async function openToolLibrary(page: Page): Promise<Locator> {
   await builder(page).getByRole('button', { name: 'Add tools' }).click()
-  const library = page.getByRole('dialog', { name: 'Tool Library' })
+  const library = page.getByRole('dialog', { name: 'Tool library' })
   await library.waitFor()
   await page.waitForTimeout(800)
   return library
@@ -225,7 +225,7 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await page.waitForTimeout(800)
 
     // --- Conversation starter -------------------------------------------------------
-    const starter = form.getByRole('textbox', { name: 'Conversation Starters' })
+    const starter = form.getByRole('textbox', { name: 'Conversation starters' })
     await starter.fill(TRIP_PROMPT)
     await starter.press('Enter')
     await page.waitForTimeout(400)
@@ -241,11 +241,11 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await snapshot(page, 'builder-filled')
     await shoot('builder-filled')
 
-    // --- Tool Library -----------------------------------------------------------------
-    // Web Search without a key opens its card with a button for the keys.
+    // --- Tool library -----------------------------------------------------------------
+    // Web search without a key opens its card with a button for the keys.
     let library = await openToolLibrary(page)
-    await library.getByRole('button', { name: /^Web Search Native/ }).click()
-    await page.getByRole('button', { name: 'Add Web Search API Keys' }).click()
+    await library.getByRole('button', { name: /^Web search Native/ }).click()
+    await page.getByRole('button', { name: 'Add web search API keys' }).click()
     const keys = page
       .getByRole('dialog')
       .filter({ has: page.getByRole('button', { name: 'Save' }) })
@@ -259,7 +259,7 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await closeDialogs(page)
 
     library = await openToolLibrary(page)
-    await library.getByRole('button', { name: /^File Search Native/ }).click()
+    await library.getByRole('button', { name: /^File search Native/ }).click()
     await page.waitForTimeout(600)
     await library.getByRole('button', { name: /^Travel Tools/ }).click()
     await page.waitForTimeout(600)
@@ -291,18 +291,18 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await shoot('action-editor', { clip: action, padding: 24 })
     await closeDialogs(page)
 
-    // --- Tools on the agent: File Search files and an MCP server's tools ---------------------------
+    // --- Tools on the agent: File search files and an MCP server's tools ---------------------------
     const tools = form.getByRole('region', { name: 'Tools' })
     await reveal(page, tools)
     await tools
       .getByRole('listitem')
-      .filter({ hasText: 'File Search' })
+      .filter({ hasText: 'File search' })
       .getByRole('button', { name: 'Configure' })
       .click()
-    const fileSearch = page.getByRole('dialog', { name: 'File Search' })
+    const fileSearch = page.getByRole('dialog', { name: 'File search' })
     const [upload] = await Promise.all([
       page.waitForEvent('filechooser'),
-      fileSearch.getByRole('button', { name: /^Upload for File Search/ }).click(),
+      fileSearch.getByRole('button', { name: /^Upload for file search/ }).click(),
     ])
     await upload.setFiles(guidebook)
     await fileSearch.getByText('lisbon-guide.pdf').first().waitFor({ timeout: 30_000 })
@@ -341,7 +341,7 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
 
     // --- Version history ----------------------------------------------------------------------------
     await form.getByRole('button', { name: 'Version' }).click()
-    await page.getByRole('list', { name: 'Version History' }).waitFor()
+    await page.getByRole('list', { name: 'Version history' }).waitFor()
     await settle(page, 600)
     await snapshot(page, 'version-history')
     await shoot('version-history')
@@ -361,7 +361,7 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await closeDialogs(page)
 
     // --- Duplicate, then delete the copy --------------------------------------------------------------
-    await page.getByRole('button', { name: 'Duplicate Agent' }).click()
+    await page.getByRole('button', { name: 'Duplicate agent' }).click()
     await page.getByText('Agent duplicated successfully').first().waitFor()
     await page.waitForTimeout(2500)
     const picker = page.getByRole('combobox', { name: 'Agent', exact: true })
@@ -374,8 +374,8 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await shoot('agent-list', { clip: [picker, list], padding: 24 })
     await list.getByRole('option', { name: /^Trip Planner \(/ }).click()
     await page.waitForTimeout(2000)
-    await page.getByRole('button', { name: 'Delete Agent' }).click()
-    const remove = page.getByRole('dialog', { name: 'Delete Agent' })
+    await page.getByRole('button', { name: 'Delete agent' }).click()
+    const remove = page.getByRole('dialog', { name: 'Delete agent' })
     await remove.waitFor()
     await page.waitForTimeout(500)
     await snapshot(page, 'delete')
@@ -394,10 +394,10 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     }
     await page.getByTestId('model-selector-button').click()
     await page
-      .getByRole('treeitem', { name: /^My Agents/ })
+      .getByRole('treeitem', { name: /^My agents/ })
       .first()
       .hover()
-    const mine = page.getByRole('dialog', { name: /^My Agents/ })
+    const mine = page.getByRole('dialog', { name: /^My agents/ })
     await mine.getByRole('option', { name: /^Trip Planner/ }).waitFor()
     await page.waitForTimeout(600)
     const pickerMenu = page

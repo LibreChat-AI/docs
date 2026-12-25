@@ -230,7 +230,7 @@ export default async function sharingAndOrganizing({
   await page.waitForTimeout(250)
   await pinRow
     .locator('xpath=..')
-    .getByRole('button', { name: 'Conversation Menu Options' })
+    .getByRole('button', { name: 'Conversation menu options' })
     .first()
     .click()
   await page.getByRole('menuitem', { name: 'Pin' }).click()
@@ -290,7 +290,7 @@ export default async function sharingAndOrganizing({
   await shoot('chat-filter-menu', { clip: clipTargets, padding: 24 })
   await closeMenus(page)
 
-  // --- 3. Add Bookmarks header menu -----------------------------------------
+  // --- 3. Add bookmarks header menu -----------------------------------------
   const bookmarkHeaderBtn = page.getByTestId('bookmark-menu')
   await bookmarkHeaderBtn.waitFor({ timeout: 15_000 })
   await bookmarkHeaderBtn.click()
@@ -334,7 +334,7 @@ export default async function sharingAndOrganizing({
   await page.waitForTimeout(250)
   const archivedRowOptions = archivedRow
     .locator('xpath=..')
-    .getByRole('button', { name: 'Conversation Menu Options' })
+    .getByRole('button', { name: 'Conversation menu options' })
     .first()
   await archivedRowOptions.click()
   await page.getByRole('menuitem', { name: 'Unarchive' }).waitFor({ timeout: 10_000 })
@@ -382,8 +382,8 @@ export default async function sharingAndOrganizing({
   await settle(page, 400)
   await shoot('share-link-dialog', { clip: shareDialog, padding: 24 })
 
-  // --- 8. Manage Access dialog on the shared link ---------------------------
-  await shareDialog.getByRole('button', { name: 'Manage Access' }).click()
+  // --- 8. Manage access dialog on the shared link ---------------------------
+  await shareDialog.getByRole('button', { name: 'Manage access' }).click()
   const accessDialog = page.getByRole('dialog').last()
   await accessDialog.waitFor({ timeout: 15_000 })
   const accessSearch = accessDialog.getByPlaceholder(/Search people/i)

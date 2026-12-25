@@ -181,7 +181,7 @@ export default async function prompts({
   await shoot('prompts-empty')
 
   // --- Create a prompt (name, description, text with variables, category, command)
-  await page.getByRole('button', { name: 'Create Prompt' }).click()
+  await page.getByRole('button', { name: 'New prompt' }).click()
   const createDialog = page.getByRole('dialog', { name: 'New prompt' })
   await createDialog.waitFor()
   await createDialog.locator('#prompt-name').fill(NOTES_PROMPT.name)
@@ -191,7 +191,7 @@ export default async function prompts({
   await page.getByRole('option', { name: 'Writing', exact: true }).click()
   await page.waitForTimeout(300)
   await createDialog.getByPlaceholder('command-name').fill(NOTES_PROMPT.command)
-  await createDialog.getByText('Current Date', { exact: true }).waitFor()
+  await createDialog.getByText('Current date', { exact: true }).waitFor()
 
   // Top half: Name, Description, Text with Write/Preview and Special variables.
   await scrollDialog(createDialog, 'top')
@@ -258,9 +258,9 @@ export default async function prompts({
   const input = page.getByTestId('text-input')
   await input.click()
   await input.pressSequentially('/')
-  const slashSearch = page.getByPlaceholder('Select a Prompt by command or name')
+  const slashSearch = page.getByPlaceholder('Select a prompt by command or name')
   await slashSearch.waitFor()
-  const slashList = page.getByRole('listbox', { name: 'Select a Prompt by command or name' })
+  const slashList = page.getByRole('listbox', { name: 'Select a prompt by command or name' })
   await slashList.waitFor()
   await page.getByText('/notes').first().waitFor()
   await page.waitForTimeout(500)
@@ -326,7 +326,7 @@ export default async function prompts({
   await menu.getByRole('menuitem', { name: 'Preview' }).click()
   const previewDialog = page.getByRole('dialog', { name: 'Preview' })
   await previewDialog.waitFor()
-  await previewDialog.getByRole('button', { name: 'Use Prompt' }).waitFor()
+  await previewDialog.getByRole('button', { name: 'Use prompt' }).waitFor()
   await blurActive(page)
   await settle(page, 400)
   await snapshot(page, 'prompt-preview')
@@ -388,7 +388,7 @@ export default async function prompts({
   // --- Delete a prompt -------------------------------------------------------
   menu = await openRowMenu(page, EXTRA_PROMPTS[0].name)
   await menu.getByRole('menuitem', { name: 'Delete' }).click()
-  const deleteDialog = page.getByRole('dialog', { name: 'Delete Prompt?' })
+  const deleteDialog = page.getByRole('dialog', { name: 'Delete prompt?' })
   await deleteDialog.waitFor()
   await blurActive(page)
   await settle(page, 400)
