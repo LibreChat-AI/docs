@@ -28,6 +28,7 @@ import PerplexityIcon from '@/components/icons/providers/perplexity'
 import PortkeyIcon from '@/components/icons/providers/portkey'
 import ShuttleAIIcon from '@/components/icons/providers/shuttleai'
 import TogetherAIIcon from '@/components/icons/providers/togetherai'
+import TokenlaneIcon from '@/components/icons/providers/tokenlane'
 import TrueFoundryIcon from '@/components/icons/providers/truefoundry'
 import VLLMIcon from '@/components/icons/providers/vllm'
 import VultrIcon from '@/components/icons/providers/vultr'
@@ -63,6 +64,7 @@ const providers = [
   { id: 'portkey', name: 'Portkey AI', icon: PortkeyIcon },
   { id: 'shuttleai', name: 'ShuttleAI', icon: ShuttleAIIcon },
   { id: 'togetherai', name: 'Together AI', icon: TogetherAIIcon },
+  { id: 'tokenlane', name: 'Tokenlane', icon: TokenlaneIcon },
   { id: 'truefoundry', name: 'TrueFoundry', icon: TrueFoundryIcon },
   { id: 'vllm', name: 'vLLM', icon: VLLMIcon },
   { id: 'vultrcloudinference', name: 'Vultr Cloud Inference', icon: VultrIcon },
