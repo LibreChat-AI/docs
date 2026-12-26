@@ -19,6 +19,7 @@ import {
 } from './lib'
 import type { ScriptedReply } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
+import a2aAgents from './guides/a2a-agents'
 import agents from './guides/agents'
 import automations from './guides/automations'
 import chatting from './guides/chatting'
@@ -26,6 +27,8 @@ import codeAndArtifacts from './guides/code-and-artifacts'
 import conversationSummary from './guides/conversation-summary'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
+import insights from './guides/insights'
+import playground from './guides/playground'
 import projects from './guides/projects'
 import prompts from './guides/prompts'
 import settings from './guides/settings'
@@ -56,7 +59,10 @@ const GUIDES: Record<string, GuideRunner> = {
   files,
   'code-and-artifacts': codeAndArtifacts,
   agents,
+  'a2a-agents': a2aAgents,
   automations,
+  insights,
+  playground,
   projects,
   'sharing-and-organizing': sharingAndOrganizing,
   skills,

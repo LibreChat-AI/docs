@@ -16,6 +16,12 @@
  *   set-role                set only the account's role (pass ROLE), without seeding chats
  *   share-skill             hand the account's skill named SKILL_NAME to the demo teammate and
  *                           leave the account as its Viewer, to show a skill shared with someone
+ *   artifact-chat           add a conversation referencing an Artifact Library artifact
+ *                           (pass ARTIFACT_ID, ARTIFACT_TITLE, optional ARTIFACT_KIND)
+ *   tool-rating-doubt       add an agent conversation whose activity group has a doubtful tool
+ *                           call rating (1 to look at)
+ *   insights-demo           seed multi-day demo conversations, messages, transactions and
+ *                           teammates for the Admin Insights dashboard
  *
  * Optional with seed:
  *   ROLE="USER"       set the account's role (the first account on a server is ADMIN)
@@ -29,7 +35,7 @@
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
@@ -88,12 +94,35 @@ function deleteUserData(target) {
     .find({ author: id }, { _id: 1 })
     .toArray()
     .map((skill) => skill._id)
+  const artifactIds = db.artifacts.find({ author: id }, { _id: 1, artifactId: 1 }).toArray()
+  const artifactObjectIds = artifactIds.map((artifact) => artifact._id)
+  const artifactStringIds = artifactIds.map((artifact) => artifact.artifactId)
   db.aclentries.deleteMany({
     $or: [
       { principalId: id },
-      { resourceId: { $in: [...agentIds, ...promptGroupIds, ...projectIds, ...skillIds] } },
+      {
+        resourceId: {
+          $in: [...agentIds, ...promptGroupIds, ...projectIds, ...skillIds, ...artifactObjectIds],
+        },
+      },
     ],
   })
+  if (artifactStringIds.length > 0) {
+    for (const name of [
+      'artifactversions',
+      'artifactnotes',
+      'artifactmarkups',
+      'artifactreports',
+      'artifactlinks',
+      'artifactconsents',
+    ]) {
+      db.getCollection(name).deleteMany({ artifactId: { $in: artifactStringIds } })
+    }
+    db.artifacts.deleteMany({ author: id })
+  }
+  db.artifactnotes.deleteMany({ author: id })
+  db.artifactmarkups.deleteMany({ author: id })
+  db.transactions.deleteMany({ user: id })
   db.skillfiles.deleteMany({ skillId: { $in: skillIds } })
   db.skills.deleteMany({ author: id })
   if (projectIds.length > 0) {
@@ -127,18 +156,432 @@ function deleteUserData(target) {
 
 if (ACTION === 'reset') {
   const teammate = db.users.findOne({ email: DEMO_TEAMMATE_EMAIL })
+  const secondTeammate = db.users.findOne({ email: 'jordan@example.com' })
   const demoGroup = db.groups.findOne({ name: DEMO_GROUP_NAME, source: 'local' })
   if (demoGroup) {
     db.aclentries.deleteMany({ principalId: demoGroup._id })
     db.groups.deleteOne({ _id: demoGroup._id })
   }
   deleteUserData(teammate)
+  deleteUserData(secondTeammate)
   if (!user) {
     print('nothing to reset')
     quit(0)
   }
   deleteUserData(user)
   print(`reset ${GUIDE_EMAIL}`)
+  quit(0)
+}
+
+if (ACTION === 'artifact-chat') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  if (typeof ARTIFACT_ID === 'undefined' || !ARTIFACT_ID) {
+    print('ERROR: pass ARTIFACT_ID')
+    quit(1)
+  }
+  const title =
+    typeof ARTIFACT_TITLE !== 'undefined' && ARTIFACT_TITLE ? ARTIFACT_TITLE : 'Pricing Page'
+  const kind = typeof ARTIFACT_KIND !== 'undefined' && ARTIFACT_KIND ? ARTIFACT_KIND : 'html'
+  const agentId = typeof AGENT_ID !== 'undefined' && AGENT_ID ? AGENT_ID : undefined
+  const sender = typeof AGENT_NAME !== 'undefined' && AGENT_NAME ? AGENT_NAME : 'GPT-4o'
+  const userId = String(user._id)
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  const assistantMessageId = crypto.randomUUID()
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Pricing page layout',
+    user: userId,
+    endpoint: agentId ? 'agents' : 'openAI',
+    ...(agentId ? { agent_id: agentId } : { model: 'gpt-4o' }),
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: 'Build a simple pricing page with Starter, Pro, and Team plans.',
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: assistantMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender,
+      text: '',
+      content: [
+        {
+          type: 'tool_call',
+          tool_call: {
+            type: 'tool_call',
+            id: `call_artifact_${Date.now()}`,
+            stepId: `step_artifact_${Date.now()}`,
+            name: 'create_artifact',
+            args: JSON.stringify({ title, kind }),
+            output: JSON.stringify({
+              artifact_id: ARTIFACT_ID,
+              version: 1,
+              kind,
+              title,
+            }),
+            progress: 1,
+            runStepStatus: 'completed',
+          },
+        },
+        {
+          type: 'text',
+          text: `I created **${title}** with three plans side by side. Open it to review the layout or mark any section you want me to change.`,
+        },
+      ],
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      endpoint: agentId ? 'agents' : 'openAI',
+      ...(agentId ? { model: agentId } : { model: 'gpt-4o' }),
+      createdAt: new Date(at.getTime() + 4000),
+      updatedAt: new Date(at.getTime() + 4000),
+    },
+  ])
+  print(`ARTIFACT_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
+if (ACTION === 'tool-rating-doubt') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const agentId = typeof AGENT_ID !== 'undefined' && AGENT_ID ? AGENT_ID : undefined
+  const sender = typeof AGENT_NAME !== 'undefined' && AGENT_NAME ? AGENT_NAME : 'Build Helper'
+  const userId = String(user._id)
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  const assistantMessageId = crypto.randomUUID()
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Check failed build log',
+    user: userId,
+    endpoint: agentId ? 'agents' : 'openAI',
+    ...(agentId ? { agent_id: agentId } : { model: 'gpt-4o' }),
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: 'Find the last failed build and tell me which test broke.',
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: assistantMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender,
+      text: '',
+      content: [
+        {
+          type: 'tool_call',
+          tool_call: {
+            type: 'tool_call',
+            id: 'call_rating_0',
+            stepId: 'step_rating_0',
+            name: 'list_builds',
+            args: JSON.stringify({
+              intent: 'Find the last failed build',
+              branch: 'main',
+              status: 'failed',
+            }),
+            output: 'Build #482 (main) failed at 14:18 UTC during the test step.',
+            progress: 1,
+            runStepStatus: 'completed',
+            rating: { verdict: 'yes', probability: 0.97 },
+          },
+        },
+        {
+          type: 'tool_call',
+          tool_call: {
+            type: 'tool_call',
+            id: 'call_rating_1',
+            stepId: 'step_rating_1',
+            name: 'read_build_log',
+            args: JSON.stringify({
+              intent: 'Read the log around the error',
+              buildId: 482,
+              lines: 40,
+            }),
+            output:
+              '[14:16:02] Installing dependencies...\n[14:17:10] Running 142 tests...\n[truncated after 40 lines]',
+            progress: 1,
+            runStepStatus: 'completed',
+            rating: { verdict: 'no', probability: 0.1, reason: 'cut_off' },
+          },
+        },
+        {
+          type: 'text',
+          text: 'Build **#482** on `main` failed during the test step. The log snippet ended before the failing test line appeared.',
+        },
+      ],
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      endpoint: agentId ? 'agents' : 'openAI',
+      ...(agentId ? { model: agentId } : { model: 'gpt-4o' }),
+      createdAt: new Date(at.getTime() + 4000),
+      updatedAt: new Date(at.getTime() + 4000),
+    },
+  ])
+  print(`RATED_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
+if (ACTION === 'insights-demo') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const now = new Date()
+  const HOUR = 60 * 60 * 1000
+  const DAY = 24 * HOUR
+  const ensureUser = (email, name, username) => {
+    let found = db.users.findOne({ email })
+    if (!found) {
+      const res = db.users.insertOne({
+        name,
+        username,
+        email,
+        emailVerified: true,
+        provider: 'local',
+        role: 'USER',
+        nameTokens: name.toLowerCase().split(/\s+/),
+        emailTokens: [email, ...email.split(/[@.]/)],
+        usernameTokens: [username],
+        createdAt: new Date(now.getTime() - 3 * DAY),
+        updatedAt: now,
+      })
+      found = db.users.findOne({ _id: res.insertedId })
+    }
+    return found
+  }
+  const sam = ensureUser(DEMO_TEAMMATE_EMAIL, 'Sam Rivera', 'samrivera')
+  const jordan = ensureUser('jordan@example.com', 'Jordan Lee', 'jordanlee')
+
+  const accounts = [user, sam, jordan]
+  const samples = [
+    [
+      0,
+      0,
+      'Q3 release notes draft',
+      'gpt-4o',
+      'openAI',
+      'Draft concise release notes for v2.4.',
+      1420,
+      680,
+      -3200,
+    ],
+    [
+      1,
+      0,
+      'Customer onboarding FAQ',
+      'claude-sonnet-4-5',
+      'anthropic',
+      'Summarize our top five onboarding questions.',
+      1850,
+      910,
+      -4800,
+    ],
+    [
+      2,
+      1,
+      'SQL cohort query',
+      'gpt-4.1',
+      'openAI',
+      'Write a weekly retention query by signup cohort.',
+      1100,
+      540,
+      -2900,
+    ],
+    [
+      0,
+      1,
+      'Design review agenda',
+      'gpt-4o-mini',
+      'openAI',
+      'Create a 30-minute design review agenda.',
+      820,
+      410,
+      -900,
+    ],
+    [
+      1,
+      2,
+      'API pagination review',
+      'claude-sonnet-4-5',
+      'anthropic',
+      'Compare cursor and offset pagination for our feed.',
+      2100,
+      980,
+      -5600,
+    ],
+    [
+      2,
+      3,
+      'Weekly sprint summary',
+      'gpt-4o',
+      'openAI',
+      'Turn these four bullet points into a status update.',
+      960,
+      490,
+      -2400,
+    ],
+    [
+      0,
+      4,
+      'Pricing page copy',
+      'gpt-4.1',
+      'openAI',
+      'Tighten the Pro and Team tier descriptions.',
+      1340,
+      620,
+      -3500,
+    ],
+    [
+      1,
+      5,
+      'Support macro refresh',
+      'gpt-4o-mini',
+      'openAI',
+      'Rewrite our refund policy reply in plain language.',
+      740,
+      380,
+      -850,
+    ],
+  ]
+
+  for (const [
+    acctIdx,
+    daysAgo,
+    title,
+    model,
+    endpoint,
+    promptText,
+    promptTokens,
+    compTokens,
+    rawAmount,
+  ] of samples) {
+    const owner = accounts[acctIdx]
+    const ownerId = String(owner._id)
+    const at = new Date(now.getTime() - daysAgo * DAY - (acctIdx + 2) * HOUR)
+    const conversationId = crypto.randomUUID()
+    const userMsgId = crypto.randomUUID()
+    const asstMsgId = crypto.randomUUID()
+    db.conversations.insertOne({
+      conversationId,
+      title,
+      user: ownerId,
+      endpoint,
+      model,
+      messages: [],
+      tags: [SEED_TAG],
+      isTemporary: false,
+      isArchived: false,
+      createdAt: at,
+      updatedAt: at,
+    })
+    db.messages.insertMany([
+      {
+        messageId: userMsgId,
+        conversationId,
+        user: ownerId,
+        parentMessageId: '00000000-0000-0000-0000-000000000000',
+        sender: 'User',
+        text: promptText,
+        isCreatedByUser: true,
+        error: false,
+        unfinished: false,
+        tokenCount: promptTokens,
+        createdAt: at,
+        updatedAt: at,
+      },
+      {
+        messageId: asstMsgId,
+        conversationId,
+        user: ownerId,
+        parentMessageId: userMsgId,
+        sender: model,
+        text: `Here is a concise first draft for **${title}**. Let me know which section you would like to expand.`,
+        isCreatedByUser: false,
+        error: false,
+        unfinished: false,
+        endpoint,
+        model,
+        tokenCount: compTokens,
+        feedback:
+          acctIdx % 2 === 0 ? { rating: 'thumbsUp', tag: { key: 'accurate_reliable' } } : undefined,
+        createdAt: new Date(at.getTime() + 4000),
+        updatedAt: new Date(at.getTime() + 4000),
+      },
+    ])
+    db.transactions.insertMany([
+      {
+        user: owner._id,
+        conversationId,
+        tokenType: 'prompt',
+        model,
+        context: 'message',
+        valueKey: model,
+        rate: 2.5,
+        rawAmount: -promptTokens,
+        tokenValue: rawAmount,
+        createdAt: at,
+        updatedAt: at,
+      },
+      {
+        user: owner._id,
+        conversationId,
+        tokenType: 'completion',
+        model,
+        context: 'message',
+        valueKey: model,
+        rate: 10,
+        rawAmount: -compTokens,
+        tokenValue: rawAmount * 2,
+        createdAt: new Date(at.getTime() + 4000),
+        updatedAt: new Date(at.getTime() + 4000),
+      },
+    ])
+  }
+  print(`seeded insights demo (${samples.length} conversations)`)
   quit(0)
 }
 
