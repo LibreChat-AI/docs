@@ -13,6 +13,7 @@
  *   schedules-due           make the account's active schedules due now, so the next pass runs them
  *   schedule-overdue        make the schedule named SCHEDULE_NAME 70 minutes overdue, so the
  *                           next pass records that run as missed
+ *   event-grant-expired     move the account's event subscription tool access end into the past
  *   set-role                set only the account's role (pass ROLE), without seeding chats
  *   share-skill             hand the account's skill named SKILL_NAME to the demo teammate and
  *                           leave the account as its Viewer, to show a skill shared with someone
@@ -863,6 +864,29 @@ if (ACTION === 'schedule-overdue') {
     quit(1)
   }
   print(`schedule-overdue ${SCHEDULE_NAME}`)
+  quit(0)
+}
+
+if (ACTION === 'event-grant-expired') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const past = Date.now() - 60 * 60 * 1000
+  const expired = db.agenteventsubscriptions.updateMany(
+    { user: user._id, grant: { $exists: true } },
+    {
+      $set: {
+        'grant.grantedAtMs': past - 168 * 60 * 60 * 1000,
+        'grant.absoluteExpiresAtMs': past,
+      },
+    },
+  )
+  if (expired.matchedCount === 0) {
+    print(`ERROR: no event subscription with a grant for ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  print(`event-grant-expired ${expired.modifiedCount}`)
   quit(0)
 }
 
