@@ -1,0 +1,100 @@
+---
+title: Scheduled Chats
+seoTitle: Enable and Configure Scheduled Chats in LibreChat
+icon: CalendarClock
+description: Turn on Scheduled Chats, set limits and project rules, allow unattended MCP access, and meet the Redis and checkpointer requirements.
+---
+
+[Scheduled Chats](/v0.9.0-rc1/docs/features/scheduled_chats) are experimental and off until you opt in. Scheduled runs use model, tool, and Code Interpreter resources without anyone watching, so check the deployment requirements below before enabling them.
+
+## Enable
+
+Add `interface.schedules` to `librechat.yaml` and restart LibreChat:
+
+```yaml filename="librechat.yaml"
+interface:
+  schedules:
+    use: true
+    create: true
+    maxPerUser: 10
+    minIntervalMinutes: 60
+    autoDisableAfterFailures: 5
+    fireConcurrency: 5
+    requireProject: false
+    # projectId: '000000000000000000000000'
+```
+
+`use` and `create` seed the `SCHEDULES` permissions for the built-in `USER` role at startup; after that, manage them per role in the [Admin Panel](/v0.9.0-rc1/docs/features/admin_panel). `use` lets a user see their schedules. `create` also lets them create, edit, enable, run, and delete them. The other keys are runtime limits:
+
+<OptionTable
+  options={[
+    ['maxPerUser', 'Number', 'Maximum schedules each user can own, counting disabled ones. Set to 0 to prevent creation.', '10'],
+    ['minIntervalMinutes', 'Number', 'Shortest allowed gap between two runs of one schedule. Applies to every cadence, including custom cron.', '60'],
+    ['autoDisableAfterFailures', 'Number', 'Consecutive failed runs before a schedule disables itself.', '5'],
+    ['fireConcurrency', 'Number', 'Maximum scheduled runs admitted at the same time across the deployment.', '5'],
+    ['requireProject', 'Boolean', 'Every schedule must resolve to a Chat Project, checked when it is saved and before each run.', 'false'],
+    ['projectId', 'String', 'Pins every scheduled conversation to one Chat Project and implies requireProject.', ''],
+  ]}
+/>
+
+`schedules: true` enables the feature with these defaults. `schedules: false`, or `use: false`, is a deployment-wide stop that role, group, and user overrides cannot lift.
+
+Project rules are rechecked at every run. A schedule that no longer satisfies `requireProject`, or whose project was deleted, disables itself instead of starting an unscoped conversation. Chat Projects belong to one user, so a deployment-wide `projectId` only works for that project's owner; set it in role or user overrides when owners need different destinations.
+
+The full field list, including `admissionConcurrency`, `mcpPreflightConcurrency`, and `mcpPreflightTimeoutMs` for bounding admission and MCP readiness checks separately from generation, is in [`interface.schedules`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/interface#schedules).
+
+## Missed runs
+
+This describes releases after v0.9.0-rc1. In v0.9.0-rc1, a run that cannot start within 15 minutes is skipped, with a line in the server log only.
+
+A scheduled run that has not started 15 minutes after its time is given up, and its owner sees it as **Missed**. The schedule moves on to its next time, and the missed run does not count toward `autoDisableAfterFailures`. After an outage, each schedule gets one entry, for the run that was due first. A schedule that is off gets none.
+
+If owners keep seeing **Missed**, check by the reason shown:
+
+- **No free run slot in time**: every place under `fireConcurrency` (5 by default) was taken, by scheduled runs and **Run now** alike. Raise the limit, spread schedules over different times, or look for runs that take very long. A role, group or user override can set a lower limit for some people.
+- **Not started in time**: check that LibreChat was running at that time, and that schedules were not stopped with `SCHEDULES_DISABLED` or `interface.schedules: false`. The server log does not name the schedule or the cause: the scheduler's lines read `[schedules] Protected worker diagnostic (details withheld)`. An `error` line of that kind around the time the run was due still tells you that the scheduler hit a problem then.
+
+## Unattended MCP access
+
+Before a run starts, LibreChat checks every MCP tool the scheduled agent and its subagents need. A server that needs an interactive login is left out and the run goes ahead without it, unless the owner turned on **Require all MCP servers** for the schedule. The schedule shows which server needs attention.
+
+To let users authorize MCP tools for unattended runs, turn on `interface.schedules.mcpConsent`:
+
+- `mcpConsent.enabled` turns the feature on.
+- `mcpConsent.maxLifetimeHours` caps how long an authorization lasts, from 1 to 8760 hours.
+- `mcpConsent.resources` lists the MCP resources that may be authorized.
+- `mcpConsent.requireAfter` is a date and time in quotes, with a time zone, such as `'2027-01-31T00:00:00Z'`. From then on, schedules whose owner never authorized MCP tools cannot use them. Without it, they keep running until their next edit.
+- `mcpReceiptRetry.baseMs` and `mcpReceiptRetry.maxMs` set the backoff for retrying consent receipts.
+
+Users then see a **Scheduled MCP authorization** section in the schedule editor. The owner chooses which servers and tools the schedule may use. The authorization covers only those until its deadline, including tools that write if the owner allows them.
+
+### Servers that act as the user
+
+An MCP server that uses [`obo`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo) needs the schedule owner's sign-in while they are away. Turn on [background sign-in](/v0.9.0-rc1/docs/configuration/authentication/OAuth2-OIDC/background-sign-in) in `librechat.yaml`:
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['automations']
+```
+
+`automations` covers schedules and event triggers. Once it is on, every schedule and event trigger owned by an OpenID user needs a stored sign-in, with or without MCP, and each user stores one under **Settings > Integrations > Background sign-in**. Signing out removes it. It also ends after `maxAgeDays` (default 30), or after `idleDays` (default 14) without a run, so keep `idleDays` longer than the gap between two runs. When `runs` is unset it also includes `channels`, which asks the same of per-user [agent channels](/v0.9.0-rc1/docs/features/agent_channels).
+
+A server that sends `{{LIBRECHAT_OPENID_ACCESS_TOKEN}}` as its bearer token cannot be used by a schedule, with or without a stored sign-in. Its message still says to reconnect the server.
+
+## Deployment requirements
+
+Scheduled Chats coordinate through MongoDB leases, so several replicas can share the work. They also need:
+
+- **Redis streams in multi-replica deployments.** Set `USE_REDIS_STREAMS=true`. Without shared streams, saving a schedule fails rather than starting work another replica could not resume or stop.
+- **A durable checkpointer for agents that can pause.** If the scheduled agent can use Ask User or needs tool approval, it needs Redis streams and a shared checkpointer even on a single process. The default MongoDB [`checkpointer`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) works; `type: memory` does not. When either is missing, the run still starts, but it cannot pause: Ask User is left out and tools that need approval are refused.
+- **The standard server entrypoint.** The legacy experimental clustered entrypoint does not start the schedule engine.
+
+Two environment variables control the engine (also listed in [dotenv](/v0.9.0-rc1/docs/configuration/dotenv#scheduled-chats)):
+
+<OptionTable
+  options={[
+    ['SCHEDULES_SINGLE_PROCESS', 'Boolean', 'Allows Scheduled Chats without Redis. Set it only when the deployment truly runs one LibreChat process.', '# SCHEDULES_SINGLE_PROCESS=true'],
+    ['SCHEDULES_DISABLED', 'Boolean', 'Emergency stop for both automatic runs and Run now. Schedules are kept, not deleted.', '# SCHEDULES_DISABLED=true'],
+  ]}
+/>
