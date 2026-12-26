@@ -161,6 +161,11 @@ import {
   ToggleRight,
   Paperclip,
   Files,
+  FileCheck,
+  Laptop,
+  Receipt,
+  RefreshCw,
+  ShieldAlert,
 } from 'lucide-react'
 
 const icons: Record<string, ReactElement> = {
@@ -172,6 +177,13 @@ const icons: Record<string, ReactElement> = {
   ToggleRight: <ToggleRight />,
   Paperclip: <Paperclip />,
   Files: <Files />,
+  FileCheck: <FileCheck />,
+  Laptop: <Laptop />,
+  Receipt: <Receipt />,
+  RefreshCw: <RefreshCw />,
+  ShieldAlert: <ShieldAlert />,
+  // Alias for the lucide v0.4+ name used in frozen v0.8.8 archive pages
+  ChartColumn: <BarChart3 />,
   Rocket: <Rocket />,
   Sparkles: <Sparkles />,
   Monitor: <Monitor />,
