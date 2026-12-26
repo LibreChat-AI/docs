@@ -25,6 +25,7 @@ import NearAIIcon from '@/components/icons/providers/nearai'
 import NeuroChainIcon from '@/components/icons/providers/neurochain'
 import PerplexityIcon from '@/components/icons/providers/perplexity'
 import PortkeyIcon from '@/components/icons/providers/portkey'
+import ScalewayIcon from '@/components/icons/providers/scaleway'
 import ShuttleAIIcon from '@/components/icons/providers/shuttleai'
 import TogetherAIIcon from '@/components/icons/providers/togetherai'
 import TrueFoundryIcon from '@/components/icons/providers/truefoundry'
@@ -59,6 +60,7 @@ const providers = [
   { id: 'neurochain', name: 'NeurochainAI', icon: NeuroChainIcon },
   { id: 'perplexity', name: 'Perplexity', icon: PerplexityIcon },
   { id: 'portkey', name: 'Portkey AI', icon: PortkeyIcon },
+  { id: 'scaleway', name: 'Scaleway', icon: ScalewayIcon },
   { id: 'shuttleai', name: 'ShuttleAI', icon: ShuttleAIIcon },
   { id: 'togetherai', name: 'Together AI', icon: TogetherAIIcon },
   { id: 'truefoundry', name: 'TrueFoundry', icon: TrueFoundryIcon },
