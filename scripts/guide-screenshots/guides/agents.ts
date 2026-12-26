@@ -152,7 +152,72 @@ async function openToolLibrary(page: Page): Promise<Locator> {
   return library
 }
 
-export default async function agents({ page, baseURL, mongoURI, shoot, startModel }: GuideContext) {
+async function toolRatingDoubt({ page, baseURL, mongoURI, shoot }: GuideContext): Promise<void> {
+  const token = await apiToken(page)
+  const agentId = await page.evaluate(async (authToken) => {
+    const res = await fetch('/api/agents', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Build Helper',
+        description: 'Inspects recent CI runs and build logs',
+        provider: 'openAI',
+        model: 'gpt-4o',
+        instructions: 'Check recent builds and explain test failures.',
+      }),
+    })
+    if (!res.ok) {
+      throw new Error(`Creating Build Helper agent failed: ${res.status}`)
+    }
+    const data = (await res.json()) as { id: string }
+    return data.id
+  }, token)
+  const seeded = mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'tool-rating-doubt',
+    AGENT_ID: agentId,
+    AGENT_NAME: 'Build Helper',
+  })
+  const conversationId = /RATED_CONVERSATION=(\S+)/.exec(seeded)?.[1]
+  if (!conversationId) {
+    throw new Error(`Expected RATED_CONVERSATION in seed output, got: ${seeded}`)
+  }
+  await page.goto(`${baseURL}/c/${conversationId}`)
+  const doubt = page.getByText('1 to look at', { exact: true })
+  await doubt.waitFor({ timeout: 30_000 })
+  await doubt.click()
+  const note = page.getByTestId('doubt-note')
+  await note.waitFor({ timeout: 15_000 })
+  await note.getByRole('button', { name: 'Look again' }).waitFor()
+  await note.getByRole('button', { name: "It's fine" }).waitFor()
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'tool-rating-doubt')
+  await shoot('tool-rating-doubt')
+}
+
+export default async function agents(ctx: GuideContext) {
+  const { page, baseURL, mongoURI, shoot, startModel } = ctx
+  const allSteps = ['builder', 'tool-rating']
+  const requested = process.env.GUIDE_STEPS?.trim()
+  const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
+  const unknown = steps.filter((s) => !allSteps.includes(s))
+  if (unknown.length > 0) {
+    throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
+  }
+  if (steps.length === 1 && steps[0] === 'tool-rating') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await toolRatingDoubt(ctx)
+    return
+  }
   await startModel(REPLIES)
   const rag = await startRagStandIn(Number(process.env.GUIDE_RAG_PORT?.trim() || '4011'))
   const dir = mkdtempSync(join(tmpdir(), 'guide-agents-'))
@@ -429,6 +494,10 @@ export default async function agents({ page, baseURL, mongoURI, shoot, startMode
     await settle(page, 600)
     await snapshot(page, 'tool-approved')
     await shoot('tool-approved')
+
+    if (steps.includes('tool-rating')) {
+      await toolRatingDoubt(ctx)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
     await new Promise<void>((done) => rag.close(() => done()))
