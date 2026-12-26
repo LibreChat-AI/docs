@@ -36,6 +36,21 @@ const cspHeader = `
   block-all-mixed-content;
 `
 
+const permanentRedirects = [
+  [
+    '/docs/configuration/librechat_yaml/ai_endpoints/apipie',
+    '/docs/configuration/librechat_yaml/ai_endpoints',
+  ],
+  [
+    '/en/docs/configuration/librechat_yaml/ai_endpoints/apipie',
+    '/docs/configuration/librechat_yaml/ai_endpoints',
+  ],
+  [
+    '/:lang(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/configuration/librechat_yaml/ai_endpoints/apipie',
+    '/:lang/docs/configuration/librechat_yaml/ai_endpoints',
+  ],
+]
+
 const nonPermanentRedirects = [
   ['/discord', 'https://discord.librechat.ai'],
   ['/demo', 'https://chat.librechat.ai'],
@@ -407,6 +422,11 @@ const config = {
     ]
   },
   redirects: async () => [
+    ...permanentRedirects.map(([source, destination]) => ({
+      source,
+      destination,
+      permanent: true,
+    })),
     ...nonPermanentRedirects.map(([source, destination]) => ({
       source,
       destination,
