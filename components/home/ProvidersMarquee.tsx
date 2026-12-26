@@ -11,7 +11,6 @@ import OllamaIcon from '@/components/icons/providers/ollama'
 import OpenRouterIcon from '@/components/icons/providers/openrouter'
 import GroqIcon from '@/components/icons/providers/groq'
 import AnyscaleIcon from '@/components/icons/providers/anyscale'
-import ApipieIcon from '@/components/icons/providers/apipie'
 import CloudflareIcon from '@/components/icons/providers/cloudflare'
 import CohereIcon from '@/components/icons/providers/cohere'
 import DatabricksIcon from '@/components/icons/providers/databricks'
@@ -46,7 +45,6 @@ const providers = [
   { id: 'openrouter', name: 'OpenRouter', icon: OpenRouterIcon },
   { id: 'groq', name: 'Groq', icon: GroqIcon },
   { id: 'anyscale', name: 'Anyscale', icon: AnyscaleIcon },
-  { id: 'apipie', name: 'APIpie', icon: ApipieIcon },
   { id: 'cloudflare', name: 'Cloudflare Workers AI', icon: CloudflareIcon },
   { id: 'cohere', name: 'Cohere', icon: CohereIcon },
   { id: 'databricks', name: 'Databricks', icon: DatabricksIcon },
