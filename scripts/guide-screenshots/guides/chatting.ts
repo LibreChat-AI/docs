@@ -116,13 +116,94 @@ async function closeMenus(page: Page): Promise<void> {
   }
 }
 
-export default async function chatting({
-  page,
-  baseURL,
-  mongoURI,
-  shoot,
-  startModel,
-}: GuideContext) {
+/**
+ * Update notice in the expanded sidebar and in the collapsed rail popover.
+ * Requires a server serving built client assets (so `<meta name="app-revision">` is present)
+ * with `interface.updateNotice: true` (default).
+ */
+async function updateNotice({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  // Rewrite x-app-revision on /health (and any /api/* reply) to simulate a newer server build.
+  const routePattern = /\/(health|api\/)/
+  const handler = async (route: import('playwright').Route) => {
+    const response = await route.fetch()
+    const headers = { ...response.headers() }
+    const current = headers['x-app-revision']
+    if (current) {
+      const settingsPart = current.includes('.') ? `.${current.split('.')[1]}` : ''
+      headers['x-app-revision'] = `ffffffffffff${settingsPart}`
+    } else {
+      headers['x-app-revision'] = 'ffffffffffff'
+    }
+    await route.fulfill({ response, headers })
+  }
+
+  await page.addInitScript(() => {
+    const entries = performance.getEntriesByType.bind(performance)
+    Object.assign(window, { __guidePerfEntries: entries })
+  })
+  await page.clock.install()
+  await page.addInitScript(() => {
+    performance.getEntriesByType = Reflect.get(window, '__guidePerfEntries')
+  })
+  await page.route(routePattern, handler)
+
+  try {
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    // Open the first seeded conversation so the chat screen looks populated.
+    const firstChat = page.getByRole('link', { name: /conversation$/ }).first()
+    if (await firstChat.isVisible().catch(() => false)) {
+      await firstChat.click()
+      await page.waitForTimeout(800)
+    }
+    // Wait for a health check (which carries the simulated new x-app-revision) and advance the
+    // 1-minute presence window so the real Watch component surfaces the update notice.
+    const health = page.waitForResponse('**/health', { timeout: 30_000 })
+    await page.clock.fastForward(10 * 60_000)
+    await health
+    await page.clock.runFor(65_000)
+
+    const line = page.getByTestId('update-line')
+    await line.waitFor({ timeout: 15_000 })
+    await line.getByRole('button', { name: 'Update' }).waitFor()
+    await settle(page, 600)
+    await snapshot(page, 'update-notice-sidebar')
+    await shoot('update-notice-sidebar')
+
+    // Collapse the sidebar to show the rail refresh button with its blue dot and open its popover.
+    await page.getByRole('button', { name: 'Close sidebar' }).click()
+    const railBtn = page.getByTestId('update-button')
+    await railBtn.waitFor({ timeout: 10_000 })
+    await railBtn.click()
+    const popover = page.getByRole('dialog', { name: /was updated/ })
+    await popover.waitFor({ timeout: 10_000 })
+    await popover.getByText(/Reload to get the changes\./).waitFor()
+    await popover.getByRole('button', { name: 'Update' }).waitFor()
+    await popover.getByRole('button', { name: 'Later' }).waitFor()
+    await settle(page, 600)
+    await snapshot(page, 'update-notice-popover')
+    await shoot('update-notice-popover')
+  } finally {
+    await page.unroute(routePattern, handler)
+  }
+}
+
+export default async function chatting(ctx: GuideContext) {
+  const { page, baseURL, mongoURI, shoot, startModel } = ctx
+  const allSteps = ['main', 'update-notice']
+  const requested = process.env.GUIDE_STEPS?.trim()
+  const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
+  const unknown = steps.filter((s) => !allSteps.includes(s))
+  if (unknown.length > 0) {
+    throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
+  }
+  if (steps.length === 1 && steps[0] === 'update-notice') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await updateNotice(ctx)
+    return
+  }
   await startModel(REPLIES)
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
   await signUp(page, baseURL)
@@ -338,4 +419,8 @@ export default async function chatting({
   await settle(page, 1500)
   await snapshot(page, 'search')
   await shoot('search-chats')
+
+  if (steps.includes('update-notice')) {
+    await updateNotice(ctx)
+  }
 }
