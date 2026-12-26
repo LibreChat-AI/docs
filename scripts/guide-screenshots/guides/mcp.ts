@@ -201,10 +201,11 @@ async function rowMenu(page: Page, title: string): Promise<Locator> {
 async function holdToast(page: Page, message: RegExp): Promise<void> {
   const toast = page.locator('[data-toast=message]', { hasText: message }).first()
   await toast.waitFor({ timeout: 45_000 })
-  // A closing dialog hands focus back to its opener, so wait for that first.
+  const item = toast.locator('xpath=ancestor::li[1]')
+  // Focus immediately to pause the timer, then re-focus after a closing dialog restores focus.
+  await item.focus()
   await page.waitForTimeout(600)
-  // Focus pauses the timer; the pointer leaves the server rows so none looks hovered.
-  await toast.locator('xpath=ancestor::li[1]').focus()
+  await item.focus().catch(() => {})
   await page.mouse.move(900, 700)
   // Let the server rows behind it settle.
   await page.waitForTimeout(8000)
