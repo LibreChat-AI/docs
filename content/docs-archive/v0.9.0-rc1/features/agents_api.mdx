@@ -1,0 +1,388 @@
+---
+title: Agents API (Beta)
+seoTitle: 'LibreChat Agents API: Call Agents from Your Apps'
+icon: Webhook
+description: Call your LibreChat agents from scripts and other apps, send them events from other systems, and manage agents and skills from a trusted service.
+---
+
+The Agents API lets code outside LibreChat talk to your agents. Point any OpenAI SDK at your instance, pass an agent ID as the model, and you get the agent's full setup (instructions, tools, files) behind a familiar API. Use it to plug an agent into a script, a CI job, or another product.
+
+There are three parts:
+
+- **Inference**: Chat Completions and Open Responses, authenticated with an API key (or your own OIDC tokens, if the admin set that up).
+- **Agent Events**: hand an agent work from another system, such as a webhook, and track whether it was done. API keys only.
+- **Agent Management**: create and edit agents and skills from a trusted service, using machine OIDC tokens.
+
+<Callout type="warning" title="Beta">
+  Endpoints, request formats, and responses may still change between releases.
+</Callout>
+
+For opt-in asynchronous execution, retained human actions, owner review, and Stop, see [Background Agent Responses](/v0.9.0-rc1/docs/features/background_responses). [Agent Channels](/v0.9.0-rc1/docs/features/agent_channels) use that same Responses execution path while managing external identity and delivery separately.
+
+## Get an API key
+
+Open **Settings**, go to **Data controls**, and find **Agent API Keys** under **API keys**. Click **Manage**, then **Create API Key**, give it a name, pick an expiration (7 days up to 1 year, or never), and copy the key right away: it is shown only once.
+
+<ThemeImage
+  light="/images/user_guides/settings/data-agent-keys-list-light.webp"
+  dark="/images/user_guides/settings/data-agent-keys-list-dark.webp"
+  alt="Agent API Keys dialog listing a key named Reporting script, never used, with its expiration date, a delete button and a Create API Key button"
+  width={480}
+/>
+
+The [Settings guide](/v0.9.0-rc1/docs/user_guides/settings#api-keys) shows each step of creating a key.
+
+A key acts as you. Anything you can reach through the API, anyone holding the key can reach too, so delete keys you no longer use. Deleting a key cuts off applications using it immediately.
+
+If you do not see the section, your role has not been given access to the Agents API.
+
+A `401` with the code `background_sign_in_required` means your deployment needs a [Background Sign-in](/v0.9.0-rc1/docs/configuration/authentication/OAuth2-OIDC/background-sign-in) for API-key runs. Sign in under **Settings → Integrations** and send the request again.
+
+### Which chats a key reaches
+
+A key reaches all your chats. An Open Responses request with a conversation ID as `previous_response_id` goes on from the whole chat, including what you or your other keys added to it. Chat Completions uses only the messages you send.
+
+From v0.9.0-rc1, you can narrow this when you create a key, with **Only chats this key has taken part in**. The choice is off by default and can't be changed later. Such a key:
+
+- goes on from the last answer it received in a chat, with everything that came before that answer. Messages you add later stay out of its reach.
+- can also name one of the answers it received, and goes on from there.
+- gets a 404 for any other chat or answer, whether it continues it, reads it, or [binds a child agent](#event-driven-child-agents) to it. To bind one, `parentMessageId` must be an answer the key received.
+
+Only saved answers count as taking part. Chat Completions saves an answer only with `store: true`. Open Responses does so with `store: true`, or when the request runs in the background. The choice covers chats, not files. [Files the agent makes](#files-the-agent-makes) says which files a key can download.
+
+## Which agents you can call
+
+You can call agents you own or can share. For anyone else's agent, the owner has to grant you access with the **API Access** button (the key icon) in the Agent Builder footer. This is separate from normal sharing: being able to chat with an agent in LibreChat does not let you call it through the API.
+
+You need the agent ID, which is shown under **Advanced Settings** in the builder with a copy button. `GET /api/agents/v1/models` lists the agents your key can call, and `GET /api/agents/v1/models/{model}` returns one.
+
+From v0.9.0-rc1, if your admin [enforces model specs](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/model_specs#enforce), you can call only agents that one of your model specs names. Any other agent returns `404`.
+
+## Chat Completions
+
+`POST /api/agents/v1/chat/completions` follows the OpenAI Chat Completions format, so existing OpenAI clients work by changing the base URL:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://your-librechat-instance/api/agents/v1",
+    api_key="YOUR_API_KEY",
+)
+
+stream = client.chat.completions.create(
+    model="agent_abc123",
+    messages=[{"role": "user", "content": "Summarize yesterday's open tickets."}],
+    stream=True,
+)
+
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+The same request with curl:
+
+```bash
+curl https://your-librechat-instance/api/agents/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "agent_abc123",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "stream": true
+  }'
+```
+
+Set `store: true` to save the completed turn as a conversation owned by the caller. Read it back with `GET /api/agents/v1/chat/completions/{id}` or `GET /api/agents/v1/chat/completions/{id}/messages`. Reads are restricted to its owner in the same tenant. Storing a turn in a Subagent thread is not supported.
+
+Both inference routes accept inline user-message files and IDs of files the caller uploaded. Responses additionally accepts `file_url` from exact public HTTPS origins listed in `fileConfig.remoteDocumentOrigins`; remote downloads are disabled when the allowlist is empty. Continued stored Responses recheck access, limits, and policy before reusing a file.
+
+## Open Responses
+
+`POST /api/agents/v1/responses` implements the [Open Responses](https://www.openresponses.org/) specification, which is built for agent workloads: reasoning, tool calls, and streamed events are part of the format rather than bolted on. This is the interface LibreChat is building on going forward, so prefer it for new integrations.
+
+```bash
+curl https://your-librechat-instance/api/agents/v1/responses \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "agent_abc123", "input": "What changed in the last release?"}'
+```
+
+`GET /api/agents/v1/responses/{id}` returns a stored response, and `GET /api/agents/v1/responses/models` lists the agents available here.
+
+If titles are turned on, a stored conversation started through Responses gets a generated title, which is one more model call. Temporary chats and requests without text get none. Later turns do not rename it.
+
+### Your own function tools
+
+You can pass standard `function` tools in a Responses request. LibreChat shows them to the model but does not run them: when the model picks one, the response contains a `function_call` item, and you run the function yourself. To continue, send a new request whose `input` repeats that `function_call` item followed by a `function_call_output` with the same `call_id`:
+
+```json
+{
+  "model": "agent_abc123",
+  "input": [
+    { "type": "function_call", "call_id": "call_abc123", "name": "lookup_order", "arguments": "{\"order_id\":\"A-42\"}" },
+    { "type": "function_call_output", "call_id": "call_abc123", "output": "{\"status\":\"shipped\"}" }
+  ]
+}
+```
+
+Nothing is held open between the two requests, and `previous_response_id` alone is not enough; you have to replay the call and its output. Tool names may use letters, numbers, underscores, and hyphens, must be unique, and cannot shadow one of the agent's own tools. A turn that calls one of your tools cannot call the agent's tools at the same time; the model is asked to retry.
+
+The `output` can also be a list of `input_text`, `input_image` and `input_file` parts, so your function can return a document:
+
+```json
+{
+  "type": "function_call_output",
+  "call_id": "call_abc123",
+  "output": [
+    { "type": "input_text", "text": "Here is the invoice." },
+    { "type": "input_file", "filename": "invoice.pdf", "file_data": "data:application/pdf;base64,<BASE64_PDF>" }
+  ]
+}
+```
+
+Instead of `filename` and `file_data`, a file part can name an uploaded file with `file_id`, or a link with `file_url` if the operator allows its origin in `fileConfig.remoteDocumentOrigins`. A link with a query string is read for this request only. Later turns contain the filename.
+
+The model receives its contents if every agent in the run uses OpenAI Responses, Anthropic, or Bedrock; otherwise it receives the filename as text. If a file is too large, not allowed, or cannot be fetched, the model receives its filename and the reason, and the request continues. A file that a content policy blocks, or storage that cannot be read, still ends the request. These files share the attachment limits for user messages, at most 50 MiB together. Files in messages count first, then function results, newest first.
+
+### Tool approval over the API
+
+If your admin requires approval for some tools, an ordinary API request cannot stop to ask anyone. Tools that would need approval, or that are denied, are blocked instead. Admins should explicitly allow the tools an unattended client is meant to run.
+
+A [background response](/v0.9.0-rc1/docs/features/background_responses) can pause for a decision. If nobody decides before the deadline, it ends as `failed` with the error code `review_expired` and keeps the text written so far. When you reject a tool call with a reason, `reason` must be text; leave the field out if you have none.
+
+## Change settings for one request
+
+Both APIs apply the settings below to the request that carries them. The agent itself is not changed.
+
+<Callout type="warning" title="These settings used to be ignored">
+Up to v0.8.9, both APIs accepted `temperature`, `top_p`, the penalties and the output limit without using them. From v0.9.0-rc1 they count. If your client sends them by habit, you will get different answers. Remove the ones you do not mean to set.
+</Callout>
+
+| Setting | Chat Completions | Open Responses | Accepted values |
+| --- | --- | --- | --- |
+| Temperature | `temperature` | `temperature` | 0 to 2 |
+| Top P | `top_p` | `top_p` | 0 to 1 |
+| Penalties | `presence_penalty`, `frequency_penalty` | `presence_penalty`, `frequency_penalty` | -2 to 2 |
+| Output limit | `max_tokens`, `max_completion_tokens` | `max_output_tokens` | A positive integer |
+| Reasoning effort | `reasoning_effort` | `reasoning.effort` | A known effort, such as `low`, `medium`, or `high` |
+| Extra instructions | A `system` or `developer` message | `instructions` | Text |
+| Time zone | `timezone` | `timezone` | An IANA name, such as `Europe/Berlin` |
+
+- **Unknown values are refused.** A value outside the accepted range, an unknown effort, or an unknown time zone returns `400`.
+- **A setting the model does not take is left out,** and the agent keeps its own. On Claude, only one of `temperature` and `top_p` is used, and neither while the model is thinking.
+- **The output limit only lowers the agent's own.** It applies to each model call, not to the whole run, so an agent that uses tools can write more than this in total.
+- **Extra instructions are added after the agent's own.** They never replace them. In Open Responses they apply to that one response, so send them again with the next request. An agent that runs on a remote A2A agent refuses extra instructions in either form, and earlier messages unless the admin set [`historyTurns`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#a2a).
+- **Settings an admin has locked** for the agent stay as they are.
+- **The Responses answer reports the settings that were used,** so you can check what took effect. An [SDK Agent](/v0.9.0-rc1/docs/features/sdk_agents) with a model of its own reports only the defaults.
+
+The agent's owner can turn off model parameters, extra instructions, or both under [What callers may change](/v0.9.0-rc1/docs/features/agents#what-callers-may-change). The request still runs, with the agent's own settings. System messages then count as messages from the user, and `instructions` is `null` in the answer.
+
+### Dates and time zones
+
+`timezone` is a LibreChat extension. It sets the zone for the dates the agent is told, for example through `{{current_datetime}}` in its instructions. Without it, the agent uses the server's time zone:
+
+```json
+{
+  "model": "agent_abc123",
+  "input": "What is on my calendar today?",
+  "timezone": "Europe/Berlin"
+}
+```
+
+### Memories
+
+<Callout type="warning" title="Agents need a choice before API callers get memories">
+From v0.9.0-rc1, an agent called with an API key gets no [memories](/v0.9.0-rc1/docs/features/memory) until its owner chooses **Read only** or **Read and update** under [Memory](/v0.9.0-rc1/docs/features/agents#memory) in the Agent Builder. Agents that already have the Memory tool count as **Read and update**.
+</Callout>
+
+The memories are those of the user the key belongs to. [Agent Events](#agent-events) sent with an API key follow the same rule.
+
+To keep memories out of one request, send `memory` with the value `none`. It works in both APIs, is a LibreChat extension, and takes no other value:
+
+```json
+{
+  "model": "agent_abc123",
+  "input": "Summarize the attached report.",
+  "memory": "none"
+}
+```
+
+### YouTube links
+
+When a Gemini agent has [URL Context](/v0.9.0-rc1/docs/configuration/pre_configured_ai/google#url-context) turned on, a YouTube link in the newest message is sent to the model as a video, as in the app. **Video costs many more tokens than the link's text.** If Google refuses the request, the error says that a video may be the cause.
+
+### Code Interpreter
+
+If the agent can run code, its sandbox starts while the request is being prepared, so the first command waits less. This happens only for conversations that are kept, that is, requests with `store: true` or a `previous_response_id`.
+
+## When an answer ends early
+
+An answer that was cut off says so, and you keep what was written until then.
+
+| What happened | Chat Completions `finish_reason` | Responses `incomplete_details.reason` |
+| --- | --- | --- |
+| The model reached its output limit | `length` | `max_output_tokens` |
+| The provider withheld the rest | `content_filter` | `content_filter` |
+| The agent used up its [steps](/v0.9.0-rc1/docs/features/agents#max-agent-steps) | `length` | `max_tool_calls` |
+
+In Open Responses, the status of such an answer is `incomplete`, and a stream ends with `response.incomplete` instead of `response.completed`.
+
+## Files the agent makes
+
+A streamed Responses answer (`"stream": true`) sends a `librechat:attachment` event for each file the agent generates, such as an image, a code result or a file from an MCP tool. The event's `attachment` has the `file_id`, `filename`, `type` and `url` of the file. The `url` is a path on your LibreChat host that leads to `GET /api/agents/v1/files/{file_id}/content`. Download the file with the same API key:
+
+```bash
+curl https://your-librechat-instance/api/agents/v1/files/FILE_ID/content \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -o chart.png
+```
+
+The answer is the file itself, sent as a download (`Content-Disposition: attachment`). The `url` already includes the subdirectory LibreChat is served from, if any, so add it to the host rather than to the `/api/agents/v1` base URL.
+
+<Callout type="warning" title="Upgrade note">
+  The `url` of a `librechat:attachment` event used to be the file's storage address. A client that fetched that link without a key must now send its API key.
+</Callout>
+
+A key can download the files that agents made for its own user, including files made in that user's web chats if the caller knows the file ID. It cannot download uploads, agent knowledge files, other people's files (also those shared through an agent), or expired and deleted files. A key tied to a channel cannot download any file. A missing or invalid key gets `401`, a file the key may not read gets `403`, and an unknown, expired or deleted file gets `404`.
+
+An answer that is not streamed does not list its files. A streamed Chat Completions answer reports them in `attachment` events, whose `file_id` works with the same route. A code result that was too large to store has no `file_id`, and its `url` only works in the web app.
+
+## Agent Events
+
+Agent Events let another system hand work to an agent and come back later to see what happened. This is beta. Events use your Agents API key, which identifies you and the source; OIDC-only setups cannot use them. They also have their own rate limit, [`rateLimits.agentEvents`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/config#ratelimits).
+
+An event comes in one of three modes:
+
+- `fire` starts a new conversation with the agent.
+- `continue` adds a turn to a child agent you bound earlier (see below).
+- `steer` adds guidance to a run that is still going, identified by the conversation and generation a `fire` returned.
+
+```http
+POST /api/agents/v1/events
+Authorization: Bearer <REMOTE_AGENTS_API_KEY>
+Idempotency-Key: webhook-42-resource-7
+Content-Type: application/json
+
+{
+  "mode": "fire",
+  "event": {
+    "id": "resource-7-ready-3",
+    "type": "resource.ready",
+    "occurredAt": 1786967999000,
+    "payload": { "resourceId": "resource-7" }
+  },
+  "target": { "agentId": "agent_abc123" },
+  "input": "Resource resource-7 is ready. Inspect it and report the result.",
+  "orderingKey": "resource-7"
+}
+```
+
+Every request needs one `Idempotency-Key` (1 to 256 letters, numbers, or `._~:/+=-`). Reuse it when you retry the same delivery; reusing it for different content is a conflict. LibreChat sets the event's source from your API key and ignores any source you send. The payload is stored, so keep secrets out of it. Use `orderingKey` when events about the same thing must be handled in order.
+
+The response is `202 Accepted` with a delivery ID and a `Location` to poll with the same key:
+
+```http
+GET /api/agents/v1/events/{delivery_id}
+Authorization: Bearer <SAME_REMOTE_AGENTS_API_KEY>
+```
+
+A delivery is `pending`, `leased`, `succeeded`, or `dead`. For a bound `continue`, `succeeded` only means the turn started. Its `handling` status then moves from `started` to one of `applied`, `completed_no_action`, `failed`, or `cancelled`. If you send an `expectedAction` (a tool name and optionally some of its arguments), `applied` means LibreChat saw that tool called with matching arguments; what the model says in text does not count.
+
+From v0.9.0-rc1, the agent gets no memories in runs started by an event until its owner [chooses so](#memories).
+
+Agent Events are not a public webhook receiver. If the events come from a provider that signs its webhooks, verify the signature in your own adapter before forwarding them.
+
+### Event-driven child agents
+
+To keep a running conversation with a child agent across many events, bind it once, then send `continue` events to the binding:
+
+```http
+POST /api/agents/v1/events/bindings
+Authorization: Bearer <REMOTE_AGENTS_API_KEY>
+Idempotency-Key: championship-7-player-hanae
+Content-Type: application/json
+
+{
+  "actorId": "hanae-kobayashi",
+  "parentConversationId": "director-conversation-id",
+  "parentMessageId": "director-message-id",
+  "target": { "agentId": "agent_hanae" }
+}
+```
+
+The parent must be a normal agent conversation, and the target must be one of that agent's direct subagents (or the agent itself, if self-spawn is allowed). `actorId` is up to 128 characters. A new binding returns `201` and a replay returns `200`, both with the binding `id`. Later turns reference it:
+
+```json
+{
+  "mode": "continue",
+  "bindingId": "evtbind_...",
+  "event": { "id": "game-12-ply-17", "type": "chess.turn.ready", "occurredAt": 1786968000000, "payload": { "gameId": "game-12" } },
+  "input": "Your clock is running. Submit one legal move.",
+  "expectedAction": { "tool": "submit_move", "arguments": { "gameId": "game-12" } }
+}
+```
+
+Each binding processes one event at a time: the next waits until the current turn has a final handling status, while different bindings run in parallel. A bound child can pause for Ask User or tool approval; its later events wait until someone answers in LibreChat. That needs the durable MongoDB checkpointer (the default). In the parent conversation, each bound child shows as a row under the message that owns the binding and opens the subagent activity panel.
+
+A binding only works with the API key, user, and tenant that created it. The child thread stays out of the chat list and is read-only in the app.
+
+For events that are just observations, such as "a game advanced", give them the same `coalesce.key` and LibreChat batches up to 8 of them (within 750 ms and 512 KiB) into one turn. Each event still gets its own receipt. Do not coalesce commands, approvals, or anything with an `expectedAction`.
+
+## Agent Management API
+
+The Agent Management API lets a trusted service create, change, and delete agents and skills without a browser session. It is beta, and it uses its own authentication: machine OIDC tokens from clients the admin lists under [`managementApi`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#managementapi). Each client is tied to one existing LibreChat user and tenant, and every request acts as that user, with that user's permissions and access. It does not make anyone an admin.
+
+| Method   | Route                                        | Purpose                            |
+| -------- | -------------------------------------------- | ---------------------------------- |
+| `POST`   | `/api/agents/v1/agents`                      | Create an agent                    |
+| `GET`    | `/api/agents/v1/agents`                      | List accessible agents             |
+| `GET`    | `/api/agents/v1/agents/{id}`                 | Read an agent                      |
+| `PATCH`  | `/api/agents/v1/agents/{id}`                 | Update an agent                    |
+| `DELETE` | `/api/agents/v1/agents/{id}`                 | Delete an agent                    |
+| `POST`   | `/api/agents/v1/agents/{id}/files`           | Upload and attach a file           |
+| `GET`    | `/api/agents/v1/agents/{id}/files`           | List attached files                |
+| `DELETE` | `/api/agents/v1/agents/{id}/files/{fileId}`  | Detach a file                      |
+| `GET`    | `/api/agents/v1/skills`                      | List accessible skills             |
+| `POST`   | `/api/agents/v1/skills`                      | Create a skill                     |
+| `GET`    | `/api/agents/v1/skills/{id}`                 | Read a skill                       |
+| `PATCH`  | `/api/agents/v1/skills/{id}`                 | Update a skill                     |
+| `DELETE` | `/api/agents/v1/skills/{id}`                 | Delete a skill                     |
+| `GET`    | `/api/agents/v1/skills/{id}/files`           | List a skill's files               |
+| `GET`    | `/api/agents/v1/skills/{id}/files/{path}`    | Read a skill file                  |
+| `PUT`    | `/api/agents/v1/skills/{id}/files/{path}`    | Create or replace a skill file     |
+| `DELETE` | `/api/agents/v1/skills/{id}/files/{path}`    | Delete a skill file                |
+
+```bash
+curl -X POST https://your-librechat-instance/api/agents/v1/agents \
+  -H "Authorization: Bearer YOUR_MACHINE_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Release assistant",
+    "provider": "openAI",
+    "model": "gpt-5.6",
+    "instructions": "Prepare concise release notes from verified changes."
+  }'
+```
+
+Agent payloads take the same fields as the Agent Builder and reject unknown ones; `model` is required on create. Lists take `limit` (1 to 100, default 20) and a `cursor`; when `has_more` is true, pass the returned `after` as the next cursor. File uploads are `multipart/form-data` with one `file` and a `tool_resource` such as `context`, `file_search`, or `execute_code`, subject to the usual upload limits.
+
+Deleting an agent treats its files as deleting it in the app does: files that the client's LibreChat user uploaded for the agent and that nothing else uses move to [Trash](/v0.9.0-rc1/docs/features/my_files#delete-files-and-use-trash), where that user can restore them until the retention period ends.
+
+An operator-registered [SDK Agent](/v0.9.0-rc1/docs/features/sdk_agents) can be bound with `"sdk_runtime": { "id": "registered-runtime", "protocolVersion": 1 }`. The caller needs edit access and a role permitted by the runtime registration. Omit the field on PATCH to preserve it or send `null` to remove it. Native model settings and feature parity are not automatically inherited by a custom runtime; check the SDK compatibility and rollout guidance.
+
+Skill create takes `name`, `description`, `body`, and optionally `displayTitle`, `frontmatter`, `category`, and `alwaysApply`. Updates must send the skill's current version as `expectedVersion`, so two writers cannot overwrite each other silently.
+
+Errors use the codes `invalid_request`, `not_found`, `permission_denied`, `conflict`, and `internal_error`. A resource you cannot access may come back as `not_found`. Bad or missing credentials return `401`.
+
+If the admin enables it, an OpenAPI description of the management routes is served at `/api/openapi.json`, with interactive docs at `/api/docs`. It does not cover inference or events. See [`openapi`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/config#openapi).
+
+## Usage and billing
+
+API requests count against your token balance exactly like chats in the app. Usage totals in the response include subagent calls, with a separate `primary` and `subagent` breakdown, plus cache and reasoning tokens where the provider reports them. See [Token Usage](/v0.9.0-rc1/docs/configuration/token_usage).
+
+When a provider reports no usage, LibreChat estimates it. A run counts toward the limit of concurrent runs until its answer has been sent; a background response counts until it is done.
+
+## Setup
+
+The Agents API is off for regular users until an admin grants the Remote Agents permissions to their role, either in the [Admin Panel](/v0.9.0-rc1/docs/features/admin_panel) or with [`interface.remoteAgents`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/interface#remoteagents). Admins have it by default. API key authentication is on by default; to accept tokens from your own OIDC provider instead of or alongside keys, see [`remoteApi`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#remoteapi). The Management API is configured separately under [`managementApi`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#managementapi), and event delivery settings are under [`eventDriven`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#eventdriven).
