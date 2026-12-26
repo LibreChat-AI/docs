@@ -4,8 +4,8 @@ import { useEffect, useRef } from 'react'
 import { ChevronRight } from 'lucide-react'
 import type { ReactNode } from 'react'
 
-/** The element a fragment names, if it is this fold or something inside it. */
-function findTarget(fold: HTMLDetailsElement, hash: string): HTMLElement | null {
+/** The element a fragment names. */
+function findTarget(hash: string): HTMLElement | null {
   if (hash.length < 2) return null
   let id = hash.slice(1)
   try {
@@ -13,8 +13,7 @@ function findTarget(fold: HTMLDetailsElement, hash: string): HTMLElement | null 
   } catch {
     // A malformed escape names no element; look the raw text up instead.
   }
-  const target = document.getElementById(id)
-  return target && fold.contains(target) ? target : null
+  return document.getElementById(id)
 }
 
 /**
@@ -29,13 +28,16 @@ export function Fold({ id, title, children }: { id?: string; title: string; chil
     if (!fold) return
 
     const reveal = () => {
-      const target = findTarget(fold, window.location.hash)
-      if (!target) return
+      const target = findTarget(window.location.hash)
+      if (!target || !fold.contains(target)) return
       fold.open = true
       target.scrollIntoView()
     }
 
-    /** Runs before the router scrolls, so its target is already visible. */
+    /**
+     * Runs before the router scrolls, so its target is already visible. The router does not scroll
+     * for a link to the fragment that is already in the address, so a second click does it here.
+     */
     const openForLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
         return
@@ -43,7 +45,10 @@ export function Fold({ id, title, children }: { id?: string; title: string; chil
       const link = event.target instanceof Element ? event.target.closest('a') : null
       if (link?.origin !== window.location.origin) return
       if (link.pathname !== window.location.pathname) return
-      if (findTarget(fold, link.hash)) fold.open = true
+      const target = findTarget(link.hash)
+      if (!target) return
+      if (fold.contains(target)) fold.open = true
+      if (link.hash === window.location.hash) target.scrollIntoView()
     }
 
     reveal()
