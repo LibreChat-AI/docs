@@ -1,0 +1,174 @@
+---
+title: 'Groundmark Object Structure'
+icon: Fingerprint
+---
+
+## Overview
+
+The `groundmark` object gives agents a verifiable identity for their [Actions](/docs/features/agents#actions). An Action set to **Groundmark** authentication signs each request with an Ed25519 key whose public half is published in DNSSEC-signed DNS at `_agentid.<agent-domain>`. The receiving service looks the key up, checks the signature ([RFC 9421 HTTP Message Signatures](https://www.rfc-editor.org/rfc/rfc9421)) and knows which agent is calling, without an API key or OAuth token. It can then apply its own account permissions to that agent, for example after an account administrator has linked the agent to their account.
+
+Once a service links an agent to an account, it sees the agent, not the LibreChat user. Anyone who can make the agent sign can act on that account. Each identity therefore names exactly which saved agents may use it, which users, groups or roles may make it sign (checked before every request), and which hosts, methods and paths it may sign for.
+
+Without a `groundmark` section, nothing changes: the **Groundmark** option does not appear and no request is signed.
+
+`groundmark` is a base-configuration-only section. Role, group and user configuration overrides cannot add, replace or remove it.
+
+## Example
+
+```yaml filename="groundmark"
+groundmark:
+  identities:
+    - id: purchasing
+      domain: agent.example.com
+      keyEnv: GROUNDMARK_PURCHASING_KEY   # or keyFile: /run/secrets/groundmark-purchasing.pem
+      agents: ['agent_abc123']
+      allow:
+        - { type: group, id: '665f1c2e9b1d4a0012ab34e2' }
+        - { type: role, id: 'ADMIN' }
+      audiences:
+        - domain: supplier.example.com
+          operations:
+            - 'GET /agent/orders'
+            - 'POST /agent/link'
+```
+
+## identities
+
+<OptionTable
+  options={[
+    ['identities', 'Array of Objects', 'The agent identities LibreChat may sign with. Each binds one key to the agents that may use it, the people who may make it sign, and where it may sign.', ''],
+  ]}
+/>
+
+**Default:** `[]`
+
+### id
+
+<OptionTable
+  options={[
+    ['id', 'String', 'Stable name for the identity, used in logs and in the agent builder. 1 to 64 lowercase letters, digits, "-" or "_", unique across identities.', "id: purchasing"],
+  ]}
+/>
+
+**Required**
+
+### domain
+
+<OptionTable
+  options={[
+    ['domain', 'String', 'The agent domain. Its `_agentid` TXT record, in a DNSSEC-signed zone, publishes the public key. Signatures carry it as the `keyid`.', "domain: agent.example.com"],
+  ]}
+/>
+
+**Required**
+
+### kid
+
+<OptionTable
+  options={[
+    ['kid', 'String', 'Key id published as `kid=` in the `_agentid` record. Needed once the domain publishes more than one key, for example during a key rotation. Signatures then carry `<domain>#<kid>` as the `keyid`.', "kid: k2"],
+  ]}
+/>
+
+**Optional.** Required when more than one identity uses the same `domain`, and each `domain`/`kid` pair must be unique.
+
+### keyEnv and keyFile
+
+<OptionTable
+  options={[
+    ['keyEnv', 'String', 'Name of an environment variable holding the PKCS#8 PEM private key.', "keyEnv: GROUNDMARK_PURCHASING_KEY"],
+    ['keyFile', 'String', 'Path to a file holding the PKCS#8 PEM private key, for example a mounted secret.', "keyFile: /run/secrets/groundmark.pem"],
+  ]}
+/>
+
+**Set exactly one.** The key itself never goes in `librechat.yaml`, so admin config views and config exports cannot expose it. A key that cannot be loaded makes that identity's requests fail with `key_unavailable`; nothing is sent unsigned.
+
+### agents
+
+<OptionTable
+  options={[
+    ['agents', 'Array of Strings', 'Saved agent ids (`agent_…`) that may sign with this identity.', "agents: ['agent_abc123']"],
+  ]}
+/>
+
+**Required**, at least one. Ephemeral agents (chats with a model but no saved agent) cannot be bound.
+
+### allow
+
+<OptionTable
+  options={[
+    ['allow', 'Array of Objects', 'Who may make the agent sign. Each entry is `{ type, id }` with `type` one of `user`, `group` or `role`. Checked before every signature, against the current role and groups of the user running the agent.', ''],
+  ]}
+/>
+
+**Required**, at least one.
+
+- `user` and `group` take the 24-character `_id` (as shown in the admin panel or the database). Emails and group names are not accepted, because they are neither stable nor unique. Groups synced from Entra ID are matched by their LibreChat `_id` too.
+- `role` takes the role name, for example `ADMIN` or `USER`, matched exactly.
+- `public` is not accepted: an identity anyone could use would make every shared agent a way into the linked account.
+
+Keep the list as narrow as the account the agent will be linked to. Users who are not on it still see the agent if it is shared with them, but its Groundmark tools are left out for them.
+
+### audiences
+
+<OptionTable
+  options={[
+    ['audiences', 'Array of Objects', 'The only services this identity may sign for. Each entry is `{ domain, operations? }`.', ''],
+  ]}
+/>
+
+**Required**, at least one, with each `domain` listed once.
+
+- `domain` is the service's host name without scheme or port, for example `supplier.example.com`. It is compared with the host of the Action's server URL. Signatures are only sent over HTTPS.
+- `operations` lists the requests that may be signed. Each is `"METHOD /path"` (or `{ method, path }`), with `METHOD` one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`, and `path` the full URL path. A `{name}` segment matches any one path segment: `GET /orders/{id}`. Without `operations`, every request to the domain may be signed.
+
+Operations are matched against the request LibreChat is about to send, not against the OpenAPI `operationId`: anyone who can edit the Action can rename an operation, but cannot change what is actually sent past this check. Tools whose operations are not listed are left out of the agent.
+
+## How a request is signed
+
+When an agent calls a Groundmark Action, LibreChat checks, in order:
+
+1. The agent is a saved agent bound to an identity, and exactly one of its identities lists the Action's host as an audience.
+2. The request goes over HTTPS, and its method and path match one of that audience's `operations`.
+3. The user running the agent is on the identity's `allow` list, using their current role and groups.
+
+Only then does it sign the finished request: `@method`, `@authority`, `@target-uri` and, when there is a body, `content-digest` ([RFC 9530](https://www.rfc-editor.org/rfc/rfc9530)), with `created`, `expires` (60 seconds later), `keyid` and `alg="ed25519"`. Redirects are not followed.
+
+If the service answers `401` with an `Accept-Signature` header carrying a nonce, as services do for state-changing requests such as linking an account, LibreChat signs the same request again with that nonce and resends it once.
+
+A refused request is never sent, signed or unsigned. The model sees only `Groundmark signing refused (<code>)`, with codes such as `no_identity`, `audience_not_allowed`, `operation_not_allowed`, `user_not_allowed`, `insecure_transport`, `key_unavailable` and `lookup_failed`. Details go to the server log.
+
+## Setting up an identity
+
+1. **Create a key pair.** Generate an Ed25519 key and keep the private key in a secret store or file readable by LibreChat:
+
+   ```bash
+   openssl genpkey -algorithm ed25519 -out groundmark.pem
+   ```
+
+   This needs OpenSSL 1.1.1 or later. The `openssl` that ships with macOS (LibreSSL) cannot generate Ed25519 keys; use Homebrew's `openssl@3`.
+
+2. **Publish the public key.** In a DNSSEC-signed zone, add a TXT record at `_agentid.<domain>`:
+
+   ```text
+   _agentid.agent.example.com. TXT "v=gm1; k=ed25519; purpose=request-signing; p=<base64url public key>"
+   ```
+
+   `p` is the raw 32-byte public key, base64url-encoded without padding:
+
+   ```bash
+   openssl pkey -in groundmark.pem -pubout -outform DER | tail -c 32 | openssl base64 | tr '+/' '-_' | tr -d '=\n'
+   ```
+
+   Add `kid=<id>` when you publish more than one key. Services reject keys from zones that are not DNSSEC-validated.
+
+3. **Add the identity** to `librechat.yaml` as in the [example](#example), with the agent's id, the people allowed, and the services and operations it may sign for. Restart LibreChat.
+
+4. **Set the Action's authentication.** In the agent builder, open the Action, choose **Authentication → Groundmark**, and save. The dialog shows the key id, the key's thumbprint (compare it with the one the service shows when linking) and the servers the identity may sign for. Saving is refused if no identity binds this agent to the spec's server over HTTPS.
+
+5. **Link the agent at the service**, if it requires it. Typically an account administrator issues a one-time code there, and a user on the allow-list gives it to the agent in chat.
+
+## Related
+
+- [Actions Object Structure](/docs/configuration/librechat_yaml/object_structure/actions): which domains Actions may reach. A Groundmark Action's server must also pass those rules.
+- [Agents: Actions](/docs/features/agents#actions)
