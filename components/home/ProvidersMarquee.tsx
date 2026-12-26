@@ -29,6 +29,7 @@ import ScalewayIcon from '@/components/icons/providers/scaleway'
 import ShuttleAIIcon from '@/components/icons/providers/shuttleai'
 import TogetherAIIcon from '@/components/icons/providers/togetherai'
 import TrueFoundryIcon from '@/components/icons/providers/truefoundry'
+import VercelIcon from '@/components/icons/providers/vercel'
 import VLLMIcon from '@/components/icons/providers/vllm'
 import VultrIcon from '@/components/icons/providers/vultr'
 
@@ -64,6 +65,7 @@ const providers = [
   { id: 'shuttleai', name: 'ShuttleAI', icon: ShuttleAIIcon },
   { id: 'togetherai', name: 'Together AI', icon: TogetherAIIcon },
   { id: 'truefoundry', name: 'TrueFoundry', icon: TrueFoundryIcon },
+  { id: 'vercel', name: 'Vercel AI Gateway', icon: VercelIcon },
   { id: 'vllm', name: 'vLLM', icon: VLLMIcon },
   { id: 'vultrcloudinference', name: 'Vultr Cloud Inference', icon: VultrIcon },
 ]
