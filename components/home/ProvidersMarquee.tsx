@@ -1,3 +1,4 @@
+import { Cpu } from 'lucide-react'
 import { Marquee } from '@/components/ui/marquee'
 import OpenAIIcon from '@/components/icons/providers/openai'
 import AnthropicIcon from '@/components/icons/providers/anthropic'
@@ -55,6 +56,7 @@ const providers = [
   { id: 'huggingface', name: 'Hugging Face', icon: HuggingFaceIcon },
   { id: 'lemonade', name: 'Lemonade', icon: LemonadeIcon },
   { id: 'litellm', name: 'LiteLLM', icon: LiteLLMIcon },
+  { id: 'llama-cpp', name: 'llama.cpp', icon: Cpu },
   { id: 'mlx', name: 'Apple MLX', icon: MLXIcon },
   { id: 'moonshot', name: 'Moonshot AI', icon: MoonshotIcon },
   { id: 'nearai', name: 'NEAR AI Cloud', icon: NearAIIcon },
