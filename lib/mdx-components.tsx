@@ -9,6 +9,8 @@ import { OptionTable } from '@/components/table'
 import { Frame } from '@/components/Frame'
 import { ThemeImage } from '@/components/ThemeImage'
 import { Video } from '@/components/Video'
+import { Availability } from '@/components/changelog/Availability'
+import { Fold } from '@/components/changelog/Fold'
 import { DocsHub } from '@/components/DocsHub'
 import { LocalInstallHub } from '@/components/LocalInstallHub'
 import { QuickStartHub } from '@/components/QuickStartHub'
@@ -268,6 +270,8 @@ export const mdxComponents = {
   Frame,
   ThemeImage,
   Video,
+  Availability,
+  Fold,
   Carousel,
   DocsHub,
   QuickStartHub,
