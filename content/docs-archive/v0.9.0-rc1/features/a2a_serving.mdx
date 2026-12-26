@@ -1,0 +1,121 @@
+---
+title: Offer Agents over A2A
+icon: Radar
+description: Let other apps and agents call your LibreChat agents over the Agent2Agent (A2A) protocol.
+---
+
+LibreChat can offer its saved agents to any client that speaks the [Agent2Agent (A2A) protocol](https://a2a-protocol.org/latest/specification/), version 1, over JSON-RPC. The client reads the agent's card, sends it messages, follows the answer as it is written, and answers the agent's questions. The agent runs in LibreChat, with its own model, instructions, and tools. Available from v0.9.0-rc1.
+
+This page is about calling your agents from outside. To use an agent that runs somewhere else inside LibreChat, see [Remote A2A Agents](/v0.9.0-rc1/docs/features/a2a_agents).
+
+## Turn it on
+
+It is off by default and needs two settings, because every A2A task is a [background response](/v0.9.0-rc1/docs/features/background_responses):
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+      a2a:
+        enabled: true
+        provider:
+          organization: 'Example Inc.'
+          url: 'https://example.com'
+```
+
+Set `DOMAIN_SERVER` to the public address of your server, because the cards give it to clients. `provider` is optional and says who offers the agents. The `a2a` settings are read from the deployment's YAML file only. Restart LibreChat after a change.
+
+## Who can call an agent
+
+A key acts for the person who created it. It reaches the same agents as the [Agents API](/v0.9.0-rc1/docs/features/agents_api#which-agents-you-can-call): agents that person owns or can share, and agents whose owner gave them access under **API Access**. Their role needs the Remote Agents permission, which only admins have by default. See [Setup](/v0.9.0-rc1/docs/features/agents_api#setup). If [model specs are enforced](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/model_specs#enforce), one of that person's specs must also name the agent.
+
+An agent that the key may not use gets the same `404` as one that does not exist. Agents that run somewhere else themselves, such as [remote A2A agents](/v0.9.0-rc1/docs/features/a2a_agents) and [SDK agents](/v0.9.0-rc1/docs/features/sdk_agents), are not offered.
+
+Only agent API keys work, so `remoteApi.auth.apiKey.enabled` must not be `false`. OIDC tokens and keys made for a channel such as Slack are refused.
+
+## Connect a client
+
+A client needs two things:
+
+1. **The A2A address of the agent.** In the Agent Builder, open the agent and choose **API Access**, or look next to the agent's ID in the **Advanced** settings. It looks like this:
+
+   ```text
+   https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+   ```
+
+2. **An agent API key**, sent as `Authorization: Bearer <key>` with every request, the one for the card included. See [Get an API key](/v0.9.0-rc1/docs/features/agents_api#get-an-api-key).
+
+```bash
+curl -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  https://chat.example.com/api/agents/a2a/v1/agent_abc123/agent-card.json
+```
+
+Send calls to the same address without `/agent-card.json`. Every call needs the header `A2A-Version: 1.0`:
+
+```bash
+curl https://chat.example.com/api/agents/a2a/v1/agent_abc123 \
+  -H "Authorization: Bearer $LIBRECHAT_KEY" \
+  -H "A2A-Version: 1.0" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"msg-1","role":"ROLE_USER","parts":[{"text":"Hello"}]}}}'
+```
+
+There is no public card at `/.well-known/agent-card.json` and no list of agents.
+
+## What a client can do
+
+| Method | What it does |
+| --- | --- |
+| `SendMessage` | Starts a task or answers a question. It waits for the answer, or returns the task at once with `returnImmediately` |
+| `SendStreamingMessage` | The same, with the answer sent while it is written |
+| `GetTask`, `ListTasks` | Read tasks that the same key started with the same agent |
+| `SubscribeToTask` | Follows a task that has not ended |
+| `CancelTask` | Stops a task |
+
+Messages are text only. Push notifications and extended cards are not supported.
+
+- **Conversations**: the first message gets a `contextId`. Send it with the next message to go on in the same conversation. Wait until the last task has ended; until then a new message is refused. The conversation also appears in the chats of the key's owner. A `contextId` that this key did not get from this agent is refused.
+- **Repeated messages**: a message that is sent again with the same `messageId` returns the task it already started.
+- **Long answers**: when a call or a stream reaches its time limit, the task goes on. Read it with `GetTask` or follow it with `SubscribeToTask`. While a task runs, a client sees the first 12,000 characters of the answer. The rest arrives when the task ends.
+
+## When the agent needs something
+
+| State | What it means | What the client does |
+| --- | --- | --- |
+| `TASK_STATE_INPUT_REQUIRED` | The agent asks a question. The message has its text, and its options as data | Send the answer as one message with the same `taskId`, also when there are several questions |
+| `TASK_STATE_AUTH_REQUIRED` | A tool needs approval, or a sign-in | Follow the task with `GetTask` or `SubscribeToTask`. The key's owner opens the link in the message, signs in to LibreChat, and decides there |
+
+A question or approval that nobody answers in time ends the task as failed. The time is 24 hours unless [`checkpointer.ttl`](/v0.9.0-rc1/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) sets another.
+
+Approvals cannot be given over A2A, so an app that holds the key cannot approve a tool for its owner. Set `DOMAIN_CLIENT` to the public address of the web app, so that the links work.
+
+## What a client sees
+
+- **The card**: the agent's name, description, version number, address, and conversation starters, and `provider` if you set it.
+- **A task**: its state, the message that started it, the answer as text, and the names of files that the agent made. The files themselves are in the owner's chat.
+
+It does not see the agent's instructions, model, tools, or steps, what it cost, or why a task failed in detail. The answer itself can repeat what the agent knows, as in the Agents API.
+
+## Errors
+
+A wrong key gets `401`. An agent the key may not use, and every address while A2A is off, gets `404`. Other errors come as JSON-RPC errors, often with HTTP status `200`, so read `error` in the body. For limits and refusals, `error.data[0].reason` says why, for example `RATE_LIMIT_EXCEEDED`, `CONCURRENT_RUNS_EXCEEDED`, `INSUFFICIENT_QUOTA`, `TOO_MANY_STREAMS`, `CONTENT_POLICY_VIOLATION`, or `UNAVAILABLE`.
+
+## Options
+
+These go under `remoteApi.a2a`. Times are in milliseconds.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Offers agents over A2A. Needs `remoteApi.background.enabled` |
+| `provider` | None | `organization` and `url` of who offers the agents, shown on their cards |
+| `maxMessageBytes` | 1048576 | Longest text of one message, in bytes |
+| `maxWaitMs` | 60000 | How long `SendMessage` waits before it returns the task as it is |
+| `maxStreamMs` | 900000 | How long one stream stays open |
+| `streamIntervalMs` | 1000 | How often a stream reads the answer so far |
+| `keepAliveMs` | 15000 | How long a stream may be silent before it sends a keep-alive |
+| `maxStreams` | 200 | Open streams and waiting calls, for each server process |
+| `maxStreamsPerKey` | 20 | The same for one API key |
+
+With Redis, each open stream reads the answer from it about once in `streamIntervalMs`, so many open streams add load there. The rate limits, content checks, and balance of the Agents API apply to messages here too.
