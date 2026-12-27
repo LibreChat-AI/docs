@@ -7,6 +7,8 @@
  * Uses the `chatting` server and model stand-in (see the README).
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
 import { resolve } from 'node:path'
 import type { Locator, Page } from 'playwright'
 import { DEMO_USER, mongosh } from '../lib'
@@ -154,6 +156,109 @@ async function openRowMenu(page: Page, name: string): Promise<Locator> {
   return menu
 }
 
+const LANGFUSE_PROMPT = {
+  name: 'Write a release note',
+  version: 3,
+  labels: ['production', 'stable'],
+  tags: ['writing'],
+  prompt:
+    'Write a short, plain-language release note for the change below.\n\nLead with what people can do now, avoid internal terms, and keep it under three sentences.\n\nChange: {{change}}',
+}
+
+/** Minimal Langfuse v2 prompts stand-in so the real server syncs and resolves a read-only prompt. */
+async function startLangfuseStandIn(port: number): Promise<Server> {
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`)
+    const sendJson = (status: number, body: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    if (req.method === 'GET' && url.pathname === '/api/public/projects') {
+      return sendJson(200, { data: [{ id: 'demo-project', name: 'Demo' }] })
+    }
+    if (req.method === 'GET' && url.pathname === '/api/public/v2/prompts') {
+      return sendJson(200, {
+        data: [
+          {
+            name: LANGFUSE_PROMPT.name,
+            type: 'text',
+            versions: [1, 2, LANGFUSE_PROMPT.version],
+            labels: LANGFUSE_PROMPT.labels,
+            tags: LANGFUSE_PROMPT.tags,
+            lastUpdatedAt: '2026-12-20T12:00:00.000Z',
+          },
+        ],
+        meta: { page: 1, limit: 100, totalItems: 1, totalPages: 1 },
+      })
+    }
+    if (
+      req.method === 'GET' &&
+      url.pathname === `/api/public/v2/prompts/${encodeURIComponent(LANGFUSE_PROMPT.name)}`
+    ) {
+      return sendJson(200, {
+        name: LANGFUSE_PROMPT.name,
+        version: LANGFUSE_PROMPT.version,
+        type: 'text',
+        labels: LANGFUSE_PROMPT.labels,
+        prompt: LANGFUSE_PROMPT.prompt,
+      })
+    }
+    sendJson(404, { message: 'Not found' })
+  })
+  await new Promise<void>((done, fail) => {
+    server.once('error', fail)
+    server.listen(port, '127.0.0.1', done)
+  })
+  return server
+}
+
+async function stopServer(server: Server): Promise<void> {
+  server.closeAllConnections()
+  await new Promise<void>((done) => server.close(() => done()))
+}
+
+/** Opens the full prompt page for `groupId`, captures the three-dots menu and Delete version? dialog. */
+async function captureVersionDelete(
+  page: Page,
+  baseURL: string,
+  groupId: string,
+  shoot: GuideContext['shoot'],
+): Promise<void> {
+  await openSettings(page, 'General')
+  const asPages = page.getByRole('switch', { name: 'Open sidebar sections as pages' })
+  if ((await asPages.getAttribute('aria-checked')) !== 'true') {
+    await asPages.click()
+    await page.waitForTimeout(300)
+  }
+  await closeDialogs(page)
+
+  await page.goto(`${baseURL}/workspace/prompts?prompt=${encodeURIComponent(groupId)}`)
+  const moreButton = page.getByRole('button', { name: 'More options', exact: true })
+  await moreButton.waitFor({ timeout: 30_000 })
+  await page.getByText('Version 2', { exact: true }).waitFor({ timeout: 15_000 })
+  await page.waitForTimeout(500)
+
+  await moreButton.click()
+  const pageMenu = page.getByRole('menu').last()
+  await pageMenu.waitFor()
+  await pageMenu.getByRole('menuitem', { name: 'Delete version', exact: true }).waitFor()
+  await pageMenu.getByRole('menuitem', { name: 'Delete prompt', exact: true }).waitFor()
+  await settle(page, 400)
+  await snapshot(page, 'prompt-page-menu')
+  await shoot('prompt-page-menu')
+
+  await pageMenu.getByRole('menuitem', { name: 'Delete version', exact: true }).click()
+  const deleteVersionDialog = page.getByRole('dialog', { name: 'Delete version?' })
+  await deleteVersionDialog.waitFor()
+  await deleteVersionDialog.getByText(/Version 2 of "Summarize meeting notes"/).waitFor()
+  await deleteVersionDialog.getByText(/latest remaining version will go live/).waitFor()
+  await blurActive(page)
+  await settle(page, 400)
+  await snapshot(page, 'delete-prompt-version')
+  await shoot('delete-prompt-version', { clip: deleteVersionDialog, padding: 24 })
+  await closeDialogs(page)
+}
+
 export default async function prompts({
   page,
   baseURL,
@@ -161,6 +266,69 @@ export default async function prompts({
   shoot,
   startModel,
 }: GuideContext) {
+  const step = process.env.GUIDE_STEPS?.trim()
+
+  if (step === 'langfuse') {
+    const langfusePort = Number(process.env.GUIDE_LANGFUSE_PORT?.trim() || '4016')
+    const langfuse = await startLangfuseStandIn(langfusePort)
+    try {
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+      await signUp(page, baseURL)
+      const token = await apiToken(page)
+      const enableStatus = await page.evaluate(async (token) => {
+        const res = await fetch('/api/admin/langfuse/prompt-sync', {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        })
+        return { status: res.status, text: await res.text() }
+      }, token)
+      if (enableStatus.status >= 300) {
+        throw new Error(
+          `enabling Langfuse prompt sync failed (${enableStatus.status}): ${enableStatus.text}`,
+        )
+      }
+      const syncStatus = await page.evaluate(async (token) => {
+        const res = await fetch('/api/admin/langfuse/prompts/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+        return { status: res.status, text: await res.text() }
+      }, token)
+      if (syncStatus.status >= 300) {
+        throw new Error(
+          `syncing Langfuse prompts failed (${syncStatus.status}): ${syncStatus.text}`,
+        )
+      }
+      await page.goto(`${baseURL}/c/new`)
+      await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+      await openPromptsPanel(page)
+      await page
+        .getByText(LANGFUSE_PROMPT.name, { exact: true })
+        .first()
+        .waitFor({ timeout: 15_000 })
+      const menu = await openRowMenu(page, LANGFUSE_PROMPT.name)
+      await menu.getByRole('menuitem', { name: 'Preview' }).click()
+      const previewDialog = page.getByRole('dialog', { name: 'Preview' })
+      await previewDialog.waitFor()
+      await previewDialog.getByText(/v3\s*·\s*production, stable/).waitFor({ timeout: 15_000 })
+      await previewDialog.getByRole('link', { name: 'Open in Langfuse' }).waitFor()
+      await blurActive(page)
+      await settle(page, 400)
+      await snapshot(page, 'langfuse-prompt-preview')
+      await shoot('langfuse-prompt-preview', {
+        clip: previewDialog,
+        padding: 24,
+        outputDir: 'public/images/features/prompts',
+      })
+      await closeDialogs(page)
+    } finally {
+      await stopServer(langfuse)
+    }
+    return
+  }
+
   await startModel(REPLIES)
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
   await signUp(page, baseURL)
@@ -172,7 +340,58 @@ export default async function prompts({
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
   await page.waitForTimeout(1200)
 
-  if (process.env.GUIDE_STEPS?.trim() === 'auto-send-off') {
+  if (step === 'version-delete') {
+    const token = await apiToken(page)
+    const created = await page.evaluate(
+      async ({ token, prompt }) => {
+        const res = await fetch('/api/prompts', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: { prompt: prompt.text, type: 'text' },
+            group: {
+              name: prompt.name,
+              oneliner: prompt.oneliner,
+              category: prompt.category,
+              command: prompt.command,
+            },
+          }),
+        })
+        if (!res.ok) throw new Error(`creating prompt failed with ${res.status}`)
+        return (await res.json()) as { group: { _id: string } }
+      },
+      { token, prompt: NOTES_PROMPT },
+    )
+    const groupId = created.group._id
+    const v2 = await page.evaluate(
+      async ({ token, groupId, text }) => {
+        const res = await fetch(`/api/prompts/groups/${groupId}/prompts`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: { prompt: text, type: 'text' } }),
+        })
+        if (!res.ok) throw new Error(`adding v2 failed with ${res.status}`)
+        return (await res.json()) as { prompt: { _id: string } }
+      },
+      { token, groupId, text: NOTES_PROMPT.editedText },
+    )
+    const prodStatus = await page.evaluate(
+      async ({ token, promptId, text }) => {
+        const res = await fetch(`/api/prompts/${promptId}/tags/production`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: text }),
+        })
+        return res.status
+      },
+      { token, promptId: v2.prompt._id, text: NOTES_PROMPT.editedText },
+    )
+    if (prodStatus >= 300) throw new Error(`promoting v2 failed with ${prodStatus}`)
+    await captureVersionDelete(page, baseURL, groupId, shoot)
+    return
+  }
+
+  if (step === 'auto-send-off') {
     const token = await apiToken(page)
     for (const prompt of [NOTES_PROMPT, ...EXTRA_PROMPTS]) {
       const status = await page.evaluate(
@@ -444,4 +663,19 @@ export default async function prompts({
   await snapshot(page, 'delete-prompt')
   await shoot('delete-prompt', { clip: deleteDialog, padding: 24 })
   await closeDialogs(page)
+
+  // --- Full-page prompt menu and Delete version? confirmation ----------------
+  const groups = await page.evaluate(
+    async ({ token, name }) => {
+      const res = await fetch(`/api/prompts/all?name=${encodeURIComponent(name)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!res.ok) throw new Error(`listing prompts failed with ${res.status}`)
+      return (await res.json()) as { _id: string; name: string }[]
+    },
+    { token: await apiToken(page), name: NOTES_PROMPT.name },
+  )
+  const notesGroup = groups.find((g) => g.name === NOTES_PROMPT.name)
+  if (!notesGroup) throw new Error(`Could not find "${NOTES_PROMPT.name}" group id`)
+  await captureVersionDelete(page, baseURL, notesGroup._id, shoot)
 }

@@ -96,7 +96,7 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
 
    `fixtures/tool-approval/` has all three: `librechat.yaml` (replace `${HELPDESK_MCP_SCRIPT}` with the absolute path of `mcp-helpdesk.mjs`, copied into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`), `mcp-helpdesk.mjs`, and `mock-openai.mjs` (`MOCK_PORT=4999 node mock-openai.mjs`, then `OPENAI_REVERSE_PROXY=http://127.0.0.1:4999/v1`).
 
-   The `prompts` target shoots the [Prompts](/docs/user_guides/prompts) guide and the Prompts feature page: the empty Prompts panel, the New prompt dialog with variables, category and command shortcut, the populated Prompts panel, the `/` menu in the composer, the variable fill-in dialog, a sent prompt and reply, Auto-send turned off, the Preview dialog, Edit prompt, Version history with Deploy, the Share dialog, and the Delete prompt dialog. It uses the same server and model stand-in as the `chatting` guide and needs no search service. It enables prompt sharing for regular users while the demo account is still an admin, then switches the account to a regular user.
+   The `prompts` target shoots the [Prompts](/docs/user_guides/prompts) guide and the Prompts feature page: the empty Prompts panel, the New prompt dialog with variables, category and command shortcut, the populated Prompts panel, the `/` menu in the composer, the variable fill-in dialog, a sent prompt and reply, Auto-send turned off, the Preview dialog, Edit prompt, Version history with Deploy, the Share dialog, the Delete prompt dialog, and the full-page prompt menu and Delete version confirmation (`GUIDE_STEPS=version-delete`). It uses the same server and model stand-in as the `chatting` guide and needs no search service. It enables prompt sharing for regular users while the demo account is still an admin, then switches the account to a regular user. Setting `GUIDE_STEPS=langfuse` shoots the read-only Langfuse prompt preview (`public/images/features/prompts/langfuse-prompt-preview-{light,dark}.webp`) against a built-in Langfuse stand-in on `GUIDE_LANGFUSE_PORT` (default `4016`), keeping the demo account an admin and requiring `LANGFUSE_PROMPT_SYNC_AVAILABLE=true`, `LANGFUSE_PUBLIC_KEY=pk-lf-demo`, `LANGFUSE_SECRET_KEY=sk-lf-demo`, and `LANGFUSE_BASE_URL=http://127.0.0.1:4016`.
 
    The `memories` target shoots the [Memories](/docs/user_guides/memories) guide and the User Memory feature page: the empty **Memories** tab in Settings, the **Memory** option in the composer's **+** menu, saving two memories in chat with the expanded action step and saved value, **Create memory**, the populated **Memories** tab with its **Usage** bar, **Edit memory**, **Delete memory**, and **Reference saved memories** switched off. It uses the same server and model stand-in as the `chatting` guide with a `memory` block in `librechat.yaml` (`disabled: false`, `tokenLimit: 2000`, `personalize: true`), switches the demo account to a regular user, and needs no search service.
 
@@ -108,16 +108,17 @@ GUIDE_MONGO_URI=<mongo-uri-with-db-name> \
 pnpm guide-shots getting-started
 ```
 
-| Variable             | Default               | Purpose                                                         |
-| -------------------- | --------------------- | --------------------------------------------------------------- |
-| `GUIDE_BASE_URL`     | LibreChat's default   | The LibreChat client (the Vite port when running a dev server)  |
-| `GUIDE_MONGO_URI`    | required              | The same database the server uses, including the database name  |
-| `GUIDE_SMTP_PORT`    | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
-| `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
-| `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
-| `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
-| `GUIDE_SPEECH_PORT`  | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
-| `GUIDE_MCP_PORT`     | `4013`                | Port of the demo MCP servers (the `mcp` guide)                  |
+| Variable              | Default               | Purpose                                                         |
+| --------------------- | --------------------- | --------------------------------------------------------------- |
+| `GUIDE_BASE_URL`      | LibreChat's default   | The LibreChat client (the Vite port when running a dev server)  |
+| `GUIDE_MONGO_URI`     | required              | The same database the server uses, including the database name  |
+| `GUIDE_SMTP_PORT`     | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
+| `GUIDE_BROWSER_PATH`  | Playwright's Chromium | Path to another Chromium build                                  |
+| `GUIDE_MODEL_PORT`    | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
+| `GUIDE_RAG_PORT`      | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
+| `GUIDE_SPEECH_PORT`   | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
+| `GUIDE_MCP_PORT`      | `4013`                | Port of the demo MCP servers (the `mcp` guide)                  |
+| `GUIDE_LANGFUSE_PORT` | `4016`                | Port of the Langfuse stand-in (`GUIDE_STEPS=langfuse prompts`)  |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
 

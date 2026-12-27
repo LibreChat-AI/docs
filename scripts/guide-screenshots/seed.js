@@ -162,6 +162,14 @@ function deleteUserData(target) {
 }
 
 if (ACTION === 'reset') {
+  const langfuseIds = db.promptgroups
+    .find({ source: 'langfuse', sourceProjectId: 'demo-project' }, { _id: 1 })
+    .toArray()
+    .map((group) => group._id)
+  if (langfuseIds.length > 0) {
+    db.aclentries.deleteMany({ resourceId: { $in: langfuseIds } })
+    db.promptgroups.deleteMany({ _id: { $in: langfuseIds } })
+  }
   const teammate = db.users.findOne({ email: DEMO_TEAMMATE_EMAIL })
   const secondTeammate = db.users.findOne({ email: 'jordan@example.com' })
   const demoGroup = db.groups.findOne({ name: DEMO_GROUP_NAME, source: 'local' })
