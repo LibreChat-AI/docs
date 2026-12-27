@@ -158,7 +158,24 @@ export default async function adminPanel({ page, baseURL, mongoURI, shoot }: Gui
       mongoURI,
       '--quiet',
       '--eval',
-      'db.configs.deleteMany({}); db.roles.deleteOne({ name: "Teachers" }); db.users.deleteOne({ email: "teacher@example.com" });',
+      [
+        'const base = db.configs.findOne({ principalType: "role", principalId: "__base__" });',
+        'if (base) {',
+        '  if (base.overrides?.interface?.marketplace) {',
+        '    delete base.overrides.interface.marketplace.categories;',
+        '    if (Object.keys(base.overrides.interface.marketplace).length === 0) delete base.overrides.interface.marketplace;',
+        '    if (Object.keys(base.overrides.interface).length === 0) delete base.overrides.interface;',
+        '  }',
+        '  const tombstones = (base.tombstones || []).filter((t) => !/^interface\\.marketplace\\.categories(?:\\.|$)/.test(t));',
+        '  if (Object.keys(base.overrides || {}).length === 0 && tombstones.length === 0) {',
+        '    db.configs.deleteOne({ _id: base._id });',
+        '  } else {',
+        '    db.configs.updateOne({ _id: base._id }, { $set: { overrides: base.overrides || {}, tombstones } });',
+        '  }',
+        '}',
+        'db.configs.deleteOne({ principalType: "role", principalId: "Teachers" });',
+        'db.roles.deleteOne({ name: "Teachers" });',
+      ].join(' '),
     ])
   }
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
