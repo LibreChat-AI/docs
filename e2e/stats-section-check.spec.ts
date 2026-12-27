@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 const STAT_LABELS = ['GitHub Stars', 'Container Downloads', 'Contributors']
 

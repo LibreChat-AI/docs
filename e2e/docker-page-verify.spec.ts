@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Docker install page', () => {
   test('renders the heading and a Steps component', async ({ page }) => {

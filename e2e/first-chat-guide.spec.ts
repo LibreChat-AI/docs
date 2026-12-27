@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
 const FIRST_CHAT = '/docs/quick_start/first_chat'
 

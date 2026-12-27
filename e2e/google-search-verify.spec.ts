@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Google Search tool page', () => {
   test('uses agent terminology and disambiguates from Web Search', async ({ page }) => {

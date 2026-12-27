@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Configuration overview page', () => {
   test('renders the file tree, restart callout, tabs, and cards', async ({ page }) => {

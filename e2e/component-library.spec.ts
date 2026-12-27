@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect, type Page } from './fixtures'
 
 /** The live preview embedded on a component page, located by its iframe title. */
 function preview(page: Page, title: string) {
