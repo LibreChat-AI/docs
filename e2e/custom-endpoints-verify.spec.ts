@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Custom endpoints quickstart page', () => {
   test('renders the callout, restart tabs, and cards', async ({ page }) => {

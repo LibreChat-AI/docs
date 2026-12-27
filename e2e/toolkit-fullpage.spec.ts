@@ -1,4 +1,4 @@
-import { test, expect, Page } from '@playwright/test'
+import { test, expect, Page } from './fixtures'
 
 /**
  * Set the value of the Ace editor used by the YAML validator. Uses the editor

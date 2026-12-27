@@ -1,4 +1,11 @@
-import { test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import {
+  blockExternalHosts,
+  expect,
+  test,
+  type Browser,
+  type BrowserContext,
+  type Page,
+} from './fixtures'
 
 /**
  * The feedback server action limits submissions per client (cf-connecting-ip),
@@ -21,8 +28,13 @@ function nextClientIp(): string {
 }
 
 /** A browser context for one client address, with the analytics prompt already answered. */
-async function newClient(browser: Browser, ip = nextClientIp()): Promise<BrowserContext> {
+async function newClient(
+  browser: Browser,
+  baseURL: string | undefined,
+  ip = nextClientIp(),
+): Promise<BrowserContext> {
   const context = await browser.newContext({ extraHTTPHeaders: { 'cf-connecting-ip': ip } })
+  await blockExternalHosts(context, baseURL)
   await context.addInitScript(() => window.localStorage.setItem('librechat_reo_consent', 'denied'))
   return context
 }
@@ -91,8 +103,9 @@ async function callActionWithUrl(
 test.describe('Docs feedback rate limit', () => {
   test('@scenario:feedback-from-a-docs-page-is-accepted rating a docs page through the widget is accepted', async ({
     browser,
+    baseURL,
   }) => {
-    const context = await newClient(browser)
+    const context = await newClient(browser, baseURL)
     const page = await context.newPage()
     const call = await submitThroughWidget(page, PAGES[0])
     expect(call.success).toBe(true)
@@ -101,8 +114,9 @@ test.describe('Docs feedback rate limit', () => {
 
   test('@scenario:feedback-limit-follows-the-client-across-pages a fourth rating within a minute is refused even on a different page', async ({
     browser,
+    baseURL,
   }) => {
-    const context = await newClient(browser)
+    const context = await newClient(browser, baseURL)
     const page = await context.newPage()
     const results: boolean[] = []
     for (const path of PAGES) {
@@ -114,8 +128,9 @@ test.describe('Docs feedback rate limit', () => {
 
   test('@scenario:feedback-limit-does-not-block-another-client a client that hit the limit does not block a different client', async ({
     browser,
+    baseURL,
   }) => {
-    const noisy = await newClient(browser)
+    const noisy = await newClient(browser, baseURL)
     const noisyPage = await noisy.newPage()
     for (const path of PAGES.slice(0, 3)) {
       expect((await submitThroughWidget(noisyPage, path)).success).toBe(true)
@@ -123,7 +138,7 @@ test.describe('Docs feedback rate limit', () => {
     expect((await submitThroughWidget(noisyPage, PAGES[3])).success).toBe(false)
     await noisy.close()
 
-    const other = await newClient(browser)
+    const other = await newClient(browser, baseURL)
     const otherPage = await other.newPage()
     expect((await submitThroughWidget(otherPage, PAGES[0])).success).toBe(true)
     await other.close()
@@ -131,8 +146,9 @@ test.describe('Docs feedback rate limit', () => {
 
   test('@scenario:feedback-rejects-page-values-that-are-not-docs-pages page values other than an existing docs pathname are refused without using the budget', async ({
     browser,
+    baseURL,
   }) => {
-    const context = await newClient(browser)
+    const context = await newClient(browser, baseURL)
     const page = await context.newPage()
     const first = await submitThroughWidget(page, PAGES[0])
     expect(first.success).toBe(true)
