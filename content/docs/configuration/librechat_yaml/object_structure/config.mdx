@@ -56,14 +56,36 @@ server:
 
 ## protectedSearch
 
-Replaces legacy Meilisearch message search with a per-user PostgreSQL search index that applies active content filters before indexing user messages. Requires `PROTECTED_SEARCH_POSTGRES_URL` and a prepared search schema; the API process does not run DDL. Read from `librechat.yaml` only.
+Replaces legacy Meilisearch message search with a per-user PostgreSQL search index that applies active content filters before indexing user messages. Read from `librechat.yaml` only.
+
+Only user messages are indexed; assistant replies are omitted and sidebar conversation search is unchanged. This requires [tenant isolation](/docs/configuration/dotenv#trusted-tenant-header) (requests without a tenant ID return `503`) and an enforcing `filters.messages.pii` policy (`block` or `redact` covering `text`; `audit`-only policies and forced temporary retention are not indexed).
+
+### Preparation (required before enabling)
+
+There is no setup command or automatic migration for protected search yet, and the API server runs no DDL. Prepare the database first, or message search will stop working when you set `enabled: true`:
+
+1. **Create the database and runtime login** on PostgreSQL 16 (the version tested in LibreChat CI; no extra PostgreSQL extensions are required). Create a dedicated login role named `librechat_search_runtime` with no elevated attributes (`NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB`, `NOREPLICATION`), no role memberships, and no `CREATE` privilege on the database or the `librechat_protected_search` schema. It must not own the tables.
+2. **Apply the two SQL files from the LibreChat release in order** as a separate provisioning owner (not `librechat_search_runtime`) against the target database:
+   1. `packages/data-schemas/src/postgres/search.sql` (creates the `librechat_protected_search` schema, the `documents` table, indexes, and forced row-level security).
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` (creates the `owners` table and grants `librechat_search_runtime` schema `USAGE`, `SELECT`/`INSERT`/`DELETE` on `documents`, and `SELECT`/`INSERT`/`UPDATE` on `owners`). Do not add extra table privileges such as `UPDATE` on `documents` or `DELETE` on `owners`, or startup verification rejects the storage.
+3. **Set [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** on the API server to connect as `librechat_search_runtime`, for example:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Runtime behavior and rollback
+
+- **Missing or invalid database setup:** with `enabled: true`, LibreChat does not fall back to Meilisearch. `/api/search/enable` returns `false` (hiding message search in the UI), direct message search requests return HTTP `503`, and when `PROTECTED_SEARCH_POSTGRES_URL` is set the server retries initialization up to `startupRetryMaxMs`.
+- **Initial indexing and older messages:** older messages are not indexed automatically on startup. Each user is enrolled on their first message search, which returns no results until the next background rebuild sweep (every `intervalMs`, up to `batchSize` users per sweep) indexes their eligible past user messages from MongoDB. Later searches return results once that rebuild finishes.
+- **Going back to Meilisearch:** set `protectedSearch.enabled: false` (or remove `protectedSearch`) and restart the API servers. Message search and `/api/search/enable` return to Meilisearch right away when `SEARCH=true`, `MEILI_HOST`, and `MEILI_MASTER_KEY` are configured. Keep `PROTECTED_SEARCH_POSTGRES_URL` set briefly while disabled so the background sweep can drain previously indexed terms from PostgreSQL, then remove the variable and database schema once empty.
 
 <OptionTable
   options={[
     [
       'enabled',
       'Boolean',
-      'Routes chat message search and search availability checks through protected search instead of legacy Meilisearch. Off by default.',
+      'Routes chat message search and search availability checks through protected search instead of legacy Meilisearch. Off by default; enable only after completing the preparation steps above.',
       'false',
     ],
     [
@@ -119,7 +141,7 @@ Replaces legacy Meilisearch message search with a per-user PostgreSQL search ind
 
 ```yaml filename="protectedSearch"
 protectedSearch:
-  enabled: true
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
   intervalMs: 15000
   batchSize: 8
   startupRetryMaxMs: 60000
