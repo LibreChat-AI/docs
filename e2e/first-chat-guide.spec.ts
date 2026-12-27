@@ -102,16 +102,19 @@ test.describe('First chat guide', () => {
     // A reader whose instance shows no Sign up needs the symptom answered, not
     // the precedence of ALLOW_EMAIL_LOGIN, ALLOW_REGISTRATION and LDAP, which
     // the authentication reference owns.
-    const noSignup = body(page).locator('p').filter({ hasText: 'If there is no Sign up' })
-    await expect(noSignup).toContainText('create your account on first sign-in')
-    await expect(noSignup).toContainText('ask whoever runs the instance')
-    await expect(noSignup.getByRole('link', { name: 'authentication settings' })).toHaveAttribute(
+    const createStep = body(page)
+      .getByRole('heading', { name: 'Create your account', level: 3 })
+      .locator('..')
+    await expect(createStep).toContainText('Sign-ups are closed')
+    await expect(createStep).toContainText('create your account on first sign-in')
+    await expect(createStep).toContainText('ask the person running the instance')
+    await expect(createStep.getByRole('link', { name: 'authentication settings' })).toHaveAttribute(
       'href',
       '/docs/configuration/authentication',
     )
 
     const callout = body(page).getByText('First Account = Admin').locator('..')
-    await expect(callout).toContainText('becomes the admin account')
+    await expect(callout).toContainText('becomes the admin')
     // OPENID_ADMIN_ROLE elevates a later account, so the page must not promise
     // that every account after the first stays a regular user.
     await expect(callout).toContainText('OPENID_ADMIN_ROLE')
@@ -164,33 +167,40 @@ test.describe('First chat guide', () => {
   }) => {
     await page.goto(FIRST_CHAT)
 
-    // user_provided is an .env.example default, not a universal one.
-    const userProvided = body(page)
-      .locator('p')
-      .filter({ hasText: 'a default only where the install starts from' })
-    await expect(userProvided).toContainText('Helm')
-    await expect(userProvided).toContainText('does not load at all')
-    // The tab renders as "Data controls" (com_ui_settings_tab_data) since the Settings redesign.
-    await expect(userProvided).toContainText('Data controls')
+    const apiKeyStep = body(page)
+      .getByRole('heading', { name: 'Give a model an API key', level: 3 })
+      .locator('..')
 
-    const serverKey = body(page).getByText('To configure a key once for everyone')
-    await expect(serverKey).toContainText('.env')
-    await expect(serverKey).toContainText('Kubernetes Secret')
-    await expect(serverKey).toContainText('Railway')
-    await expect(serverKey).toContainText('Space Secrets')
+    // user_provided is an .env.example default, not a universal one.
+    await expect(apiKeyStep).toContainText(
+      'applies only where the install starts from .env.example',
+    )
+    await expect(apiKeyStep).toContainText('Helm')
+    await expect(apiKeyStep).toContainText('does not load')
+    // The tab renders as "Data controls" (com_ui_settings_tab_data) since the Settings redesign.
+    await expect(apiKeyStep).toContainText('Data controls')
+
+    const serverKeyList = apiKeyStep.locator('ul').filter({ hasText: 'Kubernetes Secret' })
+    await expect(serverKeyList).toContainText('.env')
+    await expect(serverKeyList).toContainText('Kubernetes Secret')
+    await expect(serverKeyList).toContainText('Railway')
+    await expect(serverKeyList).toContainText('Space Secrets')
     // docker compose restart reuses the container's existing environment.
-    await expect(serverKey).toContainText('docker compose up -d')
+    await expect(serverKeyList).toContainText('docker compose up -d')
 
     // Open registration plus a shared key on a public URL is anyone's to spend.
-    const sharedKeyWarning = body(page).getByText(
+    const sharedKeyWarning = apiKeyStep.getByText(
       "A shared key on a public URL is anyone's to spend",
     )
     await expect(sharedKeyWarning).toBeVisible()
 
     // The browsing address comes from the host, not from DOMAIN_CLIENT.
-    const openStep = body(page).locator('p').filter({ hasText: 'DOMAIN_CLIENT' })
-    await expect(openStep).toContainText('the address LibreChat puts in the links it generates')
-    await expect(openStep).toContainText('the one your deployment hands you')
+    const openStep = body(page)
+      .getByRole('heading', { name: 'Open LibreChat in your browser', level: 3 })
+      .locator('..')
+    await expect(openStep).toContainText('DOMAIN_CLIENT')
+    await expect(openStep).toContainText('controls the links LibreChat generates')
+    await expect(openStep).toContainText('open the address your host provides')
   })
 
   test('@scenario:first-chat-internal-links-resolve every internal link on the guide and the landing callout resolves', async ({
