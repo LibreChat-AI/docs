@@ -373,7 +373,9 @@ export class ModelStandIn {
       )
       const matched = requestedTools
         .map((requested) => {
-          const name = offered.find((one) => one.includes(requested.name))
+          const name =
+            offered.find((one) => one === requested.name) ??
+            offered.find((one) => one.includes(requested.name))
           const resolvedArgs =
             typeof requested.args === 'function' ? requested.args(all) : requested.args
           return name ? { name, args: JSON.stringify(resolvedArgs) } : undefined
