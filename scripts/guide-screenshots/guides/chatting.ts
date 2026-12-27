@@ -190,7 +190,14 @@ async function updateNotice({ page, baseURL, shoot }: GuideContext): Promise<voi
 
 export default async function chatting(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot, startModel } = ctx
-  const allSteps = ['main', 'update-notice', 'send-message']
+  const allSteps = [
+    'main',
+    'update-notice',
+    'send-message',
+    'compare-models',
+    'mcp-url-preselect',
+    'search-results',
+  ]
   const requested = process.env.GUIDE_STEPS?.trim()
   const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
@@ -207,6 +214,117 @@ export default async function chatting(ctx: GuideContext) {
     await page.getByTestId('text-input').fill(PROMPT)
     await settle(page)
     await shoot('send-message-draft')
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'compare-models') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1000)
+
+    const picker = page.getByRole('button', { name: 'Select a model' }).first()
+    await picker.click()
+    const popover = page.locator(`[id="${await picker.getAttribute('aria-controls')}"]`)
+    await popover.getByText('GPT-4o (Everyday)', { exact: true }).first().click()
+    await page.waitForTimeout(400)
+
+    await page.getByRole('button', { name: 'Add multi-conversation', exact: true }).click()
+    await page.getByText('+ GPT-4o (Everyday)').waitFor({ timeout: 15_000 })
+    await page.waitForTimeout(300)
+
+    await picker.click()
+    const nextPopover = page.locator(`[id="${await picker.getAttribute('aria-controls')}"]`)
+    await nextPopover.getByText('GPT-4.1 (Coding)', { exact: true }).first().click()
+    await page.waitForTimeout(500)
+    await settle(page, 600)
+    await shoot('compare-models-bar')
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'mcp-url-preselect') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.goto(
+      `${baseURL}/c/new?mcp=docs_search,travel&prompt=Find+the+Lisbon+guide+and+save+a+3-day+itinerary`,
+    )
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.getByText('Docs Search', { exact: true }).first().waitFor({ timeout: 20_000 })
+    await page.getByText('Travel Tools', { exact: true }).first().waitFor({ timeout: 20_000 })
+    await settle(page, 2000)
+    await shoot('mcp-url-preselect-chips')
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'search-results') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    const raw = mongosh(mongoURI, SEED_SCRIPT, {
+      GUIDE_EMAIL: DEMO_USER.email,
+      ACTION: 'search-demo',
+    })
+    const jsonLine = raw.split('\n').find((line) => line.startsWith('SEARCH_DATA='))
+    if (!jsonLine) throw new Error(`Expected SEARCH_DATA in seed output, got: ${raw}`)
+    const data = JSON.parse(jsonLine.slice('SEARCH_DATA='.length)) as {
+      conversations: { conversationId: string; title: string; endpoint: string; model: string }[]
+      messages: Record<string, unknown>[]
+    }
+    const orderedMessages = [
+      data.messages.find((m) => m.sender === 'Claude' && String(m.text).includes('Docker image')),
+      data.messages.find((m) => m.sender === 'User' && String(m.text).includes('Docker Compose')),
+      data.messages.find(
+        (m) => m.sender === 'User' && String(m.text).includes('difference between'),
+      ),
+      data.messages.find((m) => m.sender === 'User' && String(m.text).includes('shrink a Docker')),
+      data.messages.find((m) => m.sender === 'User' && String(m.text).includes('Dockerfile')),
+      ...data.messages.filter(
+        (m) => m.sender === 'Claude' && !String(m.text).includes('Docker image'),
+      ),
+    ].filter(Boolean)
+
+    await page.route('**/api/search/enable', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: 'true' }),
+    )
+    await page.route('**/api/convos?*', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.searchParams.get('search')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            conversations: data.conversations,
+            nextCursor: null,
+          }),
+        })
+      }
+      await route.continue()
+    })
+    await page.route('**/api/messages?*', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.searchParams.get('search')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            messages: orderedMessages,
+            nextCursor: null,
+          }),
+        })
+      }
+      await route.continue()
+    })
+
+    await page.goto(`${baseURL}/c/new`)
+    const searchBox = page.getByRole('textbox', { name: 'Search messages' })
+    await searchBox.waitFor({ timeout: 30_000 })
+    await searchBox.click()
+    await searchBox.fill('docker')
+    await page.waitForURL(/\/search/, { timeout: 30_000 })
+    await page.getByText('8 results found').waitFor({ timeout: 20_000 })
+    await page.getByText('Docker Images vs Containers').first().waitFor({ timeout: 15_000 })
+    await settle(page, 800)
+    await shoot('search-results', { outputDir: 'public/images/features/search' })
     return
   }
   if (steps.length === 1 && steps[0] === 'update-notice') {

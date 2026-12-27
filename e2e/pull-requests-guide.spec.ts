@@ -52,7 +52,7 @@ test.describe('Conversation Pull Requests guide', () => {
       for (const image of await shown.all()) {
         await image.scrollIntoViewIfNeeded()
         await expect(image).toBeVisible()
-        await expect(image).toHaveAttribute('src', new RegExp(`-${colorScheme}\\.png$`))
+        await expect(image).toHaveAttribute('src', new RegExp(`-${colorScheme}\\.webp$`))
         await expect(image).toHaveAttribute('alt', /\S/)
         // A broken path renders an empty box rather than failing the page.
         await expect

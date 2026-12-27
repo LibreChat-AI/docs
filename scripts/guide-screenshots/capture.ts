@@ -37,11 +37,13 @@ import insights from './guides/insights'
 import playground from './guides/playground'
 import projects from './guides/projects'
 import prompts from './guides/prompts'
+import pullRequests from './guides/pull-requests'
 import quickStart from './guides/quick-start'
 import settings from './guides/settings'
 import sharingAndOrganizing from './guides/sharing-and-organizing'
 import skills from './guides/skills'
 import slackManual from './guides/slack-manual'
+import subagents from './guides/subagents'
 import integrations from './guides/integrations'
 import marketplace, { agentCategories, agentMarketplace } from './guides/marketplace'
 import mcp from './guides/mcp'
@@ -78,10 +80,12 @@ const GUIDES: Record<string, GuideRunner> = {
   insights,
   playground,
   projects,
+  'pull-requests': pullRequests,
   'quick-start': quickStart,
   'sharing-and-organizing': sharingAndOrganizing,
   skills,
   'slack-manual': slackManual,
+  subagents,
   voice,
 }
 
