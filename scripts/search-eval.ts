@@ -10,6 +10,7 @@
  */
 import { readFile } from 'node:fs/promises'
 import { create, load } from '@orama/orama'
+import { unpackSearchIndex, type PackedSearchIndex } from '../lib/search-index'
 import { searchRanked } from '../lib/search-ranking'
 
 const TOP_N = 3
@@ -61,10 +62,9 @@ async function main() {
     process.exit(2)
   }
 
-  const exported = (await readIndex(source)) as { type: string; data: Record<string, unknown> }
-  const raw = exported.type === 'i18n' ? exported.data.en : exported
+  const exported = (await readIndex(source)) as { data: { en: PackedSearchIndex } }
   const db = create({ schema: { _: 'string' }, language: 'english' })
-  load(db, raw as Parameters<typeof load>[1])
+  load(db, unpackSearchIndex(exported.data.en) as Parameters<typeof load>[1])
 
   let failed = 0
   for (const { query, expect } of CASES) {
