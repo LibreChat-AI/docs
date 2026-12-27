@@ -146,14 +146,16 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 
 ## The `files` guide
 
-`pnpm guide-shots files` shoots the attach menu, drag and drop, pasted text, attachment cards, a question about an image, the image viewer, the Session panel, the size limit notice, a file search upload, **Your files** in the attach menu, and the File library with its Sort menu, row actions, Move to Trash dialog and Trash. It uses the same server and model stand-in as the `chatting` guide, plus:
+`pnpm guide-shots files` shoots the attach menu, drag and drop, pasted text, attachment cards, a question about an image, the image viewer, the Session panel, the size limit notice, a file search upload, **Your files** in the attach menu, the File library with its Sort menu, row actions, Move to Trash dialog and Trash, and the **Edit area** viewer, desktop and phone editors, and **Original** / **New** comparison (`GUIDE_STEPS=edit-area` shoots only the area-edit screens). It uses the same server and model stand-in as the `chatting` guide, plus:
 
-| Setting                                     | Value                   | Why                                                                         |
-| ------------------------------------------- | ----------------------- | --------------------------------------------------------------------------- |
-| `RAG_API_URL`                               | `http://127.0.0.1:4011` | The script answers RAG API calls there, so **Upload for file search** works |
-| `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml` | A 5 MB limit, so a generated CSV triggers the size limit notice             |
+| Setting                                     | Value                       | Why                                                                         |
+| ------------------------------------------- | --------------------------- | --------------------------------------------------------------------------- |
+| `RAG_API_URL`                               | `http://127.0.0.1:4011`     | The script answers RAG API calls there, so **Upload for file search** works |
+| `IMAGE_GEN_OAI_API_KEY`                     | any placeholder (`sk-demo`) | Enables `image_edit_oai` on the demo agent                                  |
+| `IMAGE_GEN_OAI_BASEURL`                     | `http://127.0.0.1:4010/v1`  | Sends `/v1/images/edits` to the built-in stand-in                           |
+| `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml`     | A 5 MB limit, so a generated CSV triggers the size limit notice             |
 
-Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
+Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, landscape image, coastal cove original and edited images, and oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
 
 ## The `voice` guide
 

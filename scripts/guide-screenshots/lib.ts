@@ -220,9 +220,16 @@ export interface ScriptedReply {
    * Calls a tool first, when the request offers one whose name contains `name`. The answer
    * after the tool's result comes from `answers` as usual.
    */
-  toolCall?: { name: string; args: Record<string, unknown>; preface?: string }
+  toolCall?: {
+    name: string
+    args: Record<string, unknown> | ((allMessagesText: string) => Record<string, unknown>)
+    preface?: string
+  }
   /** Calls several tools in one turn, when each matching tool is offered by the request. */
-  toolCalls?: { name: string; args: Record<string, unknown> }[]
+  toolCalls?: {
+    name: string
+    args: Record<string, unknown> | ((allMessagesText: string) => Record<string, unknown>)
+  }[]
   /** Refuses the request instead of answering, as a provider that rejects it does. */
   refuse?: boolean
 }
@@ -251,6 +258,8 @@ export interface ModelStandInOptions {
   models?: string[]
   /** PNG image returned by POST /v1/images/generations (for image generation shots). */
   imagePng?: () => Promise<Buffer> | Buffer
+  /** PNG image returned by POST /v1/images/edits (for area-edit shots). */
+  imageEditPng?: () => Promise<Buffer> | Buffer
 }
 
 export class ModelStandIn {
@@ -282,6 +291,22 @@ export class ModelStandIn {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method === 'POST' && req.url?.includes('/images/edits') && this.options.imageEditPng) {
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', () => {})
+        req.once('end', resolve)
+        req.once('error', reject)
+      })
+      const png = await this.options.imageEditPng()
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          created: Math.floor(Date.now() / 1000),
+          data: [{ b64_json: png.toString('base64') }],
+        }),
+      )
+      return
+    }
     let raw = ''
     for await (const chunk of req) {
       raw += chunk
@@ -349,7 +374,9 @@ export class ModelStandIn {
       const matched = requestedTools
         .map((requested) => {
           const name = offered.find((one) => one.includes(requested.name))
-          return name ? { name, args: JSON.stringify(requested.args) } : undefined
+          const resolvedArgs =
+            typeof requested.args === 'function' ? requested.args(all) : requested.args
+          return name ? { name, args: JSON.stringify(resolvedArgs) } : undefined
         })
         .filter((one): one is { name: string; args: string } => one != null)
       if (matched.length > 0) {
