@@ -1,7 +1,7 @@
 import { docsSource } from '@/lib/source'
 import { i18n } from '@/lib/i18n'
 import { SEARCH_LANGUAGE_BY_LOCALE } from '@/lib/search-languages'
-import { pruneSearchIndex } from '@/lib/search-index'
+import { packSearchIndex } from '@/lib/search-index'
 import {
   createKoreanTokenizer,
   createPolishTokenizer,
@@ -14,13 +14,13 @@ import { createTokenizer as createJapaneseTokenizer } from '@orama/tokenizers/ja
 // Per-locale static search index.
 //
 // The whole index is built ONCE at build time (createFromSource caches the
-// server per loader) and this route emits one prerendered JSON file per locale
-// — so a reader downloads only their own language (~2 MB gzipped, one Orama DB)
-// instead of the ~14 MB / six-DB combined blob. The client points its `from` at
-// /api/search/<locale> (see components/search-dialog.tsx).
+// server per loader) and this route emits one prerendered JSON file per locale,
+// so a reader downloads only their own language. The client fetches
+// /api/search/<locale> (see lib/search-client.ts).
 //
-// The exported database is pruned to the `content` property the client searches
-// (lib/search-index.ts); the unpruned English index was ~20 MB.
+// The exported database is sent packed (lib/search-index.ts), because Vercel
+// fails a prerendered response over 20 MB and the plain export of the English
+// docs is larger than that. lib/search-index-size.test.ts guards the size.
 //
 // This replaced the dynamic `GET` that rebuilt every locale index inside the
 // serverless function on each cold start, which exceeded the function's max
@@ -47,8 +47,7 @@ export function generateStaticParams() {
 // /<locale>/docs/... URLs that immediately redirect to English (see the docs page
 // route), so localized search would surface results that bounce. Filtering keeps
 // each locale's search consistent with what actually renders under /<locale>/docs/,
-// and keeps each prerendered index under Vercel's 20 MB response body limit
-// (FALLBACK_BODY_TOO_LARGE). The default language keeps every page.
+// and keeps each prerendered index small. The default language keeps every page.
 //
 // createFromSource indexes loader.getPages() (every language, grouped by
 // page.locale) and never calls getLanguages(), so the filter has to wrap getPages().
@@ -78,7 +77,5 @@ export async function GET(_req: Request, { params }: { params: Promise<{ lang: s
   const full = (await searchServer.export()) as ExportedData
   const locale = full.type === 'i18n' ? full.data[lang] : undefined
   // Keep the i18n envelope the static client expects; emit only this locale.
-  // Drop the index structures the client never queries (see lib/search-index.ts) so the
-  // prerendered body stays well under Vercel's 20 MB limit.
-  return Response.json({ type: 'i18n', data: locale ? { [lang]: pruneSearchIndex(locale) } : {} })
+  return Response.json({ type: 'i18n', data: locale ? { [lang]: packSearchIndex(locale) } : {} })
 }
