@@ -10,7 +10,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Locator, Page } from 'playwright'
-import { DEMO_USER, mongosh } from '../lib'
+import {
+  DEMO_USER,
+  DESKTOP,
+  DEVICE_SCALE_FACTOR,
+  createShooter,
+  hideDevOverlays,
+  mongosh,
+} from '../lib'
 import type { ScriptedReply } from '../lib'
 import type { GuideContext } from './types'
 import { SEED_SCRIPT, blurActive, openSettings, selectTab } from './account'
@@ -499,6 +506,7 @@ const PRICING_ARTIFACT_HTML = `<!doctype html>
 </html>`
 
 const DEMO_FINGERPRINT = 'a7f3c91e4b2d8056f1c4e9a2b7d30854c6e1f2a9d4b8c3e7f0152a6b9c8d4e1f'
+const DEMO_PUBLIC_ARTIFACT_URL = 'https://chat.example.com/share/artifact/demo-pricing-page'
 
 async function apiPost<T>(page: Page, path: string, body: unknown): Promise<T> {
   return page.evaluate(
@@ -762,9 +770,136 @@ async function connectYourComputer({ page, baseURL, shoot }: GuideContext): Prom
   }
 }
 
+/**
+ * Artifact Library public links: the Share dialog with Anyone with the link and the When the link
+ * ends menu open (`maxDays: 90`, `defaultDays: 30`), the Share dialog after creating the link
+ * (with the public address rewritten to a demo host), and the visitor page without sign-in.
+ * Requires `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.publicLinks`
+ * (`enabled: true`, `defaultDays: 30`, `maxDays: 90`), `ALLOW_SHARED_LINKS=true`, and
+ * `interface.artifacts` (`use`, `create`, `share`, `public`).
+ */
+async function artifactPublicLinks({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  await newChat(page, baseURL)
+  const created = await apiPost<{ artifact: { artifactId: string; title: string } }>(
+    page,
+    '/api/artifacts',
+    {
+      title: 'Pricing Page',
+      kind: 'html',
+      entry: 'index.html',
+      files: [{ path: 'index.html', content: PRICING_ARTIFACT_HTML, encoding: 'utf8' }],
+    },
+  )
+  const { artifactId } = created.artifact
+
+  await page.goto(`${baseURL}/a/${artifactId}`)
+  const previewFrame = page.frameLocator('iframe').frameLocator('iframe')
+  await previewFrame.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const shareBtn = page.getByRole('button', { name: /^(Only you|Shared|All users|Share)/ }).first()
+  await shareBtn.waitFor({ timeout: 15_000 })
+  await shareBtn.click()
+
+  const dialog = page.locator('[role="dialog"][data-state="open"]').last()
+  const publicHeading = dialog.getByRole('heading', { name: 'Anyone with the link' })
+  await publicHeading.waitFor({ timeout: 15_000 })
+  const makeBtn = dialog.getByRole('button', { name: 'Make public link', exact: true })
+  await makeBtn.waitFor({ timeout: 15_000 })
+  await makeBtn.scrollIntoViewIfNeeded()
+  await page.waitForTimeout(400)
+
+  // Open the "When the link ends" menu before creating the link so Default end (30 days) and the
+  // maxDays: 90 ceiling are visible together.
+  const endMenu = dialog.getByRole('combobox', { name: 'When the link ends' })
+  await endMenu.click()
+  const listbox = page.getByRole('listbox').last()
+  await listbox.waitFor({ timeout: 10_000 })
+  await listbox.getByRole('option', { name: 'Default end (30 days)', exact: true }).waitFor()
+  await listbox.getByRole('option', { name: '90 days', exact: true }).waitFor()
+  const offered = await listbox.getByRole('option').allTextContents()
+  if (offered.some((text) => text.includes('365 days') || text.includes('No end'))) {
+    throw new Error(`Expected maxDays: 90 to hide 365 days and No end, got: ${offered.join(', ')}`)
+  }
+  await settle(page, 500)
+  await snapshot(page, 'artifact-public-link-menu')
+  await shoot('artifact-public-link-menu', { clip: [dialog, listbox], padding: 24 })
+
+  // Close the dropdown and create the real public link.
+  await page.keyboard.press('Escape')
+  await listbox.waitFor({ state: 'hidden' })
+  await makeBtn.click()
+
+  const addressInput = dialog.getByRole('textbox', { name: 'Public address' })
+  await addressInput.waitFor({ timeout: 15_000 })
+  const realPublicUrl = await addressInput.inputValue()
+  if (!/\/share\/artifact\/[A-Za-z0-9_-]{32}$/.test(realPublicUrl)) {
+    throw new Error(`Unexpected public artifact URL: ${realPublicUrl}`)
+  }
+
+  // Replace the local host and real link ID in the input so no real host name appears in the shot.
+  await addressInput.evaluate((node, demoUrl) => {
+    const input = node as HTMLInputElement
+    input.value = demoUrl
+    input.setAttribute('value', demoUrl)
+    input.setSelectionRange(0, 0)
+    input.blur()
+    window.getSelection()?.removeAllRanges()
+  }, DEMO_PUBLIC_ARTIFACT_URL)
+  await dialog.getByText(/Shows version 1/).waitFor({ timeout: 10_000 })
+  await dialog.getByRole('button', { name: 'Withdraw link', exact: true }).waitFor()
+  await dialog.getByRole('button', { name: 'Withdraw link', exact: true }).scrollIntoViewIfNeeded()
+  await blurActive(page)
+  await settle(page, 500)
+  await snapshot(page, 'artifact-public-link-active')
+  await shoot('artifact-public-link-active', { clip: dialog, padding: 24 })
+
+  // Open the real public link in a clean unauthenticated browser context to capture the visitor page.
+  const browser = page.context().browser()
+  if (!browser) {
+    throw new Error('Browser instance unavailable for visitor page screenshot')
+  }
+  const visitorContext = await browser.newContext({
+    viewport: DESKTOP,
+    deviceScaleFactor: DEVICE_SCALE_FACTOR,
+    colorScheme: 'light',
+    locale: 'en-US',
+    timezoneId: 'UTC',
+  })
+  try {
+    await visitorContext.addInitScript(hideDevOverlays)
+    const visitorPage = await visitorContext.newPage()
+    const { shoot: shootVisitor } = createShooter(visitorPage, 'code-and-artifacts')
+    await visitorPage.goto(realPublicUrl)
+    await visitorPage.getByRole('heading', { name: 'Pricing Page', exact: true }).waitFor({
+      timeout: 30_000,
+    })
+    await visitorPage
+      .getByText(/Made by a user of LibreChat\. Not checked by LibreChat\./)
+      .waitFor({
+        timeout: 15_000,
+      })
+    const visitorFrame = visitorPage.frameLocator('iframe').frameLocator('iframe')
+    await visitorFrame.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+    await settle(visitorPage, 800)
+    await snapshot(visitorPage, 'artifact-public-link-visitor')
+    await shootVisitor('artifact-public-link-visitor')
+  } finally {
+    await visitorContext.close()
+  }
+}
+
 export default async function codeAndArtifacts(ctx: GuideContext) {
   const { page, baseURL, mongoURI, startModel } = ctx
-  const allSteps = ['agent', 'run-code', 'code-blocks', 'artifacts', 'markup', 'connect-computer']
+  const allSteps = [
+    'agent',
+    'run-code',
+    'code-blocks',
+    'artifacts',
+    'markup',
+    'public-links',
+    'connect-computer',
+  ]
   const requested = process.env.GUIDE_STEPS?.trim()
   const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
@@ -791,6 +926,7 @@ export default async function codeAndArtifacts(ctx: GuideContext) {
     if (steps.includes('code-blocks')) await codeBlocks(ctx)
     if (steps.includes('artifacts')) await artifactsInChat(ctx)
     if (steps.includes('markup')) await artifactMarkupAndNotes(ctx)
+    if (steps.includes('public-links')) await artifactPublicLinks(ctx)
     if (steps.includes('connect-computer')) await connectYourComputer(ctx)
   } finally {
     rmSync(dir, { recursive: true, force: true })
