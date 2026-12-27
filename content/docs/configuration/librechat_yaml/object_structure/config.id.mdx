@@ -20,6 +20,142 @@ icon: Settings
   ]}
 />
 
+## server
+
+Mengontrol pemeriksaan kesiapan saat startup pada `/readyz` dan batas pemulihan stream untuk proses API. Dibaca dari `librechat.yaml` hanya saat startup.
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Saat Redis diaktifkan, `/readyz` tetap `503` hingga semua klien Redis terhubung (termasuk setiap node primer dalam Redis Cluster). Atur ke `false` untuk berhenti membatasi `/readyz` berdasarkan Redis.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      'Menjaga `/readyz` tetap pada `503` hingga penemuan OpenID Connect dan pendaftaran strategi selesai. Diabaikan dengan peringatan ketika login OpenID dinonaktifkan atau tidak dikonfigurasi.',
+      'false',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Jumlah maksimum pembacaan konfirmasi saat job generasi berubah selama pemulihan runtime stream sebelum rekonsiliasi dibatalkan (1 hingga 32). Naikkan hanya jika penggantian job yang cepat memicu pembatalan prematur.',
+      '8',
+    ],
+  ]}
+/>
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Menggantikan pencarian pesan Meilisearch lama dengan indeks pencarian PostgreSQL per pengguna yang menerapkan filter konten aktif sebelum mengindeks pesan pengguna. Membaca hanya dari `librechat.yaml`.
+
+Hanya pesan pengguna yang diindeks; balasan asisten dihilangkan dan pencarian percakapan di sidebar tidak berubah. Fitur ini memerlukan [isolasi tenant](/docs/configuration/dotenv#trusted-tenant-header) (permintaan tanpa ID tenant akan mengembalikan `503`) dan kebijakan `filters.messages.pii` yang diterapkan (`block` atau `redact` yang mencakup `text`; kebijakan yang hanya `audit` dan retensi sementara yang dipaksakan tidak diindeks).
+
+### Persiapan (wajib sebelum mengaktifkan) [#preparation-required-before-enabling]
+
+Belum ada perintah setup atau migrasi otomatis untuk pencarian yang dilindungi, dan server API tidak menjalankan DDL. Siapkan database terlebih dahulu, atau pencarian pesan akan berhenti berfungsi saat Anda mengatur `enabled: true`:
+
+1. **Membuat database dan login runtime** pada PostgreSQL 16 (versi yang diuji dalam CI LibreChat; tidak diperlukan ekstensi PostgreSQL tambahan). Buat role login khusus bernama `librechat_search_runtime` tanpa atribut yang ditinggikan (`NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB`, `NOREPLICATION`), tanpa keanggotaan role, dan tanpa hak istimewa `CREATE` pada database maupun pada skema `librechat_protected_search`. Role ini tidak boleh memiliki tabel.
+2. **Terapkan dua file SQL dari rilis LibreChat secara berurutan** sebagai pemilik provisioning terpisah (bukan `librechat_search_runtime`) pada database target:
+   1. `packages/data-schemas/src/postgres/search.sql` (creates the `librechat_protected_search` schema, the `documents` table, indexes, and forced row-level security).
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` (membuat tabel `owners` dan memberikan hak akses `USAGE` pada skema kepada `librechat_search_runtime`, `SELECT`/`INSERT`/`DELETE` pada `documents`, serta `SELECT`/`INSERT`/`UPDATE` pada `owners`). Jangan menambahkan hak akses tabel tambahan seperti `UPDATE` pada `documents` atau `DELETE` pada `owners`, karena verifikasi startup akan menolak penyimpanan tersebut.
+3. **Atur [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** pada server API agar terhubung sebagai `librechat_search_runtime`, misalnya:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Perilaku runtime dan rollback [#runtime-behavior-and-rollback]
+
+- **Pengaturan database hilang atau tidak valid:** dengan `enabled: true`, LibreChat tidak akan beralih ke Meilisearch. `/api/search/enable` mengembalikan `false` (menyembunyikan pencarian pesan di UI), permintaan pencarian pesan langsung mengembalikan HTTP `503`, dan ketika `PROTECTED_SEARCH_POSTGRES_URL` diatur, server terus mencoba ulang inisialisasi dengan exponential backoff yang dibatasi oleh `startupRetryMaxMs`.
+- **Pengindeksan awal dan pesan lama:** pesan lama tidak diindeks secara otomatis saat startup. Setiap pengguna didaftarkan pada pencarian pesan pertamanya, yang tidak menghasilkan hasil apa pun hingga sweep rebuild latar belakang berikutnya (setiap `intervalMs`, hingga `batchSize` pengguna per sweep) mengindeks pesan pengguna lama yang memenuhi syarat dari MongoDB. Pencarian berikutnya akan menghasilkan hasil setelah rebuild tersebut selesai.
+- **Kembali ke Meilisearch:** atur `protectedSearch.enabled: false` (atau hapus `protectedSearch`) lalu mulai ulang server API. Pencarian pesan dan `/api/search/enable` akan kembali menggunakan Meilisearch secara langsung ketika `SEARCH=true`, `MEILI_HOST`, dan `MEILI_MASTER_KEY` telah dikonfigurasi. Biarkan `PROTECTED_SEARCH_POSTGRES_URL` tetap diatur untuk sementara selama fitur ini dinonaktifkan, agar proses latar belakang (background sweep) dapat mengosongkan istilah yang sebelumnya telah diindeks di PostgreSQL. Setelah kosong, hapus variabel tersebut beserta skema database-nya.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Merutekan pencarian pesan obrolan dan pemeriksaan ketersediaan pencarian melalui pencarian terlindungi, bukan Meilisearch lama. Nonaktif secara default; aktifkan hanya setelah menyelesaikan langkah persiapan di atas.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Milidetik antara setiap siklus pembangunan ulang indeks latar belakang per replika (1000 hingga 3600000).',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Jumlah pengguna maksimum yang diklaim untuk pembangunan ulang indeks dalam satu putaran (1 hingga 100).',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'Waktu tunda backoff maksimum dalam milidetik saat mencoba ulang inisialisasi PostgreSQL setelah kegagalan startup (1000 hingga 3600000).',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Jumlah maksimum koneksi PostgreSQL terbuka dalam pool pencarian yang dilindungi (1 hingga 100).',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Jumlah maksimum pemanggil yang menunggu koneksi dari pool sebelum permintaan gagal (1 hingga 1000).',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Milidetik untuk menunggu koneksi dari pool (1 hingga 2147483647).',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Milidetik sebelum kueri pencarian kehabisan waktu (1 hingga 2147483647).',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Milidetik koneksi idle tetap terbuka di pool sebelum ditutup (1 hingga 2147483647).',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
 
 <OptionTable
@@ -351,6 +487,21 @@ Lihat: [Struktur Objek Filter Konten](/docs/configuration/librechat_yaml/object_
 />
 
 Lihat: [Legacy messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter)
+
+## outputProtection
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Memeriksa prosa asisten yang di-stream atau teks alat kalkulator selama proses interaktif dan memblokir keluaran yang cocok. Hanya YAML milik deployment.',
+      '',
+    ],
+  ]}
+/>
+
+Lihat: [Perlindungan Output](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection)
 
 ## fileListLimit
 
@@ -1149,6 +1300,18 @@ lihat: [Struktur Objek Konfigurasi File](/docs/configuration/librechat_yaml/obje
       'Mengonfigurasi batas penerimaan API-key-principal untuk permintaan acara Agen yang terautentikasi.',
       '',
     ],
+    [
+      'agentRuns',
+      'Object',
+      'Membatasi eksekusi yang dimulai melalui Agents API (`/api/agents/v1/chat/completions` dan `/responses`), per pengguna, per kunci API, dan secara bersamaan yang sedang berjalan.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Membatasi permintaan per pengguna untuk menyelesaikan grup prompt (`GET /prompts/groups/:groupId/resolve`).',
+      '',
+    ],
     ['stt', 'Object', 'Mengonfigurasi batas laju secara khusus untuk permintaan speech-to-text (stt)', ''],
     ['tts', 'Object', 'Mengonfigurasi batas laju secara khusus untuk permintaan text-to-speech (tts)', ''],
     [
@@ -1172,7 +1335,7 @@ lihat: [Struktur Objek Konfigurasi File](/docs/configuration/librechat_yaml/obje
   ]}
 />
 
-**Precedence:** saat startup, LibreChat menulis setiap nilai yang ditetapkan di bawah `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `emailChange`, dan `emailChangeConfirm` ke dalam variabel lingkungan yang cocok (awalan `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `EMAIL_CHANGE`, dan `EMAIL_CHANGE_CONFIRM`, dengan akhiran `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX`, dan `_USER_WINDOW`). Oleh karena itu, nilai YAML akan menimpa variabel lingkungan, dan kunci yang Anda lewatkan akan tetap menggunakan nilai lingkungan atau nilai bawaan. `twoFactorManagement` dan `mcpApps` tidak memiliki padanan variabel lingkungan.
+**Prioritas:** saat startup, LibreChat menulis setiap nilai yang diatur di bawah `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `promptResolve`, `emailChange`, dan `emailChangeConfirm` ke variabel lingkungan yang sesuai (awalan `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `PROMPT_RESOLVE`, `EMAIL_CHANGE`, dan `EMAIL_CHANGE_CONFIRM`, dengan sufiks `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX`, dan `_USER_WINDOW`). Nilai di bawah `agentRuns` ditulis ke `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX`, dan `AGENT_RUN_CONCURRENT_LEASE`. Dengan demikian, nilai YAML akan menimpa variabel lingkungan, dan kunci yang tidak Anda isi akan tetap menggunakan nilai lingkungan atau nilai default bawaan. `twoFactorManagement` dan `mcpApps` tidak memiliki padanan variabel lingkungan.
 
 **twoFactorManagement Subkeys:**
 
@@ -1333,6 +1496,28 @@ Bucket admission ini terpisah dari batas eksekusi pesan normal. Worker yang taha
 
 Endpoint konfirmasi tidak diautentikasi, sehingga dibatasi oleh alamat sumber serta akun yang disebutkan dalam tautan tersebut. Lihat [Email Address Change](/docs/configuration/authentication/email#email-address-change).
 
+**Subkunci agentRuns:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Jumlah maksimum eksekusi Agents API yang dapat dimulai oleh satu pengguna per jendela waktu di seluruh API key miliknya. Bilangan bulat positif. Jika tidak diatur, akan menggunakan `AGENT_RUN_USER_MAX`.', '40'],
+    ['userWindowInMinutes', 'Number', 'Panjang jendela dalam menit untuk `userMax`. Berupa angka positif (menit pecahan diterima). Akan kembali ke `AGENT_RUN_USER_WINDOW`.', '1'],
+    ['keyMax', 'Integer', 'Jumlah maksimum run Agents API yang dapat dimulai oleh satu API key dalam satu jendela waktu. Bilangan bulat positif. Jika tidak diatur, akan menggunakan `AGENT_RUN_KEY_MAX`.', '40'],
+    ['keyWindowInMinutes', 'Number', 'Panjang jendela dalam menit untuk `keyMax`. Berupa angka positif (menit pecahan diterima). Jika tidak diatur, akan menggunakan `AGENT_RUN_KEY_WINDOW`.', '1'],
+    ['concurrentMax', 'Integer', 'Jumlah maksimum proses berjalan Agents API yang dapat dimiliki satu pengguna secara bersamaan di seluruh replika. Bilangan bulat positif. Jika tidak diatur, akan menggunakan `AGENT_RUN_CONCURRENT_MAX`.', '10'],
+    ['concurrentLeaseInSeconds', 'Integer', 'Detik sebuah slot konkurensi yang sedang berjalan tetap dipesan tanpa pembaruan, sehingga membatasi berapa lama sebuah replika yang crash menahan slot tersebut (minimum 30). Akan kembali ke `AGENT_RUN_CONCURRENT_LEASE`.', '300'],
+  ]}
+/>
+
+**Subkunci promptResolve:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Jumlah maksimum permintaan resolve prompt-group per pengguna dalam satu jendela waktu. Bilangan bulat positif. Jika tidak diatur, akan menggunakan `PROMPT_RESOLVE_USER_MAX`.', '60'],
+    ['userWindowInMinutes', 'Number', 'Panjang jendela dalam menit untuk `userMax`. Berupa bilangan positif (menit pecahan diterima). Jika tidak diisi, akan menggunakan nilai dari `PROMPT_RESOLVE_USER_WINDOW`.', '1'],
+  ]}
+/>
+
     - **Contoh**:
     ```yaml filename="rateLimits"
     rateLimits:
@@ -1340,6 +1525,16 @@ Endpoint konfirmasi tidak diautentikasi, sehingga dibatasi oleh alamat sumber se
         requestsPerFiveMinutes: 7
       agentEvents:
         userMax: 40
+        userWindowInMinutes: 1
+      agentRuns:
+        userMax: 40
+        userWindowInMinutes: 1
+        keyMax: 40
+        keyWindowInMinutes: 1
+        concurrentMax: 10
+        concurrentLeaseInSeconds: 300
+      promptResolve:
+        userMax: 60
         userWindowInMinutes: 1
       fileUploads:
         ipMax: 100
@@ -2340,6 +2535,7 @@ Membatasi keluaran dan argumen pemanggilan alat yang dikirim saat sebuah percaka
     ['enabled', 'Boolean', 'Mengaktifkan pratinjau terbatas untuk panggilan alat yang telah selesai.', 'true'],
     ['outputChars', 'Integer', 'Karakter dari setiap output pemanggilan alat disimpan, separuh dari awal dan separuh dari akhir (256 hingga 1000000).', '512'],
     ['argsChars', 'Integer', 'Jumlah karakter dari setiap argumen pemanggilan alat yang diserialisasi yang disimpan (256 hingga 1000000).', '512'],
+    ['attachmentWorkLimit', 'Integer', 'Jumlah maksimum node transkrip dan pencarian scope unik yang diproses per pesan saat membangun pratinjau lampiran tool-call (1 hingga 1000000). Setelah habis, tool call yang tersisa tetap mempertahankan transkrip lengkapnya.', '100000'],
   ]}
 />
 
@@ -2348,6 +2544,7 @@ toolCallPreviews:
   enabled: true
   outputChars: 512
   argsChars: 512
+  attachmentWorkLimit: 100000
 ```
 
 ## meiliRetention
@@ -2465,6 +2662,7 @@ Batas atas jumlah pencarian independen yang dijalankan secara bersamaan dalam sa
     ['skillNameLookups', 'Integer', 'Resolusi nama skill spesifikasi model', '8'],
     ['skillFileInspections', 'Integer', 'Pemeriksaan file skill bawaan sebelum sebuah skill diprime.', '4'],
     ['resumeAgentLoads', 'Integer', 'Agen membaca saat membangun snapshot resume dari sebuah run yang dijeda.', '4'],
+    ['codeOutputDownloads', 'Integer', 'File output Code Interpreter yang dihasilkan diunduh secara bersamaan sebelum mengembalikan hasil alat ke model.', '4'],
   ]}
 />
 
@@ -2576,6 +2774,16 @@ Aksi ini hanya ditawarkan kepada pengguna yang memiliki izin untuk menggunakan a
 
 ```yaml filename="sessionHandoff"
 sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+Jumlah hari LibreChat menyimpan tanda terima serah terima sesi agar pemilik dapat memeriksa hasil yang tercatat setelah memuat ulang obrolan. Menerima bilangan bulat dari `1` hingga `365`. Dibaca hanya dari `librechat.yaml`.
+
+**Default:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
 ```
 
 ## skillDeletion

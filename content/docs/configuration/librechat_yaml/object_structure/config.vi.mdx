@@ -20,6 +20,142 @@ icon: Settings
   ]}
 />
 
+## server
+
+Kiểm soát các kiểm tra sẵn sàng khi khởi động tại `/readyz` và giới hạn khôi phục luồng dữ liệu cho tiến trình API. Chỉ đọc từ `librechat.yaml` khi khởi động.
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Khi Redis được bật, `/readyz` sẽ giữ trạng thái `503` cho đến khi tất cả các client Redis đã kết nối (bao gồm mọi node primary trong Redis Cluster). Đặt thành `false` để ngừng phụ thuộc `/readyz` vào Redis.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      'Giữ `/readyz` ở `503` cho đến khi quá trình khám phá OpenID Connect và đăng ký chiến lược hoàn tất. Bị bỏ qua và hiển thị cảnh báo khi đăng nhập OpenID bị tắt hoặc chưa được cấu hình.',
+      'false',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Số lần xác nhận đọc tối đa khi một tác vụ tạo nội dung thay đổi trong quá trình khôi phục luồng, trước khi từ bỏ việc đối chiếu (1 đến 32). Chỉ tăng giá trị này nếu việc thay thế tác vụ diễn ra nhanh liên tục gây ra các lần hủy sớm.',
+      '8',
+    ],
+  ]}
+/>
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Thay thế tính năng tìm kiếm tin nhắn Meilisearch cũ bằng một chỉ mục tìm kiếm PostgreSQL riêng cho từng người dùng, áp dụng các bộ lọc nội dung đang hoạt động trước khi lập chỉ mục tin nhắn của người dùng. Chỉ đọc từ `librechat.yaml`.
+
+Chỉ tin nhắn của người dùng được lập chỉ mục; phản hồi của trợ lý bị bỏ qua và tính năng tìm kiếm cuộc trò chuyện trên thanh bên không thay đổi. Điều này yêu cầu [cô lập tenant](/docs/configuration/dotenv#trusted-tenant-header) (các yêu cầu không có ID tenant sẽ trả về `503`) và chính sách `filters.messages.pii` có hiệu lực (`block` hoặc `redact` áp dụng cho `text`; các chính sách chỉ `audit` và việc lưu giữ tạm thời bắt buộc sẽ không được lập chỉ mục).
+
+### Chuẩn bị (bắt buộc trước khi bật) [#preparation-required-before-enabling]
+
+Hiện chưa có lệnh thiết lập hoặc cơ chế di chuyển tự động cho tìm kiếm được bảo vệ, và máy chủ API không chạy DDL. Hãy chuẩn bị cơ sở dữ liệu trước, nếu không tính năng tìm kiếm tin nhắn sẽ ngừng hoạt động khi bạn đặt `enabled: true`:
+
+1. **Tạo cơ sở dữ liệu và tài khoản đăng nhập runtime** trên PostgreSQL 16 (phiên bản được kiểm thử trong CI của LibreChat; không yêu cầu thêm extension nào của PostgreSQL). Tạo một role đăng nhập chuyên dụng tên `librechat_search_runtime` không có thuộc tính nâng cao (`NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB`, `NOREPLICATION`), không thuộc role nào, và không có quyền `CREATE` trên cơ sở dữ liệu hay schema `librechat_protected_search`. Role này không được sở hữu các bảng.
+2. **Áp dụng hai tệp SQL từ bản phát hành LibreChat theo đúng thứ tự** với tư cách là một chủ thể cấp phát riêng biệt (không phải `librechat_search_runtime`) trên cơ sở dữ liệu đích:
+   1. `packages/data-schemas/src/postgres/search.sql` (tạo schema `librechat_protected_search`, bảng `documents`, các chỉ mục và row-level security được bắt buộc áp dụng).
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` (tạo bảng `owners` và cấp cho schema `librechat_search_runtime` quyền `USAGE`, `SELECT`/`INSERT`/`DELETE` trên `documents`, và `SELECT`/`INSERT`/`UPDATE` trên `owners`). Không thêm các quyền bảng bổ sung như `UPDATE` trên `documents` hoặc `DELETE` trên `owners`, nếu không quá trình xác minh khi khởi động sẽ từ chối bộ lưu trữ.
+3. **Đặt [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** trên API server để kết nối với tư cách `librechat_search_runtime`, ví dụ:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Hành vi lúc chạy và khôi phục [#runtime-behavior-and-rollback]
+
+- **Thiếu hoặc cấu hình cơ sở dữ liệu không hợp lệ:** khi `enabled: true`, LibreChat sẽ không chuyển sang Meilisearch. `/api/search/enable` trả về `false` (ẩn tính năng tìm kiếm tin nhắn trong giao diện), các yêu cầu tìm kiếm tin nhắn trực tiếp trả về HTTP `503`, và khi `PROTECTED_SEARCH_POSTGRES_URL` được thiết lập, máy chủ sẽ tiếp tục thử khởi tạo lại với cơ chế lùi thời gian theo cấp số nhân, có giới hạn bởi `startupRetryMaxMs`.
+- **Lập chỉ mục ban đầu và tin nhắn cũ:** các tin nhắn cũ không được lập chỉ mục tự động khi khởi động. Mỗi người dùng được đăng ký vào danh sách lập chỉ mục ở lần tìm kiếm tin nhắn đầu tiên, và lần tìm kiếm đó sẽ không trả về kết quả nào cho đến khi đợt quét xây dựng lại nền tiếp theo (chạy mỗi `intervalMs`, xử lý tối đa `batchSize` người dùng mỗi đợt) lập chỉ mục các tin nhắn người dùng cũ đủ điều kiện của họ từ MongoDB. Các lần tìm kiếm sau đó sẽ trả về kết quả khi quá trình xây dựng lại này hoàn tất.
+- **Quay lại Meilisearch:** đặt `protectedSearch.enabled: false` (hoặc xóa `protectedSearch`) và khởi động lại các máy chủ API. Tìm kiếm tin nhắn và `/api/search/enable` sẽ quay lại Meilisearch ngay lập tức khi `SEARCH=true`, `MEILI_HOST` và `MEILI_MASTER_KEY` đã được cấu hình. Tạm thời giữ `PROTECTED_SEARCH_POSTGRES_URL` trong khi tính năng bị tắt để tiến trình quét nền có thể dọn các từ khóa đã được lập chỉ mục trước đó khỏi PostgreSQL, sau đó xóa biến này và schema cơ sở dữ liệu khi không còn dữ liệu.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Định tuyến tìm kiếm tin nhắn trò chuyện và kiểm tra khả năng tìm kiếm qua tìm kiếm được bảo vệ thay vì Meilisearch cũ. Mặc định tắt; chỉ bật sau khi hoàn thành các bước chuẩn bị ở trên.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Mili giây giữa các lần quét xây dựng lại chỉ mục nền trên mỗi bản sao (từ 1000 đến 3600000).',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Số người dùng tối đa được xử lý khi xây dựng lại chỉ mục trong một lượt (từ 1 đến 100).',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'Thời gian chờ backoff tối đa tính bằng mili giây khi thử lại khởi tạo PostgreSQL sau lỗi khởi động (1000 đến 3600000).',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Số kết nối PostgreSQL mở tối đa trong pool tìm kiếm được bảo vệ (từ 1 đến 100).',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Số lượng tối đa người gọi đang chờ kết nối từ pool trước khi yêu cầu thất bại (từ 1 đến 1000).',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Thời gian chờ kết nối từ pool (tính bằng mili giây, từ 1 đến 2147483647).',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Số mili giây trước khi truy vấn tìm kiếm hết thời gian chờ (từ 1 đến 2147483647).',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Số mili giây một kết nối nhàn rỗi được giữ mở trong pool trước khi đóng (từ 1 đến 2147483647).',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
 
 <OptionTable
@@ -351,6 +487,21 @@ Xem: [Cấu trúc đối tượng bộ lọc nội dung](/docs/configuration/lib
 />
 
 Xem: [Legacy messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter)
+
+## outputProtection
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Kiểm tra văn bản trả lời của trợ lý hoặc văn bản công cụ máy tính được truyền trực tuyến trong quá trình chạy tương tác và chặn đầu ra khớp với các mẫu đã định. Chỉ dành cho YAML do đơn vị triển khai sở hữu.',
+      '',
+    ],
+  ]}
+/>
+
+See: [Bảo vệ đầu ra](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection)
 
 ## fileListLimit
 
@@ -1149,6 +1300,18 @@ xem: [Cấu trúc đối tượng cấu hình tệp](/docs/configuration/librech
       'Cấu hình giới hạn tiếp nhận API-key-principal cho các yêu cầu sự kiện Agent đã xác thực.',
       '',
     ],
+    [
+      'agentRuns',
+      'Object',
+      'Giới hạn số lần chạy được khởi tạo thông qua Agents API (`/api/agents/v1/chat/completions` và `/responses`), theo từng người dùng, theo từng API key và số lượng yêu cầu đang xử lý đồng thời.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Giới hạn số yêu cầu của mỗi người dùng để phân giải nhóm prompt (`GET /prompts/groups/:groupId/resolve`).',
+      '',
+    ],
     ['stt', 'Object', 'Cấu hình giới hạn tốc độ cụ thể cho các yêu cầu chuyển đổi giọng nói thành văn bản (stt)', ''],
     ['tts', 'Object', 'Cấu hình giới hạn tốc độ cụ thể cho các yêu cầu chuyển văn bản thành giọng nói (tts)', ''],
     [
@@ -1172,7 +1335,7 @@ xem: [Cấu trúc đối tượng cấu hình tệp](/docs/configuration/librech
   ]}
 />
 
-**Quyền ưu tiên:** khi khởi động, LibreChat ghi từng giá trị được thiết lập trong `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `emailChange`, và `emailChangeConfirm` vào biến môi trường tương ứng (các tiền tố `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `EMAIL_CHANGE`, và `EMAIL_CHANGE_CONFIRM`, với các hậu tố `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX`, và `_USER_WINDOW`). Do đó, một giá trị YAML sẽ ghi đè lên biến môi trường, và một khóa bạn bỏ trống sẽ giữ nguyên giá trị môi trường hoặc giá trị mặc định tích hợp sẵn. `twoFactorManagement` và `mcpApps` không có các biến môi trường tương đương.
+**Thứ tự ưu tiên:** khi khởi động, LibreChat ghi mỗi giá trị được đặt trong `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `promptResolve`, `emailChange` và `emailChangeConfirm` vào biến môi trường tương ứng (với tiền tố `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `PROMPT_RESOLVE`, `EMAIL_CHANGE` và `EMAIL_CHANGE_CONFIRM`, và hậu tố `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` và `_USER_WINDOW`). Các giá trị trong `agentRuns` được ghi vào `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX` và `AGENT_RUN_CONCURRENT_LEASE`. Do đó, giá trị trong YAML sẽ ghi đè biến môi trường, còn khóa nào bạn bỏ qua sẽ giữ nguyên giá trị từ biến môi trường hoặc giá trị mặc định tích hợp sẵn. `twoFactorManagement` và `mcpApps` không có biến môi trường tương đương.
 
 **twoFactorManagement Subkeys:**
 
@@ -1333,6 +1496,28 @@ Nhóm (bucket) tiếp nhận này tách biệt với các giới hạn thực th
 
 Endpoint xác nhận không được xác thực, vì vậy nó bị giới hạn bởi địa chỉ nguồn cũng như tài khoản mà liên kết đó chỉ định. Xem [Thay đổi địa chỉ email](/docs/configuration/authentication/email#email-address-change).
 
+**agentRuns Subkeys:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Số lần chạy Agents API tối đa mà một người dùng có thể bắt đầu trong mỗi khoảng thời gian, tính trên tất cả các API key của người đó. Giá trị là số nguyên dương. Nếu không được đặt, hệ thống sẽ dùng `AGENT_RUN_USER_MAX`.', '40'],
+    ['userWindowInMinutes', 'Number', 'Độ dài cửa sổ tính bằng phút cho `userMax`. Là số dương (chấp nhận số phút thập phân). Sẽ dùng `AGENT_RUN_USER_WINDOW` nếu không được đặt.', '1'],
+    ['keyMax', 'Integer', 'Số lần chạy Agents API tối đa mà một API key có thể khởi tạo trong mỗi cửa sổ thời gian. Số nguyên dương. Mặc định sử dụng `AGENT_RUN_KEY_MAX`.', '40'],
+    ['keyWindowInMinutes', 'Number', 'Độ dài cửa sổ tính bằng phút cho `keyMax`. Là số dương (chấp nhận số phút thập phân). Mặc định dùng `AGENT_RUN_KEY_WINDOW`.', '1'],
+    ['concurrentMax', 'Integer', 'Số lần chạy Agents API tối đa mà một người dùng có thể thực hiện đồng thời trên tất cả các replica. Số nguyên dương. Nếu không được đặt, sẽ dùng giá trị của `AGENT_RUN_CONCURRENT_MAX`.', '10'],
+    ['concurrentLeaseInSeconds', 'Integer', 'Số giây một slot đồng thời đang xử lý được giữ chỗ mà không cần gia hạn, giới hạn thời gian một replica bị lỗi giữ slot (tối thiểu 30). Nếu không được đặt, sẽ dùng `AGENT_RUN_CONCURRENT_LEASE`.', '300'],
+  ]}
+/>
+
+**promptResolve Subkeys:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Số lượt yêu cầu phân giải nhóm prompt tối đa cho mỗi người dùng trong một khoảng thời gian. Số nguyên dương. Nếu không được đặt, sẽ dùng `PROMPT_RESOLVE_USER_MAX`.', '60'],
+    ['userWindowInMinutes', 'Number', 'Độ dài cửa sổ thời gian tính bằng phút cho `userMax`. Giá trị là số dương (chấp nhận số phút thập phân). Nếu không được đặt, sẽ dùng `PROMPT_RESOLVE_USER_WINDOW`.', '1'],
+  ]}
+/>
+
     - **Ví dụ**:
     ```yaml filename="rateLimits"
     rateLimits:
@@ -1340,6 +1525,16 @@ Endpoint xác nhận không được xác thực, vì vậy nó bị giới hạ
         requestsPerFiveMinutes: 7
       agentEvents:
         userMax: 40
+        userWindowInMinutes: 1
+      agentRuns:
+        userMax: 40
+        userWindowInMinutes: 1
+        keyMax: 40
+        keyWindowInMinutes: 1
+        concurrentMax: 10
+        concurrentLeaseInSeconds: 300
+      promptResolve:
+        userMax: 60
         userWindowInMinutes: 1
       fileUploads:
         ipMax: 100
@@ -2340,6 +2535,7 @@ Giới hạn nội dung đầu ra và đối số của lệnh gọi công cụ 
     ['enabled', 'Boolean', 'Cho phép xem trước giới hạn các lệnh gọi công cụ đã hoàn tất.', 'true'],
     ['outputChars', 'Integer', 'Ký tự của mỗi đầu ra lệnh gọi công cụ được giữ lại, một nửa từ đầu và một nửa từ cuối (256 đến 1000000).', '512'],
     ['argsChars', 'Integer', 'Số ký tự của mỗi đối số lệnh gọi công cụ được serialize được giữ lại (từ 256 đến 1000000).', '512'],
+    ['attachmentWorkLimit', 'Integer', 'Số nút transcript tối đa và số lượt tra cứu phạm vi duy nhất được xử lý mỗi tin nhắn khi tạo bản xem trước tệp đính kèm lệnh gọi công cụ (từ 1 đến 1000000). Khi đã dùng hết, các lệnh gọi công cụ còn lại sẽ giữ nguyên toàn bộ transcript.', '100000'],
   ]}
 />
 
@@ -2348,6 +2544,7 @@ toolCallPreviews:
   enabled: true
   outputChars: 512
   argsChars: 512
+  attachmentWorkLimit: 100000
 ```
 
 ## meiliRetention
@@ -2465,6 +2662,7 @@ Giới hạn trên cho số lượt tra cứu độc lập mà một yêu cầu 
     ['skillNameLookups', 'Integer', 'Phân giải tên kỹ năng trong Model Specs', '8'],
     ['skillFileInspections', 'Integer', 'Kiểm tra tệp kỹ năng đi kèm trước khi kỹ năng được khởi tạo.', '4'],
     ['resumeAgentLoads', 'Integer', 'Agent đọc trong khi xây dựng bản chụp trạng thái (snapshot) sơ yếu lý lịch của một lần chạy đang tạm dừng.', '4'],
+    ['codeOutputDownloads', 'Integer', 'Các tệp đầu ra do Code Interpreter tạo ra được tải xuống đồng thời trước khi trả kết quả công cụ về cho mô hình.', '4'],
   ]}
 />
 
@@ -2576,6 +2774,16 @@ Hành động này chỉ được cung cấp cho người dùng có quyền sử
 
 ```yaml filename="sessionHandoff"
 sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+Số ngày LibreChat lưu biên nhận bàn giao phiên để chủ sở hữu có thể kiểm tra kết quả đã ghi sau khi tải lại cuộc trò chuyện. Chấp nhận một số nguyên từ `1` đến `365`. Chỉ đọc từ `librechat.yaml`.
+
+**Mặc định:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
 ```
 
 ## skillDeletion

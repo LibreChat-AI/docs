@@ -20,6 +20,142 @@ icon: Settings
   ]}
 />
 
+## server
+
+Contrôle les vérifications de disponibilité au démarrage sur `/readyz` et les limites de récupération des flux pour le processus API. Lu depuis `librechat.yaml` uniquement au démarrage.
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Lorsque Redis est activé, maintient `/readyz` à `503` jusqu\'à ce que tous les clients Redis soient connectés (y compris chaque nœud primaire d\'un Redis Cluster). Définissez à `false` pour ne plus conditionner `/readyz` à Redis.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      'Maintient `/readyz` à `503` jusqu\'à ce que la découverte OpenID Connect et l\'enregistrement de la stratégie soient terminés. Ignoré avec un avertissement lorsque la connexion OpenID est désactivée ou non configurée.',
+      'false',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Nombre maximal de relectures de confirmation lorsqu\'une tâche de génération change pendant la récupération d\'exécution du flux, avant d\'abandonner la réconciliation (1 à 32). N\'augmentez cette valeur que si un remplacement rapide des tâches provoque des interruptions prématurées.',
+      '8',
+    ],
+  ]}
+/>
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Remplace la recherche de messages Meilisearch héritée par un index de recherche PostgreSQL propre à chaque utilisateur, qui applique les filtres de contenu actifs avant d'indexer les messages utilisateur. Lit uniquement depuis `librechat.yaml`.
+
+Seuls les messages de l'utilisateur sont indexés ; les réponses de l'assistant sont omises, et la recherche de conversations dans la barre latérale reste inchangée. Cela nécessite une [isolation des locataires](/docs/configuration/dotenv#trusted-tenant-header) (les requêtes sans identifiant de locataire renvoient `503`) ainsi qu'une politique `filters.messages.pii` active (`block` ou `redact` couvrant `text` ; les politiques de type `audit` uniquement et la conservation temporaire forcée ne sont pas indexées).
+
+### Préparation (obligatoire avant l'activation) [#preparation-required-before-enabling]
+
+Il n'existe pas encore de commande de configuration ni de migration automatique pour la recherche protégée, et le serveur API n'exécute aucun DDL. Préparez d'abord la base de données, sans quoi la recherche de messages cessera de fonctionner dès que vous définirez `enabled: true` :
+
+1. **Créer la base de données et le rôle de connexion d'exécution** sur PostgreSQL 16 (la version testée dans l'intégration continue de LibreChat ; aucune extension PostgreSQL supplémentaire n'est requise). Créez un rôle de connexion dédié nommé `librechat_search_runtime`, sans attributs élevés (`NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB`, `NOREPLICATION`), sans appartenance à d'autres rôles, et sans privilège `CREATE` sur la base de données ni sur le schéma `librechat_protected_search`. Il ne doit pas être propriétaire des tables.
+2. **Appliquez les deux fichiers SQL de la version LibreChat dans l'ordre** en tant que propriétaire de provisionnement distinct (et non `librechat_search_runtime`) sur la base de données cible :
+   1. `packages/data-schemas/src/postgres/search.sql` (crée le schéma `librechat_protected_search`, la table `documents`, les index et la sécurité au niveau des lignes (row-level security) forcée).
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` (crée la table `owners` et accorde au schéma `librechat_search_runtime` le privilège `USAGE`, `SELECT`/`INSERT`/`DELETE` sur `documents`, ainsi que `SELECT`/`INSERT`/`UPDATE` sur `owners`). N'ajoutez pas de privilèges de table supplémentaires, tels que `UPDATE` sur `documents` ou `DELETE` sur `owners`, sans quoi la vérification de démarrage rejettera le stockage.
+3. **Définissez [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** sur le serveur API pour vous connecter en tant que `librechat_search_runtime`, par exemple :
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Comportement d'exécution et restauration [#runtime-behavior-and-rollback]
+
+- **Configuration de base de données absente ou invalide :** avec `enabled: true`, LibreChat ne revient pas à Meilisearch. `/api/search/enable` renvoie `false` (ce qui masque la recherche de messages dans l'interface), les requêtes de recherche de messages directes renvoient le code HTTP `503`, et lorsque `PROTECTED_SEARCH_POSTGRES_URL` est défini, le serveur continue de tenter l'initialisation avec un délai exponentiel plafonné à `startupRetryMaxMs`.
+- **Indexation initiale et anciens messages :** les anciens messages ne sont pas indexés automatiquement au démarrage. Chaque utilisateur est inscrit lors de sa première recherche de messages, qui ne renvoie aucun résultat jusqu'au prochain balayage de reconstruction en arrière-plan (toutes les `intervalMs`, jusqu'à `batchSize` utilisateurs par balayage), lequel indexe ses anciens messages utilisateur éligibles depuis MongoDB. Les recherches suivantes renvoient des résultats une fois cette reconstruction terminée.
+- **Retour à Meilisearch :** définissez `protectedSearch.enabled: false` (ou supprimez `protectedSearch`) puis redémarrez les serveurs API. La recherche de messages et `/api/search/enable` reviennent immédiatement à Meilisearch lorsque `SEARCH=true`, `MEILI_HOST` et `MEILI_MASTER_KEY` sont configurés. Conservez `PROTECTED_SEARCH_POSTGRES_URL` défini pendant un court instant après la désactivation, afin que la tâche de nettoyage en arrière-plan puisse vider les termes précédemment indexés dans PostgreSQL. Une fois la base vide, supprimez cette variable ainsi que le schéma de base de données correspondant.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Achemine la recherche de messages de chat et les vérifications de disponibilité de la recherche via la recherche protégée au lieu de l\'ancien Meilisearch. Désactivé par défaut ; ne l\'activez qu\'après avoir effectué les étapes de préparation ci-dessus.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Millisecondes entre les balayages de reconstruction d\'index en arrière-plan par réplique (1000 à 3600000).',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Nombre maximal d\'utilisateurs traités pour la reconstruction de l\'index en une seule passe (de 1 à 100).',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'Délai maximal de backoff en millisecondes lors de la nouvelle tentative d\'initialisation de PostgreSQL après un échec au démarrage (1000 à 3600000).',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Nombre maximal de connexions PostgreSQL ouvertes dans le pool de recherche protégé (1 à 100).',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Nombre maximal d\'appelants en attente d\'une connexion poolée avant l\'échec des requêtes (de 1 à 1000).',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Millisecondes à attendre pour obtenir une connexion du pool (de 1 à 2147483647).',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Millisecondes avant l\'expiration d\'une requête de recherche (de 1 à 2147483647).',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Millisecondes pendant lesquelles une connexion inactive reste ouverte dans le pool avant d\'être fermée (1 à 2147483647).',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
 
 <OptionTable
@@ -351,6 +487,21 @@ Voir : [Structure de l'objet de filtrage de contenu](/docs/configuration/librech
 />
 
 Voir : [Legacy messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter)
+
+## outputProtection
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Inspecte la prose de l\'assistant diffusée en continu ou le texte des outils de calcul pendant les exécutions interactives et bloque les sorties correspondantes. Uniquement le YAML détenu par le déploiement.',
+      '',
+    ],
+  ]}
+/>
+
+Voir : [Protection de la sortie](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection)
 
 ## fileListLimit
 
@@ -1149,6 +1300,18 @@ voir : [Structure de l'objet de configuration de fichier](/docs/configuration/li
       'Configure la limite d\'admission API-key-principal pour les requêtes d\'événements Agent authentifiées.',
       '',
     ],
+    [
+      'agentRuns',
+      'Object',
+      'Limite les exécutions démarrées via l\'API Agents (`/api/agents/v1/chat/completions` et `/responses`), par utilisateur, par clé d\'API et simultanément en cours d\'exécution.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Limite les requêtes par utilisateur pour résoudre les groupes de prompts (`GET /prompts/groups/:groupId/resolve`).',
+      '',
+    ],
     ['stt', 'Object', 'Configure les limites de débit spécifiquement pour les requêtes de synthèse vocale (stt)', ''],
     ['tts', 'Object', 'Configure les limites de débit spécifiquement pour les requêtes de synthèse vocale (tts)', ''],
     [
@@ -1172,7 +1335,7 @@ voir : [Structure de l'objet de configuration de fichier](/docs/configuration/li
   ]}
 />
 
-**Priorité :** au démarrage, LibreChat écrit chaque valeur définie sous `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `emailChange` et `emailChangeConfirm` dans la variable d'environnement correspondante (préfixes `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `EMAIL_CHANGE` et `EMAIL_CHANGE_CONFIRM`, avec les suffixes `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` et `_USER_WINDOW`). Une valeur YAML remplace donc la variable d'environnement, et une clé que vous omettez conserve la valeur d'environnement ou la valeur par défaut intégrée. `twoFactorManagement` et `mcpApps` n'ont pas d'équivalents dans les variables d'environnement.
+**Priorité :** au démarrage, LibreChat écrit chaque valeur définie sous `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `promptResolve`, `emailChange` et `emailChangeConfirm` dans la variable d'environnement correspondante (préfixes `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `PROMPT_RESOLVE`, `EMAIL_CHANGE` et `EMAIL_CHANGE_CONFIRM`, avec les suffixes `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` et `_USER_WINDOW`). Les valeurs sous `agentRuns` sont écrites dans `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX` et `AGENT_RUN_CONCURRENT_LEASE`. Une valeur YAML remplace donc la variable d'environnement, et une clé omise conserve la valeur de l'environnement ou la valeur par défaut intégrée. `twoFactorManagement` et `mcpApps` n'ont pas d'équivalent dans les variables d'environnement.
 
 **Sous-clés twoFactorManagement :**
 
@@ -1333,6 +1496,28 @@ Ce bucket d'admission est distinct des limites normales d'exécution des message
 
 L'endpoint de confirmation n'est pas authentifié, il est donc limité par l'adresse source ainsi que par le compte que le lien désigne. Voir [Changement d'adresse e-mail](/docs/configuration/authentication/email#email-address-change).
 
+**Sous-clés de agentRuns :**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Nombre maximal d\'exécutions d\'agents via l\'API qu\'un utilisateur peut lancer par fenêtre, sur l\'ensemble de ses clés API. Nombre entier positif. Revient à `AGENT_RUN_USER_MAX` par défaut.', '40'],
+    ['userWindowInMinutes', 'Number', 'Durée de la fenêtre en minutes pour `userMax`. Nombre positif (les minutes fractionnaires sont acceptées). Revient à `AGENT_RUN_USER_WINDOW` en cas d\'absence de valeur.', '1'],
+    ['keyMax', 'Integer', 'Nombre maximal d\'exécutions d\'API Agents qu\'une clé API peut démarrer par fenêtre. Entier positif. Revient à `AGENT_RUN_KEY_MAX` par défaut.', '40'],
+    ['keyWindowInMinutes', 'Number', 'Durée de la fenêtre en minutes pour `keyMax`. Nombre positif (les minutes fractionnaires sont acceptées). Revient à `AGENT_RUN_KEY_WINDOW` par défaut.', '1'],
+    ['concurrentMax', 'Integer', 'Nombre maximal d\'exécutions de l\'API Agents qu\'un utilisateur peut avoir en cours simultanément sur l\'ensemble des réplicas. Entier positif. Revient à `AGENT_RUN_CONCURRENT_MAX` en cas d\'absence de valeur.', '10'],
+    ['concurrentLeaseInSeconds', 'Integer', 'Secondes pendant lesquelles un emplacement de concurrence en cours reste réservé sans renouvellement, limitant la durée pendant laquelle une réplique défaillante conserve un emplacement (minimum 30). Revient à `AGENT_RUN_CONCURRENT_LEASE`.', '300'],
+  ]}
+/>
+
+**promptResolve Subkeys :**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Nombre maximal de requêtes de résolution de groupes de prompts par utilisateur et par fenêtre. Entier positif. Revient à `PROMPT_RESOLVE_USER_MAX` par défaut.', '60'],
+    ['userWindowInMinutes', 'Number', 'Durée de la fenêtre en minutes pour `userMax`. Nombre positif (les minutes fractionnaires sont acceptées). Revient à `PROMPT_RESOLVE_USER_WINDOW` en l\'absence de valeur.', '1'],
+  ]}
+/>
+
     - **Exemple** :
     ```yaml filename="rateLimits"
     rateLimits:
@@ -1340,6 +1525,16 @@ L'endpoint de confirmation n'est pas authentifié, il est donc limité par l'adr
         requestsPerFiveMinutes: 7
       agentEvents:
         userMax: 40
+        userWindowInMinutes: 1
+      agentRuns:
+        userMax: 40
+        userWindowInMinutes: 1
+        keyMax: 40
+        keyWindowInMinutes: 1
+        concurrentMax: 10
+        concurrentLeaseInSeconds: 300
+      promptResolve:
+        userMax: 60
         userWindowInMinutes: 1
       fileUploads:
         ipMax: 100
@@ -2340,6 +2535,7 @@ Limite la taille de la sortie et des arguments des appels d'outils envoyés au c
     ['enabled', 'Boolean', 'Active les aperçus limités des appels d\'outils terminés.', 'true'],
     ['outputChars', 'Integer', 'Caractères de chaque sortie d\'appel d\'outil conservés, moitié au début et moitié à la fin (256 à 1000000).', '512'],
     ['argsChars', 'Integer', 'Nombre de caractères conservés pour chaque argument d\'appel d\'outil sérialisé (256 à 1000000).', '512'],
+    ['attachmentWorkLimit', 'Integer', 'Nombre maximal de nœuds de transcription et de recherches de portée uniques traités par message lors de la création des aperçus de pièces jointes d\'appels d\'outils (1 à 1000000). Une fois cette limite atteinte, les appels d\'outils restants conservent leur transcription complète.', '100000'],
   ]}
 />
 
@@ -2348,6 +2544,7 @@ toolCallPreviews:
   enabled: true
   outputChars: 512
   argsChars: 512
+  attachmentWorkLimit: 100000
 ```
 
 ## meiliRetention
@@ -2465,6 +2662,7 @@ Limites supérieures du nombre de recherches indépendantes qu'une requête exé
     ['skillNameLookups', 'Integer', 'Résolutions des noms de compétences des spécifications de modèle.', '8'],
     ['skillFileInspections', 'Integer', 'Inspections des fichiers de compétence intégrés avant qu\'une compétence ne soit amorcée.', '4'],
     ['resumeAgentLoads', 'Integer', 'L\'agent lit pendant la construction de l\'instantané de reprise d\'une exécution suspendue.', '4'],
+    ['codeOutputDownloads', 'Integer', 'Fichiers de sortie générés par l\'interpréteur de code téléchargés simultanément avant de renvoyer un résultat d\'outil au modèle.', '4'],
   ]}
 />
 
@@ -2576,6 +2774,16 @@ L'action n'est proposée qu'aux utilisateurs disposant de la permission d'utilis
 
 ```yaml filename="sessionHandoff"
 sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+Nombre de jours pendant lesquels LibreChat conserve un reçu de transfert de session afin que le propriétaire puisse vérifier le résultat enregistré après avoir rechargé une conversation. Accepte un entier de `1` à `365`. Lu uniquement depuis `librechat.yaml`.
+
+**Par défaut :** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
 ```
 
 ## skillDeletion

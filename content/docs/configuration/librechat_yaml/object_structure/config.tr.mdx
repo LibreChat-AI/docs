@@ -19,6 +19,144 @@ icon: Settings
   ]}
 />
 
+## server
+
+Başlangıç hazırlık kontrollerini `/readyz` üzerinden ve API süreci için akış kurtarma sınırlarını yönetir. `librechat.yaml` dosyasını yalnızca başlangıçta okur.
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Redis etkinleştirildiğinde, tüm Redis istemcileri bağlanana kadar (Redis Cluster içindeki her birincil düğüm dahil) `/readyz` değerini `503` olarak tutar. `/readyz` üzerindeki Redis kontrolünü devre dışı bırakmak için `false` olarak ayarlayın.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      '`/readyz`, OpenID Connect keşfi ve strateji kaydı tamamlanana kadar `503` değerini korur. OpenID girişi devre dışı bırakıldığında veya yapılandırılmadığında bu ayar bir uyarıyla yok sayılır.',
+      'false',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Akış çalışma zamanı kurtarması sırasında bir üretim işi değiştiğinde, uzlaştırmadan vazgeçmeden önce yapılacak en fazla onay okuması sayısı (1 ila 32). Yalnızca hızlı iş değişimi erken iptallere neden olursa artırın.',
+      '8',
+    ],
+  ]}
+/>
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Eski Meilisearch mesaj aramasının yerine, aktif içerik filtrelerini kullanıcı mesajlarını dizinlemeden önce uygulayan kullanıcıya özel bir PostgreSQL arama dizini getirir. Yalnızca `librechat.yaml` dosyasından okur.
+
+Yalnızca kullanıcı mesajları dizinlenir; asistan yanıtları dışarıda bırakılır ve kenar çubuğundaki sohbet araması değişmez. Bunun için [kiracı izolasyonu](/docs/configuration/dotenv#trusted-tenant-header) gerekir (kiracı kimliği içermeyen istekler `503` döndürür) ve zorunlu uygulanan bir `filters.messages.pii` politikası gerekir (`text` alanını kapsayan `block` veya `redact`). Yalnızca `audit` olan politikalar ve zorunlu geçici saklama dizinlenmez.
+
+### Hazırlık (etkinleştirmeden önce gerekli) [#preparation-required-before-enabling]
+
+Korumalı arama için henüz bir kurulum komutu veya otomatik geçiş bulunmuyor ve API sunucusu hiçbir DDL çalıştırmıyor. `enabled: true` ayarını yapmadan önce veritabanını hazırlayın; aksi takdirde mesaj araması çalışmayı durdurur.
+
+1. **Veritabanını ve çalışma zamanı giriş rolünü oluşturun**: PostgreSQL 16 üzerinde (LibreChat CI'da test edilen sürüm; ek PostgreSQL eklentisi gerekmez). `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB`, `NOREPLICATION` gibi yükseltilmiş öznitelikleri olmayan, rol üyeliği bulunmayan ve veritabanı ya da `librechat_protected_search` şeması üzerinde `CREATE` ayrıcalığı bulunmayan `librechat_search_runtime` adlı özel bir giriş rolü oluşturun. Bu rol tabloların sahibi olmamalıdır.
+2. **Apply the two SQL files from the LibreChat release in order** as a separate provisioning owner (not `librechat_search_runtime`) against the target database:
+   1. Translate the following into Türkçe: — hmm, the user's message is a request to translate a description of a SQL file, not an actual Markdown/MDX documentation block. The description itself is a single sentence with a file path and a parenthetical summary. Following the system rules, I translate prose and preserve code/paths exactly.
+
+`packages/data-schemas/src/postgres/search.sql` (`librechat_protected_search` şemasını, `documents` tablosunu, dizinleri ve zorunlu satır düzeyi güvenliğini (forced row-level security) oluşturur.)
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` (`owners` tablosunu oluşturur ve `librechat_search_runtime` şemasına `documents` üzerinde `USAGE`, `SELECT`/`INSERT`/`DELETE` ve `owners` üzerinde `SELECT`/`INSERT`/`UPDATE` yetkilerini verir). Başlangıç doğrulamasının depolamayı reddetmemesi için `documents` üzerinde `UPDATE` veya `owners` üzerinde `DELETE` gibi ek tablo yetkileri eklemeyin.
+3. **[`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** değişkenini API sunucusunda `librechat_search_runtime` olarak bağlanacak şekilde ayarlayın, örneğin:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Çalışma zamanı davranışı ve geri alma [#runtime-behavior-and-rollback]
+
+- **Eksik veya geçersiz veritabanı kurulumu:** `enabled: true` olduğunda LibreChat, Meilisearch'e geri dönmez. `/api/search/enable` `false` döndürür (arayüzde mesaj aramasını gizler), doğrudan mesaj arama istekleri HTTP `503` yanıtı verir ve `PROTECTED_SEARCH_POSTGRES_URL` ayarlandığında sunucu, `startupRetryMaxMs` ile sınırlandırılmış üstel geri çekilme (exponential backoff) ile başlatmayı yeniden denemeye devam eder.
+- **Başlangıçta dizinleme ve eski mesajlar:** Eski mesajlar başlangıçta otomatik olarak dizinlenmez. Her kullanıcı, ilk mesaj aramasında kaydedilir; bu arama, bir sonraki arka plan yeniden oluşturma taraması (her `intervalMs` süresinde, tarama başına en fazla `batchSize` kullanıcı) MongoDB'deki uygun geçmiş kullanıcı mesajlarını dizinleyene kadar sonuç döndürmez. Sonraki aramalar, bu yeniden oluşturma tamamlandıktan sonra sonuç döndürür.
+- **Meilisearch'e geri dönmek:** `protectedSearch.enabled: false` ayarını yapın (veya `protectedSearch` bölümünü kaldırın) ve API sunucularını yeniden başlatın. `SEARCH=true`, `MEILI_HOST` ve `MEILI_MASTER_KEY` yapılandırılmışsa, mesaj araması ve `/api/search/enable` hemen Meilisearch'e geri döner. Devre dışı bırakıldığı sırada, arka plan taramasının daha önce indekslenmiş terimleri PostgreSQL'den temizleyebilmesi için `PROTECTED_SEARCH_POSTGRES_URL` değişkenini kısa bir süre ayarlı tutun; ardından tablo boşaldığında bu değişkeni ve veritabanı şemasını kaldırın.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Mesaj aramalarını ve arama kullanılabilirlik kontrollerini eski Meilisearch yerine korumalı arama üzerinden yönlendirir. Varsayılan olarak kapalıdır; yalnızca yukarıdaki hazırlık adımları tamamlandıktan sonra etkinleştirin.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Her replika için arka plan dizin yeniden oluşturma taramaları arasındaki milisaniye cinsinden süre (1000 ila 3600000).',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Yeniden indeksleme için tek bir taramada talep edilebilecek en fazla kullanıcı sayısı (1 ila 100).',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'PostgreSQL başlatma hatasından sonra yeniden denemede kullanılan maksimum geri çekilme (backoff) gecikmesi, milisaniye cinsinden (1000 ile 3600000 arası).',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Korumalı arama havuzundaki maksimum açık PostgreSQL bağlantısı sayısı (1 ile 100 arası).',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Havuzlanmış bir bağlantı için beklemekte olan maksimum istemci sayısı; bu sayıya ulaşıldığında istekler başarısız olur (1 ile 1000 arası).',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Havuzdan bağlantı için beklenecek milisaniye cinsinden süre (1 ile 2147483647 arası).',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Arama sorgusunun zaman aşımına uğramadan önceki milisaniye cinsinden süresi (1 ile 2147483647 arası).',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Havuzda boşta bekleyen bir bağlantının kapanmadan önce açık kaldığı milisaniye cinsinden süre (1 ile 2147483647 arası).',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
 
 <OptionTable
@@ -350,6 +488,21 @@ Bkz: [Content Filter Object Structure](/docs/configuration/librechat_yaml/object
 />
 
 Bkz: [Legacy messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter)
+
+## outputProtection
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Etkileşimli çalıştırmalar sırasında akış halindeki asistan metnini veya hesap makinesi aracı metnini inceler ve eşleşen çıktıyı engeller. Yalnızca dağıtım sahibine ait YAML.',
+      '',
+    ],
+  ]}
+/>
+
+Bkz: [Çıktı Koruması](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection)
 
 ## fileListLimit
 
@@ -1148,6 +1301,18 @@ bkz: [Dosya Yapılandırma Nesne Yapısı](/docs/configuration/librechat_yaml/ob
       'Kimliği doğrulanmış Agent etkinlik istekleri için API-key-principal kabul sınırını yapılandırır.',
       '',
     ],
+    [
+      'agentRuns',
+      'Object',
+      'Agents API (`/api/agents/v1/chat/completions` ve `/responses`) üzerinden başlatılan çalıştırmaları; kullanıcı başına, API anahtarı başına ve eş zamanlı olarak işlenmekte olan istek sayısına göre sınırlar.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Kullanıcı başına, prompt grupları çözümleme isteklerini (`GET /prompts/groups/:groupId/resolve`) sınırlar.',
+      '',
+    ],
     ['stt', 'Object', 'Konuşmadan metne (stt) istekleri için hız sınırlarını özel olarak yapılandırır', ''],
     ['tts', 'Object', 'Metinden sese (tts) istekleri için hız sınırlarını özel olarak yapılandırır', ''],
     [
@@ -1171,7 +1336,7 @@ bkz: [Dosya Yapılandırma Nesne Yapısı](/docs/configuration/librechat_yaml/ob
   ]}
 />
 
-**Öncelik:** Başlangıçta LibreChat, `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `emailChange` ve `emailChangeConfirm` altında ayarlanan her değeri eşleşen ortam değişkenine yazar (önekler `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `EMAIL_CHANGE` ve `EMAIL_CHANGE_CONFIRM`, son ekler ise `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` ve `_USER_WINDOW` şeklindedir). Bu nedenle bir YAML değeri, ortam değişkenini geçersiz kılar; dışarıda bıraktığınız bir anahtar ise ortam değerini veya yerleşik varsayılan değeri korur. `twoFactorManagement` ve `mcpApps` için herhangi bir ortam değişkeni karşılığı bulunmamaktadır.
+**Öncelik:** Başlangıçta LibreChat, `fileUploads`, `conversationsImport`, `tts`, `stt`, `agentEvents`, `promptResolve`, `emailChange` ve `emailChangeConfirm` altında ayarlanan her değeri, karşılık gelen ortam değişkenine yazar (önekler `FILE_UPLOAD`, `IMPORT`, `TTS`, `STT`, `AGENT_EVENT`, `PROMPT_RESOLVE`, `EMAIL_CHANGE` ve `EMAIL_CHANGE_CONFIRM`; son ekler `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` ve `_USER_WINDOW`). `agentRuns` altındaki değerler ise `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX` ve `AGENT_RUN_CONCURRENT_LEASE` değişkenlerine yazılır. Bu nedenle YAML'deki bir değer ortam değişkenini geçersiz kılar; atlanan bir anahtar ise ortam değerini veya yerleşik varsayılanı korur. `twoFactorManagement` ve `mcpApps` için ortam değişkeni karşılığı yoktur.
 
 **twoFactorManagement Alt anahtarları:**
 
@@ -1332,6 +1497,28 @@ Bu kabul kovası, normal mesaj yürütme limitlerinden ayrıdır. Dayanıklı ç
 
 Doğrulama endpoint'i kimlik doğrulaması gerektirmez, bu nedenle hem kaynak adresi hem de bağlantının belirttiği hesap ile sınırlandırılmıştır. Bkz. [Email Address Change](/docs/configuration/authentication/email#email-address-change).
 
+**agentRuns Alt Anahtarları:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Bir kullanıcının tüm API anahtarları genelinde, bir zaman penceresinde başlatabileceği en fazla Agents API çalıştırma sayısı. Pozitif tam sayı. `AGENT_RUN_USER_MAX` değerine geri döner.', '40'],
+    ['userWindowInMinutes', 'Number', '`userMax` için dakika cinsinden zaman penceresi uzunluğu. Pozitif bir sayı (ondalıklı dakikalar kabul edilir). `AGENT_RUN_USER_WINDOW` değerine geri döner.', '1'],
+    ['keyMax', 'Integer', 'Tek bir API anahtarının belirli bir zaman penceresinde başlatabileceği en fazla Agents API çalıştırması sayısı. Pozitif tam sayı. `AGENT_RUN_KEY_MAX` değerine geri döner.', '40'],
+    ['keyWindowInMinutes', 'Number', '`keyMax` için dakika cinsinden pencere uzunluğu. Pozitif bir sayı (kesirli dakikalar kabul edilir). `AGENT_RUN_KEY_WINDOW` değerine geri döner.', '1'],
+    ['concurrentMax', 'Integer', 'Bir kullanıcının replika genelinde aynı anda çalıştırabileceği en fazla Agents API çalıştırması sayısı. Pozitif tam sayı. `AGENT_RUN_CONCURRENT_MAX` değerine geri döner.', '10'],
+    ['concurrentLeaseInSeconds', 'Integer', 'Yenilenmeden bir uçuştaki eşzamanlılık yuvasının rezerve kaldığı saniye sayısı; bu, çöken bir replikanın bir yuvayı ne kadar süre tuttuğunu sınırlar (minimum 30). `AGENT_RUN_CONCURRENT_LEASE` değerine geri döner.', '300'],
+  ]}
+/>
+
+**promptResolve Alt Anahtarları:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'Kullanıcı başına, belirli bir zaman penceresinde izin verilen en fazla prompt-group çözümleme isteği sayısı. Pozitif tam sayı. `PROMPT_RESOLVE_USER_MAX` değerine geri döner.', '60'],
+    ['userWindowInMinutes', 'Number', '`userMax` için dakika cinsinden pencere uzunluğu. Pozitif bir sayı (kesirli dakikalar kabul edilir). `PROMPT_RESOLVE_USER_WINDOW` değerine geri döner.', '1'],
+  ]}
+/>
+
     - **Örnek**:
     ```yaml filename="rateLimits"
     rateLimits:
@@ -1339,6 +1526,16 @@ Doğrulama endpoint'i kimlik doğrulaması gerektirmez, bu nedenle hem kaynak ad
         requestsPerFiveMinutes: 7
       agentEvents:
         userMax: 40
+        userWindowInMinutes: 1
+      agentRuns:
+        userMax: 40
+        userWindowInMinutes: 1
+        keyMax: 40
+        keyWindowInMinutes: 1
+        concurrentMax: 10
+        concurrentLeaseInSeconds: 300
+      promptResolve:
+        userMax: 60
         userWindowInMinutes: 1
       fileUploads:
         ipMax: 100
@@ -2339,6 +2536,7 @@ Bu, bir konuşma yüklendiğinde gönderilen araç çağrısı çıktısını ve
     ['enabled', 'Boolean', 'Kesinleşmiş araç çağrılarının sınırlı önizlemelerini etkinleştirir.', 'true'],
     ['outputChars', 'Integer', 'Her araç çağrısı çıktısının karakterleri korunur; yarısı başta, yarısı sonda (256 ile 1000000 arasında).', '512'],
     ['argsChars', 'Integer', 'Her serileştirilmiş araç çağrısı argümanının korunan karakter sayısı (256 ile 1000000 arası).', '512'],
+    ['attachmentWorkLimit', 'Integer', 'Araç çağrısı ekleri önizlemeleri oluşturulurken mesaj başına işlenen en fazla transkript düğümü ve benzersiz kapsam arama sayısı (1 ile 1000000 arası). Bu sınıra ulaşıldığında, kalan araç çağrıları tam transkriptini korur.', '100000'],
   ]}
 />
 
@@ -2347,6 +2545,7 @@ toolCallPreviews:
   enabled: true
   outputChars: 512
   argsChars: 512
+  attachmentWorkLimit: 100000
 ```
 
 ## meiliRetention
@@ -2464,6 +2663,7 @@ Bir istekte aynı anda çalıştırılan bağımsız aramalar için üst sınır
     ['skillNameLookups', 'Integer', 'Model Spec skill adı çözümlemeleri.', '8'],
     ['skillFileInspections', 'Integer', 'Hazırlanmadan önce yerleşik beceri dosyalarının incelenmesi.', '4'],
     ['resumeAgentLoads', 'Integer', 'Agent, duraklatılmış bir çalıştırmanın özgeçmiş anlık görüntüsünü oluştururken okur.', '4'],
+    ['codeOutputDownloads', 'Integer', 'Kod Yorumlayıcısı tarafından oluşturulan çıktı dosyaları, modele bir araç sonucu döndürülmeden önce eşzamanlı olarak indirildi.', '4'],
   ]}
 />
 
@@ -2575,6 +2775,16 @@ Eylem yalnızca agent kullanma iznine sahip kullanıcılara, kendi sohbetlerinde
 
 ```yaml filename="sessionHandoff"
 sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+LibreChat, bir oturum devir makbuzunu sahibinin sohbeti yeniden yükledikten sonra kayıtlı sonucu kontrol edebilmesi için saklayacağı gün sayısı. `1` ile `365` arasında bir tam sayı kabul eder. Yalnızca `librechat.yaml` dosyasından okunur.
+
+**Varsayılan:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
 ```
 
 ## skillDeletion

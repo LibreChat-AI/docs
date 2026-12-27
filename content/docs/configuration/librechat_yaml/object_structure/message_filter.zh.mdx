@@ -7,12 +7,13 @@ icon: ShieldAlert
 
 ## 概述 [#overview]
 
-LibreChat 提供两种服务端过滤器配置：
+LibreChat 提供三种服务端内容保护配置：
 
 - `filters` 将基于来源的策略应用于消息、提示词、智能体、文件、技能、记忆、工具以及其他可重用内容中的选定字段。
 - `messageFilter` 是旧版消息文本过滤器。现有部署可以在迁移到 `filters.messages` 的同时继续使用它。
+- `outputProtection` 在交互式运行期间检查流式输出的助手正文或计算器工具文本，并拦截匹配的输出。
 
-两者均为选择性加入。当两者均已配置时，两条策略同时适用。
+三者均为可选启用。同时配置 `filters` 和 `messageFilter` 时,两项策略均会生效。
 
 <Callout type="warning" title="仅基础配置">
   `filters` 仅从基础 `librechat.yaml` 加载。数据库、角色、组和用户覆盖项无法添加、更改或删除它。在多副本部署中，请统一发布或重启所有副本，并在将策略视为生效之前，验证每个副本是否加载了相同的基础配置。
@@ -153,3 +154,82 @@ messageFilter:
 ```
 
 旧版过滤器会检查 OpenAI 兼容的 Chat Completions 和 Responses 请求中所有角色的聊天路由用户文本及调用方提供的文本。它使用上述相同的内置 ID 和线性时间自定义正则表达式规则。
+
+## 输出保护 [#output-protection]
+
+`outputProtection` 在交互式流式运行期间检查模型生成的文本或工具输出，并阻止与已配置模式匹配的回复。它仅属于部署方拥有的 YAML 配置（基础配置；角色、组、用户和数据库的覆盖设置无法更改它）。
+
+配置 `version: 1`,并且**仅能二选一**设置 `assistantText` 或 `toolText`;若在同一配置中同时启用两者,启动时将被拒绝。
+
+<OptionTable
+  options={[
+    ['version', 'Integer', '必填的策略架构版本。必须为 `1`。', 'Required'],
+    [
+      'assistantText',
+      'Object',
+      '检查原生流式助手正文内容,并拦截匹配的回复。与 `toolText` 互斥。',
+      '',
+    ],
+    [
+      'toolText',
+      'Object',
+      '检查交互式流式运行期间计算器工具的文本输出，并拦截匹配的输出。与 `assistantText` 互斥。',
+      '',
+    ],
+  ]}
+/>
+
+### 来源选项(`assistantText` 和 `toolText`) [#source-options-assistanttext-and-tooltext]
+
+`assistantText` 和 `toolText` 都接受以下键，并且至少需要启用一个模式（省略 `starterPatterns` 将启用内置目录；设置 `starterPatterns: []` 则要求 `customPatterns` 中至少有一个条目）：
+
+<OptionTable
+  options={[
+    ['action', 'String', '执行动作。仅支持 `block`。', 'block'],
+    ['timeoutMs', 'Integer', '所需的检查超时时间(毫秒,范围 1 至 300000)。', 'Required'],
+    ['maxCharacters', 'Integer', '每次回复或工具输出中检查的最大字符数(1 至 262144)。', '65536'],
+    ['maxMatches', 'Integer', '每次检查收集的最大模式匹配数(1 至 4096)。', '256'],
+    [
+      'starterPatterns',
+      'Array of Strings',
+      '内置模式 ID:`sk_prefix`、`bearer_header`、`api_key_header`。最多 256 个条目。省略此项即可启用所有内置模式,设置为 `[]` 则仅使用 `customPatterns`。',
+      'All built-in patterns',
+    ],
+    [
+      'customPatterns',
+      'Array of Objects',
+      '使用 `id`、`label`、`regex` 以及可选的 `category`(`email`、`phone`、`name`、`credential`、`custom`)自定义线性时间正则表达式定义。最多 256 条。',
+      '',
+    ],
+    [
+      'batching',
+      'Object',
+      '仅适用于 `assistantText`。当 `starterPatterns` 为 `[]` 且每个自定义模式都是字面 ASCII 字符串(`[a-zA-Z0-9 _-]+`)时,按批次流式输出已检查的文本,而不是等待整个回复。子键:`batchBytes`(整数,2 到 524288;必须至少为 `2 * (width - 1)`,其中 `width` 为最长模式长度或 `8`,取较大者,因此最小值为 `14`)和 `flushMs`(整数,1 到 300000;不得超过 `timeoutMs`)。',
+      '',
+    ],
+  ]}
+/>
+
+```yaml filename="librechat.yaml"
+outputProtection:
+  version: 1
+  assistantText:
+    action: block
+    timeoutMs: 5000
+    maxCharacters: 65536
+    starterPatterns:
+      - sk_prefix
+      - bearer_header
+    customPatterns:
+      - id: internal_token
+        label: Internal token
+        regex: 'tok_[A-Za-z0-9]{20,}'
+        category: credential
+```
+
+**适用范围与限制:**
+
+- 运行必须是交互式且流式的。当 `outputProtection` 处于启用状态时,非流式请求、Agents API 运行、摘要运行,以及使用推理输出、`ask_user_question` 或委派授权的运行都会被拒绝。
+- `assistantText` 不支持运行过程中的实时引导（steering）（返回 HTTP `501`，错误码为 `STEER_UNSUPPORTED`）。
+- `toolText` 目前仅适用于内置计算器工具，且仅限于单智能体运行、未启用子智能体、延迟或后台工具、代码环境或插件钩子的情况。
+- 结构化回复(JSON、代码块、SQL 语句或思考标签)不属于纯文本分类范畴,会被暂缓处理或直接拒绝。

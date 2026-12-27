@@ -19,6 +19,142 @@ icon: Settings
   ]}
 />
 
+## server
+
+起動時のレディネスチェック(`/readyz`)とAPIプロセスのストリーム復旧上限を制御します。`librechat.yaml`は起動時にのみ読み込まれます。
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Redisが有効な場合、すべてのRedisクライアントが接続されるまで(Redis Clusterの各プライマリノードを含む)`/readyz`は`503`のままになります。`false`に設定すると、`/readyz`をRedisの状態に依存させなくなります。',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      '`/readyz` は、OpenID Connect のディスカバリーと戦略の登録が完了するまで `503` を返し続けます。OpenID ログインが無効または未設定の場合は、警告を出力したうえでこの設定を無視します。',
+      'false',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'ストリーム実行時の復旧中に生成ジョブが変更された場合、再照合を中止する前に行う確認読み取りの最大回数 (1〜32)。ジョブの急速な置き換えによって早期中断が発生する場合にのみ引き上げてください。',
+      '8',
+    ],
+  ]}
+/>
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+LibreChatのレガシーなMeilisearchによるメッセージ検索を、ユーザーごとのPostgreSQL検索インデックスに置き換えます。このインデックスは、ユーザーのメッセージをインデックスに登録する前に、有効なコンテンツフィルターを適用します。設定は`librechat.yaml`からのみ読み込まれます。
+
+ユーザーメッセージのみがインデックス化され、アシスタントの返信は対象外となり、サイドバーの会話検索は変更されません。これには[テナント分離](/docs/configuration/dotenv#trusted-tenant-header)(テナントIDのないリクエストは`503`を返します)と、`text`を対象とする強制的な`filters.messages.pii`ポリシー(`block`または`redact`)が必要です。`audit`のみのポリシーや強制的な一時保持はインデックス化されません。
+
+### 有効化前の準備(必須) [#preparation-required-before-enabling]
+
+現時点では、保護された検索のためのセットアップコマンドや自動マイグレーションはなく、APIサーバーはDDLを実行しません。データベースを先に準備してください。準備せずに `enabled: true` を設定すると、メッセージ検索が機能しなくなります。
+
+1. **PostgreSQL 16 でのデータベースおよびランタイムログインの作成**: LibreChat CI でテストされたバージョンの PostgreSQL 16 を使用します(追加の PostgreSQL 拡張機能は不要です)。専用のログインロール `librechat_search_runtime` を作成します。このロールには昇格属性を一切付与しません(`NOSUPERUSER`、`NOBYPASSRLS`、`NOCREATEROLE`、`NOCREATEDB`、`NOREPLICATION`)。ロールメンバーシップは持たせず、データベースまたは `librechat_protected_search` スキーマに対する `CREATE` 権限も付与しません。また、テーブルの所有者にもしません。
+2. **リリースの2つのSQLファイルを順番に適用してください**。`librechat_search_runtime` ではなく、別のプロビジョニング担当者として、対象のデータベースに対して実行します。
+   1. `packages/data-schemas/src/postgres/search.sql`（`librechat_protected_search` スキーマ、`documents` テーブル、インデックス、および強制的な行レベルセキュリティを作成します）
+   2. `packages/data-schemas/src/postgres/searchOwners.sql`(`owners` テーブルを作成し、`librechat_search_runtime` スキーマに対して `USAGE` を付与するとともに、`documents` に対して `SELECT`/`INSERT`/`DELETE`、`owners` に対して `SELECT`/`INSERT`/`UPDATE` を付与します)。`documents` に対する `UPDATE` や `owners` に対する `DELETE` などの余分なテーブル権限は付与しないでください。付与すると、起動時の検証でストレージが拒否されます。
+3. **[`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** を API サーバー上で設定し、`librechat_search_runtime` として接続するようにします。例:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### 実行時の動作とロールバック [#runtime-behavior-and-rollback]
+
+- **データベース設定が見つからない、または無効な場合:** `enabled: true` の場合、LibreChat は Meilisearch にフォールバックしません。`/api/search/enable` は `false` を返し(UI でメッセージ検索が非表示になります)、メッセージ検索への直接のリクエストは HTTP `503` を返します。また `PROTECTED_SEARCH_POSTGRES_URL` が設定されている場合、サーバーは `startupRetryMaxMs` を上限とする指数バックオフで初期化の再試行を続けます。
+- **初回インデックス作成と過去のメッセージ:** 過去のメッセージは起動時に自動的にインデックス化されません。各ユーザーは最初のメッセージ検索時に登録されます。その時点では、次回のバックグラウンド再構築スイープ（`intervalMs` ごと、スイープ1回あたり最大 `batchSize` 人のユーザー）が実行されて、MongoDB から対象となる過去のユーザーメッセージのインデックスを作成するまで、検索結果は返されません。その後の検索は、この再構築が完了すると結果を返すようになります。
+- **Meilisearchに戻す場合:** `protectedSearch.enabled: false`(または`protectedSearch`を削除)に設定し、APIサーバーを再起動してください。`SEARCH=true`、`MEILI_HOST`、`MEILI_MASTER_KEY`が設定されていれば、メッセージ検索と`/api/search/enable`は直ちにMeilisearchへ戻ります。無効化後しばらくの間は`PROTECTED_SEARCH_POSTGRES_URL`を設定したままにしておき、バックグラウンドのスイープ処理によって、以前にPostgreSQLへインデックス登録された用語を排出できるようにしてください。PostgreSQLが空になったら、その変数とデータベーススキーマを削除します。
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'チャットメッセージの検索と検索の可用性チェックを、従来の Meilisearch ではなく保護された検索経由でルーティングします。デフォルトではオフになっています。上記の準備手順を完了してから有効にしてください。',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'レプリカごとのバックグラウンドインデックス再構築スイープの間隔（ミリ秒、1000〜3600000）。',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      '一度のスイープでインデックスを再構築するユーザーの最大数（1～100）。',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'PostgreSQL の初期化に起動失敗後のリトライ時、再試行までの最大バックオフ遅延（ミリ秒）。（1000〜3600000）',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      '保護された検索プールにおける PostgreSQL の最大オープン接続数(1〜100)。',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'プールされた接続を待機できる呼び出し元の最大数。この上限を超えるとリクエストは失敗します(1〜1000)。',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      '接続プールから接続を取得するまで待機するミリ秒数(1〜2147483647)。',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      '検索クエリがタイムアウトするまでのミリ秒数(1〜2147483647)。',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'プール内でアイドル状態の接続が閉じられるまでに開いたままでいる時間（ミリ秒）（1 から 2147483647 まで）。',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
 
 <OptionTable
@@ -350,6 +486,21 @@ See: [Marketplace Object Structure](/docs/configuration/librechat_yaml/object_st
 />
 
 参照: [Legacy messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter)
+
+## outputProtection
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      '対話型の実行中に、ストリーミングされるアシスタントの本文や計算ツールのテキストを検査し、一致する出力をブロックします。デプロイメント管理者が所有するYAMLのみ対象です。',
+      '',
+    ],
+  ]}
+/>
+
+詳細は: [出力保護](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection)
 
 ## fileListLimit
 
@@ -1148,6 +1299,18 @@ fileConfig:
       '認証済みAgentイベントリクエストに対するAPIキー主体の許可制限を設定します。',
       '',
     ],
+    [
+      'agentRuns',
+      'Object',
+      'Agents APIの実行（`/api/agents/v1/chat/completions` および `/responses`）を、ユーザーごと、APIキーごと、および同時に処理中の数で制限します。',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'ユーザーごとのリクエストを制限し、プロンプトグループの解決(`GET /prompts/groups/:groupId/resolve`)を制御します。',
+      '',
+    ],
     ['stt', 'Object', 'speech-to-text (stt) リクエスト専用のレート制限を設定します', ''],
     ['tts', 'Object', 'text-to-speech (tts) リクエストのレート制限を個別に設定します', ''],
     [
@@ -1171,7 +1334,7 @@ fileConfig:
   ]}
 />
 
-**優先順位:** 起動時、LibreChatは `fileUploads`、`conversationsImport`、`tts`、`stt`、`agentEvents`、`emailChange`、および `emailChangeConfirm` の各設定値を、対応する環境変数（プレフィックス `FILE_UPLOAD`、`IMPORT`、`TTS`、`STT`、`AGENT_EVENT`、`EMAIL_CHANGE`、`EMAIL_CHANGE_CONFIRM` に、サフィックス `_IP_MAX`、`_IP_WINDOW`、`_USER_MAX`、`_USER_WINDOW` を付与したもの）に書き込みます。したがって、YAMLの値は環境変数を上書きし、省略されたキーは環境変数の値または組み込みのデフォルト値を保持します。`twoFactorManagement` および `mcpApps` には対応する環境変数はありません。
+**優先順位:** 起動時に LibreChat は `fileUploads`、`conversationsImport`、`tts`、`stt`、`agentEvents`、`promptResolve`、`emailChange`、`emailChangeConfirm` の下に設定された各値を、対応する環境変数に書き込みます。環境変数のプレフィックスは `FILE_UPLOAD`、`IMPORT`、`TTS`、`STT`、`AGENT_EVENT`、`PROMPT_RESOLVE`、`EMAIL_CHANGE`、`EMAIL_CHANGE_CONFIRM` で、サフィックスは `_IP_MAX`、`_IP_WINDOW`、`_USER_MAX`、`_USER_WINDOW` です。`agentRuns` の下の値は、`AGENT_RUN_USER_MAX`、`AGENT_RUN_USER_WINDOW`、`AGENT_RUN_KEY_MAX`、`AGENT_RUN_KEY_WINDOW`、`AGENT_RUN_CONCURRENT_MAX`、`AGENT_RUN_CONCURRENT_LEASE` に書き込まれます。したがって YAML の値は環境変数より優先され、省略したキーは環境変数の値または組み込みのデフォルト値が維持されます。`twoFactorManagement` と `mcpApps` には対応する環境変数はありません。
 
 **twoFactorManagement サブキー:**
 
@@ -1332,6 +1495,28 @@ rateLimits:
 
 確認用 endpoint は認証を必要としないため、リンクが指定するアカウントだけでなく、送信元アドレスによっても制限されます。[メールアドレスの変更](/docs/configuration/authentication/email#email-address-change) を参照してください。
 
+**agentRuns サブキー:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', '1ユーザーが時間枠内に全APIキーにわたって開始できるAgents APIの実行回数の上限。正の整数。未設定の場合は`AGENT_RUN_USER_MAX`にフォールバックします。', '40'],
+    ['userWindowInMinutes', 'Number', '`userMax` の時間枠（分単位）。正の数（小数の分も可）。未設定の場合は `AGENT_RUN_USER_WINDOW` にフォールバックします。', '1'],
+    ['keyMax', 'Integer', '1つのAPIキーが時間枠ごとに開始できるAgents APIの実行回数の上限。正の整数。`AGENT_RUN_KEY_MAX`にフォールバックします。', '40'],
+    ['keyWindowInMinutes', 'Number', '`keyMax`に対するウィンドウの長さ（分単位）。正の数（小数の分も指定可能）。省略時は`AGENT_RUN_KEY_WINDOW`の値にフォールバックします。', '1'],
+    ['concurrentMax', 'Integer', '同時に実行できる Agents API の実行数の上限（レプリカをまたいで、ユーザーごとに同時に処理中となれる数）。正の整数。未設定の場合は `AGENT_RUN_CONCURRENT_MAX` の値にフォールバックします。', '10'],
+    ['concurrentLeaseInSeconds', 'Integer', '再実行されずに実行中の同時実行スロットが予約された状態を保つ秒数です。これにより、クラッシュしたレプリカがスロットを保持する時間に上限が設けられます(最小値は30)。`AGENT_RUN_CONCURRENT_LEASE` にフォールバックします。', '300'],
+  ]}
+/>
+
+**promptResolve サブキー:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Integer', 'ユーザーごと・ウィンドウごとのプロンプトグループ解決リクエストの最大数です。正の整数。`PROMPT_RESOLVE_USER_MAX` にフォールバックします。', '60'],
+    ['userWindowInMinutes', 'Number', '`userMax`の期間(分単位)。正の数(小数の分も可)。省略時は`PROMPT_RESOLVE_USER_WINDOW`にフォールバックします。', '1'],
+  ]}
+/>
+
     - **例**:
     ```yaml filename="rateLimits"
     rateLimits:
@@ -1339,6 +1524,16 @@ rateLimits:
         requestsPerFiveMinutes: 7
       agentEvents:
         userMax: 40
+        userWindowInMinutes: 1
+      agentRuns:
+        userMax: 40
+        userWindowInMinutes: 1
+        keyMax: 40
+        keyWindowInMinutes: 1
+        concurrentMax: 10
+        concurrentLeaseInSeconds: 300
+      promptResolve:
+        userMax: 60
         userWindowInMinutes: 1
       fileUploads:
         ipMax: 100
@@ -2339,6 +2534,7 @@ envDestinations:
     ['enabled', 'Boolean', '確定したツール呼び出しの、範囲を限定したプレビューを有効にします。', 'true'],
     ['outputChars', 'Integer', '各ツール呼び出し出力の文字数を保持（先頭と末尾から半分ずつ、256〜1000000）', '512'],
     ['argsChars', 'Integer', 'ツール呼び出しの引数をシリアライズした各文字列の保持文字数 (256～1000000)', '512'],
+    ['attachmentWorkLimit', 'Integer', 'ツール呼び出しの添付プレビューを構築する際に、メッセージごとに処理するトランスクリプトノードおよび一意のスコープ検索の最大数(1～1000000)。上限に達すると、残りのツール呼び出しは完全なトランスクリプトを保持します。', '100000'],
   ]}
 />
 
@@ -2347,6 +2543,7 @@ toolCallPreviews:
   enabled: true
   outputChars: 512
   argsChars: 512
+  attachmentWorkLimit: 100000
 ```
 
 ## meiliRetention
@@ -2464,6 +2661,7 @@ messages:
     ['skillNameLookups', 'Integer', 'Model spec スキル名の解決', '8'],
     ['skillFileInspections', 'Integer', 'スキルがプライミングされる前に、同梱されているスキルファイルを検査する。', '4'],
     ['resumeAgentLoads', 'Integer', 'エージェントは、一時停止中の実行の再開用スナップショットを構築する際に読み取りを行います。', '4'],
+    ['codeOutputDownloads', 'Integer', 'Code Interpreterが生成した出力ファイルを、ツールの結果をモデルに返す前に並行してダウンロードします。', '4'],
   ]}
 />
 
@@ -2575,6 +2773,16 @@ openapi:
 
 ```yaml filename="sessionHandoff"
 sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+LibreChat がセッションの引き継ぎ確認情報(レシート)を保持する日数です。チャットを再読み込みした後も、所有者が記録された結果を確認できるようにします。`1` から `365` までの整数を指定できます。`librechat.yaml` からのみ読み込まれます。
+
+**デフォルト:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
 ```
 
 ## skillDeletion
