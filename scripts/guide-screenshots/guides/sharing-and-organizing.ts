@@ -122,6 +122,39 @@ export default async function sharingAndOrganizing({
     SHARE_PERMS: '1',
   })
 
+  if (process.env.GUIDE_STEPS?.trim() === 'content-filter') {
+    const cfSeed = mongosh(mongoURI, SEED_SCRIPT, {
+      GUIDE_EMAIL: DEMO_USER.email,
+      ACTION: 'content-filter',
+    })
+    const convoId = /CONTENT_FILTER_CONVO=(\S+)/.exec(cfSeed)?.[1]
+    if (!convoId) throw new Error(`Expected CONTENT_FILTER_CONVO in seed output, got: ${cfSeed}`)
+    await page.goto(`${baseURL}/c/${convoId}`)
+    await page
+      .getByText('This response was stopped by a content filter.')
+      .waitFor({ timeout: 30_000 })
+    const shareId = await page.evaluate(async (id) => {
+      const refresh = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+      const { token } = (await refresh.json()) as { token: string }
+      const res = await fetch(`/api/share/${encodeURIComponent(id)}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ snapshotFiles: false }),
+      })
+      if (!res.ok) throw new Error(`Share failed: ${res.status} ${await res.text()}`)
+      return ((await res.json()) as { shareId: string }).shareId
+    }, convoId)
+    await page.goto(`${baseURL}/share/${shareId}`)
+    await page.getByRole('button', { name: 'Continue this chat' }).waitFor({ timeout: 30_000 })
+    await page
+      .getByText('This response was stopped by a content filter.')
+      .waitFor({ timeout: 30_000 })
+    await settle(page, 600)
+    await shoot('shared-link-content-filter-notice')
+    return
+  }
+
   if (process.env.GUIDE_STEPS?.trim() === 'shared-link-view') {
     await page.goto(`${baseURL}/c/new`)
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })

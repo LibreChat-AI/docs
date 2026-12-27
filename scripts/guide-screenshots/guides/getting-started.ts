@@ -63,6 +63,31 @@ export default async function gettingStarted({
       .filter(Boolean),
   )
 
+  if (steps.has('auth-screens')) {
+    await page.goto(`${baseURL}/login`)
+    await waitForAuthHeading(page, /welcome|sign in/i)
+    await page.getByRole('link', { name: /Continue with Google/i }).waitFor({ timeout: 15_000 })
+    await blurActive(page)
+    await page.mouse.move(1, 1)
+    await page.waitForTimeout(400)
+    await shoot('sign-in-providers', {
+      clip: card,
+      outputDir: 'public/images/features/authentication',
+    })
+
+    await page.goto(`${baseURL}/forgot-password`)
+    await waitForAuthHeading(page, 'Reset your password')
+    await page.locator('#email').waitFor({ timeout: 15_000 })
+    await blurActive(page)
+    await page.mouse.move(1, 1)
+    await page.waitForTimeout(400)
+    await shoot('password-reset-request', {
+      clip: card,
+      outputDir: 'public/images/features/password_reset',
+    })
+    return
+  }
+
   if (steps.has('sign-ups-closed')) {
     await page.goto(`${baseURL}/register`)
     await waitForAuthHeading(page, 'Sign-ups are closed')

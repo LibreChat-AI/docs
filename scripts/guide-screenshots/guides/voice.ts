@@ -191,6 +191,15 @@ export default async function voice({ page, baseURL, mongoURI, shoot, startModel
     const microphone = form.getByRole('button', { name: 'Use microphone', exact: true })
     const stop = form.getByRole('button', { name: 'Stop', exact: true })
 
+    if (process.env.GUIDE_STEPS?.trim() === 'microphone-blocked') {
+      await page.context().clearPermissions()
+      await microphone.click()
+      await page.getByText('Microphone is not available', { exact: true }).first().waitFor()
+      await page.waitForTimeout(400)
+      await shoot('microphone-blocked-notice')
+      return
+    }
+
     // --- The microphone in the composer -------------------------------------
     await microphone.hover()
     await page.waitForTimeout(700)
