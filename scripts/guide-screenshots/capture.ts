@@ -41,6 +41,7 @@ import quickStart from './guides/quick-start'
 import settings from './guides/settings'
 import sharingAndOrganizing from './guides/sharing-and-organizing'
 import skills from './guides/skills'
+import slackManual from './guides/slack-manual'
 import integrations from './guides/integrations'
 import marketplace, { agentCategories, agentMarketplace } from './guides/marketplace'
 import mcp from './guides/mcp'
@@ -80,6 +81,7 @@ const GUIDES: Record<string, GuideRunner> = {
   'quick-start': quickStart,
   'sharing-and-organizing': sharingAndOrganizing,
   skills,
+  'slack-manual': slackManual,
   voice,
 }
 

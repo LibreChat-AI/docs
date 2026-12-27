@@ -238,8 +238,8 @@ async function creating({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await page.getByTestId('automations-create-menu').click()
   await page.getByRole('menuitem', { name: 'Schedule', exact: true }).waitFor()
   await page.waitForTimeout(500)
-  await snapshot(page, 'menu')
-  await shoot('new-automation-menu')
+  await snapshot(page, 'new-automation-menu-open')
+  await shoot('new-automation-menu-open')
   await page.getByRole('menuitem', { name: 'Schedule', exact: true }).click()
 
   const form = editor(page)
@@ -268,13 +268,17 @@ async function creating({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await page.setViewportSize(DESKTOP)
 }
 
-/** The schedule list, the editor of a saved schedule, and the time picker. */
-async function managing({ page, baseURL, shoot }: GuideContext): Promise<void> {
+/** The schedule list with a row menu open. */
+async function panelMenu({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await openPanel(page, baseURL)
   await openRowMenu(page, 'Weekly status summary')
-  await shoot('automations-panel')
+  await shoot('automations-panel-menu')
   await page.keyboard.press('Escape')
+}
 
+/** The editor of a saved schedule and its time picker. */
+async function managing({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  await openPanel(page, baseURL)
   await openRow(page, 'Weekly status summary')
   const form = editor(page)
   await form.waitFor()
@@ -297,8 +301,8 @@ async function running({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await menu.getByRole('menuitem', { name: 'Run now' }).click()
   await page.getByText('Run started').first().waitFor()
   await page.waitForTimeout(500)
-  await snapshot(page, 'run-started')
-  await shoot('run-started')
+  await snapshot(page, 'run-started-toast')
+  await shoot('run-started-toast')
   const done = await waitForRun(page, 'Morning briefing', ['success'])
 
   await page.setViewportSize(TALL)
@@ -663,8 +667,35 @@ async function backgroundSignIn({ page, baseURL, mongoURI, shoot }: GuideContext
   await snapshot(page, 'sign-in-done')
 }
 
+/** Only the new-automation menu and the run-started toast (without overwriting other shots). */
+async function menuAndRunStarted({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  await openPanel(page, baseURL)
+  await page.getByTestId('automations-create-menu').click()
+  await page.getByRole('menuitem', { name: 'Schedule', exact: true }).waitFor()
+  await page.waitForTimeout(500)
+  await snapshot(page, 'new-automation-menu-open')
+  await shoot('new-automation-menu-open')
+  await page.keyboard.press('Escape')
+
+  await createSchedule(page, {
+    name: 'Morning briefing',
+    agent_id: await createAgent(page, 'Briefing Assistant', 'Prepares concise briefings.'),
+    prompt: BRIEFING_PROMPT,
+    cadence: { frequency: 'weekdays', hour: 9, minute: 0 },
+  })
+  await openPanel(page, baseURL)
+  const menu = await openRowMenu(page, 'Morning briefing')
+  await menu.getByRole('menuitem', { name: 'Run now' }).click()
+  await page.getByText('Run started').first().waitFor()
+  await page.waitForTimeout(500)
+  await snapshot(page, 'run-started-toast')
+  await shoot('run-started-toast')
+  await waitForRun(page, 'Morning briefing', ['success'])
+}
+
 const SECTIONS: Record<string, (ctx: GuideContext) => Promise<void>> = {
   creating,
+  panel: panelMenu,
   managing,
   running,
   trouble,
@@ -737,6 +768,14 @@ export default async function automations(ctx: GuideContext): Promise<void> {
   // because they create what it needs and `backgroundSignIn` leaves no account to reuse.
   const names = Object.keys(SECTIONS)
   const steps = process.env.GUIDE_STEPS?.trim()
+  if (steps === 'menu-and-run-started') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await prepare(page)
+    await menuAndRunStarted(ctx)
+    return
+  }
   const chosen = steps ? steps.split(',').map((name) => name.trim()) : names
   const unknown = chosen.filter((name) => !names.includes(name))
   if (unknown.length > 0) {

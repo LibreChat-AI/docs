@@ -477,10 +477,28 @@ async function closeDialog(page: Page) {
 
 export default async function integrations(ctx: GuideContext) {
   const { page, shoot } = ctx
+  const onlyStep = process.env.GUIDE_STEPS?.trim()
   const state = { links: false, pulls: false, github: false }
   await routeDemoData(page, state)
   await freshDemoAccount(ctx)
   await page.setViewportSize({ width: 1280, height: 1100 })
+
+  if (onlyStep === 'linked-slack') {
+    state.links = true
+    await page.reload()
+    await openSettings(page, 'Integrations')
+    await page.waitForTimeout(2500)
+    await settingsPanel(page)
+      .getByRole('button', { name: /Slack/ })
+      .filter({ hasText: /Manage|View/ })
+      .first()
+      .click()
+    await topDialog(page).getByRole('heading', { name: 'Slack connections' }).waitFor()
+    await page.waitForTimeout(1000)
+    await settle(page)
+    await shoot('integrations-slack-connections', { clip: topDialog(page), padding: 0 })
+    return
+  }
 
   // The tab, connected and available providers.
   await openSettings(page, 'Integrations')
@@ -663,7 +681,7 @@ export default async function integrations(ctx: GuideContext) {
     .click()
   await page.waitForTimeout(1500)
   await settle(page)
-  await shoot('integrations-linked-slack', { clip: topDialog(page), padding: 0 })
+  await shoot('integrations-slack-connections', { clip: topDialog(page), padding: 0 })
   await closeDialog(page)
   await closeDialog(page)
 

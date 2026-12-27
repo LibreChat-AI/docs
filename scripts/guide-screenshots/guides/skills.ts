@@ -238,8 +238,11 @@ export default async function skills({
   await openSkillsPanel(page)
   await page.getByText('No skills yet', { exact: true }).waitFor()
   await settle(page)
-  await snapshot(page, 'skills-empty')
-  await shoot('skills-empty')
+  await snapshot(page, 'skills-empty-panel')
+  await shoot('skills-empty-panel')
+  if (process.env.GUIDE_STEPS?.trim() === 'empty') {
+    return
+  }
 
   // --- New skill -------------------------------------------------------------
   await openCreateMenu('New skill')

@@ -172,6 +172,23 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
 
   // --- The picker -----------------------------------------------------------
   await newChat(page, baseURL)
+  if (process.env.GUIDE_STEPS?.trim() === 'pinned-sidebar') {
+    await openPicker(page)
+    const openai = await openEndpoint(page, 'OpenAI')
+    const row = openai.getByRole('option', { name: /^gpt-4\.1/ })
+    await row.hover()
+    await page.waitForTimeout(400)
+    await row.getByRole('button', { name: 'Pin' }).click()
+    await page.waitForTimeout(600)
+    await closeMenus(page)
+    await newChat(page, baseURL)
+    await page.getByText('Pinned', { exact: true }).first().waitFor({ timeout: 15_000 })
+    await settle(page, 600)
+    await snapshot(page, 'pinned-sidebar-chat')
+    await shoot('pinned-sidebar-chat')
+    return
+  }
+
   const menu = await openPicker(page)
   const openai = await openEndpoint(page, 'OpenAI')
   await snapshot(page, 'picker')
@@ -228,8 +245,8 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await newChat(page, baseURL)
   await page.getByText('Pinned', { exact: true }).first().waitFor({ timeout: 15_000 })
   await settle(page, 600)
-  await snapshot(page, 'pinned')
-  await shoot('pinned-sidebar')
+  await snapshot(page, 'pinned-sidebar-chat')
+  await shoot('pinned-sidebar-chat')
 
   // --- Switch models mid-conversation ------------------------------------------
   await send(page, 'Write a product description for an insulated water bottle.')
