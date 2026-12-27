@@ -285,7 +285,12 @@ const install = (api: Api, { listingId }: Published) =>
 /** Lets regular users share these resources, so they can offer a listing to all users. */
 async function allowSharing(admin: Api): Promise<void> {
   for (const path of ['prompts', 'skills', 'agents']) {
-    await admin('PUT', `/api/roles/USER/${path}`, { SHARE: true, SHARE_PUBLIC: true })
+    await admin('PUT', `/api/roles/USER/${path}`, {
+      USE: true,
+      CREATE: true,
+      SHARE: true,
+      SHARE_PUBLIC: true,
+    })
   }
   await admin('PUT', '/api/roles/USER/people-picker', { VIEW_USERS: true, VIEW_GROUPS: true })
 }
@@ -350,12 +355,22 @@ export default async function marketplace(ctx: GuideContext) {
     await shoot(name, { clip: dialog, padding: 24 })
   }
   const listing = ({ slug }: Published) => `${MARKETPLACE}/l/${slug}`
+  const selected = process.env.GUIDE_STEPS?.trim()
+    ? new Set(
+        process.env.GUIDE_STEPS.split(',')
+          .map((step) => step.trim())
+          .filter(Boolean),
+      )
+    : null
+  const want = (step: string) => selected == null || selected.has(step)
 
   const { alex, sam, morgan } = await prepareAccounts(ctx)
 
   // --- Nothing published yet ---------------------------------------------------
-  await goto(MARKETPLACE, page.getByText('No listings yet'))
-  await shoot('marketplace-empty')
+  if (want('empty')) {
+    await goto(MARKETPLACE, page.getByText('No listings yet'))
+    await shoot('marketplace-empty')
+  }
 
   // --- Sam's listings, approved by Morgan --------------------------------------
   const [explain, notes] = [
@@ -390,56 +405,85 @@ export default async function marketplace(ctx: GuideContext) {
   await shareWithEveryone(sam, 'agent', await createAgent(sam, SHARED_AGENT))
 
   // --- Browse, filter, search --------------------------------------------------
-  await goto(MARKETPLACE, heading('Promoted'))
-  await page.getByRole('link', { name: 'sql-review' }).waitFor()
-  await shoot('marketplace-browse')
+  if (want('browse')) {
+    await goto(MARKETPLACE, heading('Promoted'))
+    await page.getByRole('link', { name: 'sql-review' }).waitFor()
+    await shoot('marketplace-browse')
 
-  await button(/^Filters/).click()
-  await page.getByRole('menu').waitFor()
-  await page.waitForTimeout(500)
-  await shoot('marketplace-filters')
-  await page.keyboard.press('Escape')
+    await button(/^Filters/).click()
+    await page.getByRole('menu').waitFor()
+    await page.waitForTimeout(500)
+    await shoot('marketplace-filters')
+    await page.keyboard.press('Escape')
 
-  await goto(`${MARKETPLACE}?q=invoices`, page.getByText('No matching listings'))
-  await shoot('marketplace-no-matches')
+    await goto(`${MARKETPLACE}?q=invoices`, page.getByText('No matching listings'))
+    await shoot('marketplace-no-matches')
 
-  await goto(`${MARKETPLACE}?kind=agent`, page.getByText(SHARED_AGENT.card.name))
-  await shoot('marketplace-agents-tab')
+    await goto(`${MARKETPLACE}?kind=agent`, page.getByText(SHARED_AGENT.card.name))
+    await shoot('marketplace-agents-tab')
+  }
 
   // --- One listing, and installing it ------------------------------------------
-  await goto(listing(support), heading(SUPPORT_AGENT.card.name))
-  await page.getByText('brand-guidelines').first().waitFor()
-  await shoot('listing-page')
+  if (want('install')) {
+    await goto(listing(support), heading(SUPPORT_AGENT.card.name))
+    await page.getByText('brand-guidelines').first().waitFor()
+    await shoot('listing-page')
 
-  await button('Install').click()
-  await dialog.getByText('Will install and turn on').waitFor({ timeout: 20_000 })
-  await shootDialog('install-agent')
-  await closeDialog(page)
+    await button('Install').click()
+    await dialog.getByText('Will install and turn on').waitFor({ timeout: 20_000 })
+    await shootDialog('install-agent')
+    await closeDialog(page)
 
-  await goto(listing(sql), heading('sql-review'))
-  await button('Install').click()
-  await inDialog('Install').click()
-  await dialog.getByText('Skill installed').waitFor({ timeout: 30_000 })
-  await dialog.getByRole('switch', { name: 'Use in chat' }).waitFor()
-  await shootDialog('install-skill-done')
-  await closeDialog(page)
+    await goto(listing(sql), heading('sql-review'))
+    await button('Install').click()
+    await inDialog('Install').click()
+    await dialog.getByText('Skill installed').waitFor({ timeout: 30_000 })
+    await dialog.getByRole('switch', { name: 'Use in chat' }).waitFor()
+    await shootDialog('install-skill-done')
+    await closeDialog(page)
+  } else if (want('rights')) {
+    await install(alex, sql)
+  }
 
   // --- A newer version of something installed -----------------------------------
-  await install(alex, explain)
-  await sam('POST', `/api/marketplace/listings/${explain.listingId}/versions`, {
-    card: { summary: 'Plain-language overview of any topic, with an example' },
-    changelog: 'Clearer summary, and a better everyday example.',
-  })
-  await goto(listing(explain), button('Update'))
-  await shoot('listing-update')
-  await button('Update').click()
-  await dialog.getByText('What changed').waitFor()
-  await shootDialog('update-dialog')
-  await closeDialog(page)
-  await button('Uninstall').click()
-  await dialog.getByText('Also delete my copy').waitFor()
-  await shootDialog('uninstall-dialog')
-  await closeDialog(page)
+  if (want('update')) {
+    await install(alex, explain)
+    await sam('POST', `/api/marketplace/listings/${explain.listingId}/versions`, {
+      card: { summary: 'Plain-language overview of any topic, with an example' },
+      changelog: 'Clearer summary, and a better everyday example.',
+    })
+    await goto(listing(explain), button('Update'))
+    await shoot('listing-update')
+    await button('Update').click()
+    await dialog.getByText('What changed').waitFor()
+    await shootDialog('update-dialog')
+    await closeDialog(page)
+    await button('Uninstall').click()
+    await dialog.getByText('Also delete my copy').waitFor()
+    await shootDialog('uninstall-dialog')
+    await closeDialog(page)
+  }
+
+  // --- Missing create right: Install off (via required skill), delete copy off ---
+  if (want('rights')) {
+    await morgan('PUT', '/api/roles/USER/skills', { CREATE: false })
+    try {
+      await goto(listing(support), page.getByText("You don't have permission to create skills"))
+      await shoot('listing-no-create')
+
+      await goto(listing(sql), button('Uninstall'))
+      await button('Uninstall').click()
+      await dialog.getByText("You don't have permission to delete your copy").waitFor()
+      await shootDialog('uninstall-no-delete')
+      await closeDialog(page)
+    } finally {
+      await morgan('PUT', '/api/roles/USER/skills', { CREATE: true })
+    }
+  }
+
+  if (selected != null && !['report', 'publish', 'moderate'].some((step) => want(step))) {
+    return
+  }
 
   // --- Report a listing ---------------------------------------------------------
   await goto(listing(trip), heading(TRIP_AGENT.card.name))
