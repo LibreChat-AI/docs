@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const nl: UIStrings = {
   nav: {
@@ -69,7 +70,10 @@ export const nl: UIStrings = {
       contribute: 'Bijdragen',
     },
     items: {
-      quickStart: { title: 'Snelstart', description: 'Docker-installatie in 5 minuten' },
+      quickStart: {
+        title: 'Snelstart',
+        description: 'Stel LibreChat in met Docker, npm of Railway',
+      },
       local: { title: 'Lokale installatie', description: 'Docker, npm en Helm Chart' },
       remote: { title: 'Remote hosting', description: 'DigitalOcean, Railway en meer' },
       configuration: {
@@ -96,7 +100,6 @@ export const nl: UIStrings = {
     methods: {
       docker: {
         tag: 'Aanbevolen',
-        time: '~5 min',
         description: 'Alles inbegrepen — MongoDB, MeiliSearch en RAG API draaien automatisch.',
         steps: [
           'Clone de repository',
@@ -108,7 +111,6 @@ export const nl: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 min',
         description:
           'Handmatige installatie met Node.js. Vereist aparte MongoDB- en MeiliSearch-instanties.',
         steps: [
@@ -117,16 +119,21 @@ export const nl: UIStrings = {
           'Voer npm run backend uit',
           'Open localhost:3080 en registreer',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB-instantie'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB-instantie'],
       },
       railway: {
         tag: 'Eén klik',
-        time: '~3 min',
         description:
           'Deploy direct naar de cloud. Geen lokale installatie, geen Docker, geen servers om te beheren.',
         steps: ['Klik op de deployknop', 'Verbind je GitHub', 'Stel omgevingsvariabelen in'],
         prereqs: ['Railway-account', 'GitHub-account'],
       },
+    },
+    tryDemo: {
+      title: 'Wil je het gewoon proberen?',
+      description:
+        'Chat in de gratis gehoste demo op chat.librechat.ai. Geen installatie nodig. Alleen voor evaluatie, niet voor productiegebruik.',
+      newTab: '(opent in een nieuw tabblad)',
     },
     afterInstallationHeading: 'Na installatie',
     connectProviders: {
@@ -255,9 +262,9 @@ export const nl: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Het open-source AI-platform',
+    metaTitle: 'LibreChat: open-source, zelfgehost alternatief voor ChatGPT',
     metaDescription:
-      'LibreChat brengt al je AI-gesprekken samen in één uniforme, aanpasbare interface.',
+      'Draai je eigen AI-chat met OpenAI, Anthropic, Google en lokale modellen. LibreChat is gratis, open source en zelfgehost, met agents, MCP en single sign-on.',
     starOnGitHub: 'Ster geven op GitHub',
     starAria: 'Geef LibreChat een ster op GitHub — {count} sterren',
     heroTitleTop: 'Het open-source',
@@ -340,7 +347,7 @@ export const nl: UIStrings = {
     githubAria: 'LibreChat op GitHub',
     discordAria: 'LibreChat op Discord',
     ctaHeading: 'Begin met bouwen met LibreChat',
-    ctaSubtitle: 'Ga in enkele minuten aan de slag met onze snelstartgids',
+    ctaSubtitle: 'Ga aan de slag met onze snelstartgids',
     quickstartGuide: 'Snelstartgids',
     quickstartAria: 'Lees de snelstartgids',
   },

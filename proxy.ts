@@ -108,11 +108,6 @@ export default function proxy(request: NextRequest, event: NextFetchEvent) {
   // it, otherwise the route handler gets a slug that still ends in .md and 404s.
   if (pathname.endsWith('.md') || pathname.endsWith('.mdx')) return NextResponse.next()
 
-  // Serve curated Markdown for content-negotiated homepage requests.
-  if (isMarkdownPreferred(request) && pathname === '/') {
-    return rewriteToMarkdown(request, '/llms.txt')
-  }
-
   // Serve raw Markdown for content-negotiated docs requests (LLM/agent tooling).
   if (isMarkdownPreferred(request) && (pathname === '/docs' || pathname.startsWith('/docs/'))) {
     const rest = pathname.slice('/docs'.length)
@@ -141,7 +136,7 @@ export default function proxy(request: NextRequest, event: NextFetchEvent) {
       response = NextResponse.redirect(url, 307)
     }
     response.headers.set('Cache-Control', 'private, no-store')
-    response.headers.set('Vary', 'Accept, Cookie, Accept-Language')
+    response.headers.set('Vary', 'Cookie, Accept-Language')
     return response
   }
 

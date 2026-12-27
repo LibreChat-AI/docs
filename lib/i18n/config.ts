@@ -19,6 +19,9 @@ export const TARGET_LOCALES = [
   'tr',
 ] as const
 
+/** Front matter values that hold prose. Every other key is copied unchanged. */
+export const TRANSLATED_FRONTMATTER_KEYS = ['title', 'seoTitle', 'description'] as const
+
 /**
  * Bump to intentionally invalidate the whole translation memory (e.g. after a
  * prompt or model change). It is mixed into every block hash. Bumped to 2 with

@@ -7,6 +7,8 @@ import { AuthorSocialLinks } from '@/components/authors/AuthorSocialLinks'
 import { authors, getAuthorById } from '@/lib/authors'
 import { getAuthorAccent } from '@/lib/author-profile'
 import { cn } from '@/lib/utils'
+import { JsonLd } from '@/components/JsonLd'
+import { breadcrumbSchema } from '@/lib/structured-data'
 import type { Metadata } from 'next'
 
 interface AuthorPageProps {
@@ -30,6 +32,7 @@ export async function generateMetadata({ params }: AuthorPageProps): Promise<Met
   return {
     title: author.name,
     description: author.bio,
+    alternates: { canonical: `/authors/${author.id}` },
     openGraph: {
       title: `${author.name} | LibreChat`,
       description: author.bio,
@@ -54,6 +57,13 @@ export default async function AuthorPage({ params }: AuthorPageProps) {
       tabIndex={-1}
       className="relative isolate min-h-dvh overflow-hidden bg-background"
     >
+      <JsonLd
+        data={breadcrumbSchema([
+          { name: 'Home', url: '/' },
+          { name: 'Authors', url: '/authors' },
+          { name: author.name, url: `/authors/${author.id}` },
+        ])}
+      />
       <div
         aria-hidden="true"
         className="absolute inset-0 -z-10 bg-[linear-gradient(115deg,hsl(var(--background))_0%,hsl(var(--muted))_52%,hsl(var(--background))_100%)]"

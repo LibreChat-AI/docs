@@ -40,7 +40,7 @@ test.describe('Security feature pages', () => {
           await image.scrollIntoViewIfNeeded()
           await expect(image, `${path} ${colorScheme}`).toHaveAttribute(
             'src',
-            new RegExp(`-${colorScheme}\\.png$`),
+            new RegExp(`-${colorScheme}\\.(png|webp)$`),
           )
           await expect
             .poll(() => image.evaluate((img) => (img as HTMLImageElement).naturalWidth))

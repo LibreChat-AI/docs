@@ -169,6 +169,10 @@ Docs live in `content/docs/` and are grouped by section. Each directory has a `m
 
 Only pages listed in the `pages` array appear in the sidebar, in the order given.
 
+**User guides:** end-user guides in `content/docs/user_guides/` start from `scripts/guide-screenshots/TEMPLATE.mdx` and get their light and dark screenshots from `pnpm guide-shots <guide>` (see `scripts/guide-screenshots/README.md`).
+
+**Titles and descriptions:** `title` is the page heading and the sidebar name. Add `seoTitle` when a search result needs more words than the heading, for example `title: Ollama` with `seoTitle: 'Ollama: Chat with Local Models in LibreChat'`. It only changes the `<title>` and the social title. Without `LibreChat` in it, the site name is appended. Write a `description` of about 110 to 160 characters for every page.
+
 **Localization:** English (`.mdx`) is the source of truth. Translated pages use a locale suffix (for example `index.es.mdx`), and each locale's search index only includes pages that have a real translated file. Keep new content in English and let the translation workflow handle the rest.
 
 ## Docs Versions
@@ -179,7 +183,11 @@ Only pages listed in the `pages` array appear in the sidebar, in the order given
 `/v0.8.5/docs/quick_start`. Version ids match `v<major>.<minor>[.<patch>|.x][-rc<n>]`; the
 switcher orders them newest-first, with a release ranked above its own candidates.
 
-Publish one with:
+Snapshots are published automatically: the daily `Sync docs archive` workflow runs
+`pnpm docs:archive:sync`, which archives every LibreChat release and release candidate newer than
+the newest snapshot, each from the last docs commit before that release was published, and opens a
+PR. A release's candidate snapshots stay until the final release is archived, then that PR removes
+them. To publish one by hand:
 
 ```bash
 pnpm docs:archive v0.8.5 --ref=<commit-or-tag>
@@ -205,8 +213,9 @@ Two limits are worth knowing:
   (`next/image`, `@/components/...`) from the docs they snapshot, which on-demand compilation
   cannot resolve, so the collection is bundled like the live docs. `pnpm build` therefore runs with
   `--max-old-space-size=8192`. The bundle also has a hard ceiling: with 17 archived versions webpack
-  fails with `RangeError: Invalid string length`, so only final releases are archived and a
-  release's candidate snapshots are deleted once it ships (see `content/docs-archive/README.md`).
+  fails with `RangeError: Invalid string length`, so only final releases stay archived: a
+  release's candidate snapshots are kept while it is in testing and deleted once it ships (see
+  `content/docs-archive/README.md`).
 
 ## Available Scripts
 
@@ -228,6 +237,7 @@ Two limits are worth knowing:
 | `pnpm web-bot-auth:keygen`  | Generate an Ed25519 Web Bot Auth private JWK                 |
 | `pnpm translate`            | Generate translations from the English source                |
 | `pnpm docs:archive`         | Snapshot the English docs into `content/docs-archive`        |
+| `pnpm docs:archive:sync`    | Archive new LibreChat releases, drop superseded candidates   |
 
 The config version is sourced from the newest `content/changelog/config_v*.mdx` entry, whose
 `version:` frontmatter must match its filename. Never hand-edit the `version:` line in a docs

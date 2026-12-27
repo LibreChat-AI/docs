@@ -58,12 +58,25 @@ describe('proxy routing', () => {
     return response
   }
 
-  it('rewrites negotiated homepage requests to the curated Markdown index', async () => {
+  it('keeps HTML on the homepage even when Markdown is preferred', async () => {
     const response = await runProxy('/', { accept: 'text/markdown' })
 
-    expect(response.headers.get('x-middleware-rewrite')).toBe('https://www.librechat.ai/llms.txt')
+    expect(response.headers.get('x-middleware-next')).toBe('1')
+    expect(response.headers.get('x-middleware-rewrite')).toBeNull()
     expect(response.headers.get('cache-control')).toBe('private, no-store')
-    expect(response.headers.get('vary')).toBe('Accept')
+    expect(response.headers.get('vary')).toBe('Cookie, Accept-Language')
+  })
+
+  it('keeps homepage locale redirects when Markdown is preferred', async () => {
+    const response = await runProxy('/', {
+      accept: 'text/markdown',
+      'accept-language': 'de-DE,de;q=0.9',
+    })
+
+    expect(response.status).toBe(307)
+    expect(response.headers.get('location')).toBe('https://www.librechat.ai/de')
+    expect(response.headers.get('cache-control')).toBe('private, no-store')
+    expect(response.headers.get('vary')).toBe('Cookie, Accept-Language')
   })
 
   it('keeps HTML as the default homepage representation', async () => {
@@ -71,11 +84,11 @@ describe('proxy routing', () => {
 
     expect(response.headers.get('x-middleware-next')).toBe('1')
     expect(response.headers.get('x-middleware-rewrite')).toBeNull()
-    expect(response.headers.get('vary')).toContain('Accept')
+    expect(response.headers.get('vary')).toBe('Cookie, Accept-Language')
   })
 
   it('rejects Markdown when its quality value is zero', async () => {
-    const response = await runProxy('/', {
+    const response = await runProxy('/docs/local/docker', {
       accept: 'text/markdown;q=0, text/html;q=1',
     })
 

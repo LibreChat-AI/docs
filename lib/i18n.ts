@@ -43,6 +43,15 @@ export function hasLocalizedHome(lang?: string): boolean {
 }
 
 /**
+ * The language of the content under a `[lang]` route segment. Only translated pages are
+ * served under a locale (untranslated ones redirect to English), and the same segment
+ * carries archived version ids, which are English.
+ */
+export function contentLanguage(segment?: string): string {
+  return segment && i18n.languages.includes(segment) ? segment : i18n.defaultLanguage
+}
+
+/**
  * Prefix an internal `/docs` path with the active locale so links from
  * localized surfaces (landing page CTAs, navbar, footer) keep the reader in
  * their language instead of dropping them onto the prefix-less English docs.

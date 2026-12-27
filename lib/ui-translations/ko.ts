@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const ko: UIStrings = {
   nav: {
@@ -69,7 +70,10 @@ export const ko: UIStrings = {
       contribute: '기여',
     },
     items: {
-      quickStart: { title: '빠른 시작', description: '5분 Docker 설정' },
+      quickStart: {
+        title: '빠른 시작',
+        description: 'Docker, npm 또는 Railway로 LibreChat 설정',
+      },
       local: { title: '로컬 설치', description: 'Docker, npm, Helm Chart' },
       remote: { title: '원격 호스팅', description: 'DigitalOcean, Railway 등' },
       configuration: {
@@ -96,7 +100,6 @@ export const ko: UIStrings = {
     methods: {
       docker: {
         tag: '추천',
-        time: '~5분',
         description:
           '모든 것이 포함되어 있습니다 — MongoDB, MeiliSearch, RAG API가 자동으로 실행됩니다.',
         steps: [
@@ -109,7 +112,6 @@ export const ko: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20분',
         description:
           'Node.js를 사용한 수동 설정입니다. 별도의 MongoDB 및 MeiliSearch 인스턴스가 필요합니다.',
         steps: [
@@ -118,15 +120,20 @@ export const ko: UIStrings = {
           'npm run backend 실행',
           'localhost:3080을 열고 계정 등록',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB 인스턴스'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB 인스턴스'],
       },
       railway: {
         tag: '원클릭',
-        time: '~3분',
         description: '클라우드에 즉시 배포합니다. 로컬 설정, Docker, 관리할 서버가 필요 없습니다.',
         steps: ['배포 버튼 클릭', 'GitHub 연결', '환경 변수 설정'],
         prereqs: ['Railway 계정', 'GitHub 계정'],
       },
+    },
+    tryDemo: {
+      title: '일단 사용해 보고 싶으신가요?',
+      description:
+        'chat.librechat.ai의 무료 호스팅 데모에서 채팅해 보세요. 설치가 필요 없습니다. 평가용으로만 제공되며 프로덕션용이 아닙니다.',
+      newTab: '(새 탭에서 열림)',
     },
     afterInstallationHeading: '설치 후',
     connectProviders: {
@@ -252,9 +259,9 @@ export const ko: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - 오픈소스 AI 플랫폼',
+    metaTitle: 'LibreChat: 오픈소스 셀프 호스팅 ChatGPT 대안',
     metaDescription:
-      'LibreChat은 모든 AI 대화를 하나의 통합되고 사용자 지정 가능한 인터페이스로 모읍니다.',
+      'OpenAI, Anthropic, Google 및 로컬 모델로 나만의 AI 채팅을 운영하세요. LibreChat은 무료 오픈소스 셀프 호스팅 앱으로 에이전트, MCP, 싱글 사인온을 지원합니다.',
     starOnGitHub: 'GitHub에서 스타 주기',
     starAria: 'GitHub에서 LibreChat에 스타 주기 — {count}개 스타',
     heroTitleTop: '오픈소스',
@@ -334,7 +341,7 @@ export const ko: UIStrings = {
     githubAria: 'GitHub의 LibreChat',
     discordAria: 'Discord의 LibreChat',
     ctaHeading: 'LibreChat으로 구축 시작',
-    ctaSubtitle: '빠른 시작 가이드로 몇 분 안에 실행하세요',
+    ctaSubtitle: '빠른 시작 가이드로 LibreChat을 실행하세요',
     quickstartGuide: '빠른 시작 가이드',
     quickstartAria: '빠른 시작 가이드 읽기',
   },

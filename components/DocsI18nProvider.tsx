@@ -3,6 +3,7 @@
 import { I18nProvider } from 'fumadocs-ui/contexts/i18n'
 import { usePathname, useRouter } from 'next/navigation'
 import type { ReactNode } from 'react'
+import { localesForSlug, type LocaleAvailability } from '@/lib/docs-client-data'
 import { i18n, LOCALE_NAMES, rememberLocale } from '@/lib/i18n'
 import { uiI18n } from '@/lib/ui-i18n'
 
@@ -23,7 +24,7 @@ const allLocales = i18n.languages.map((locale) => ({
  *    canonical, prefix-less URL.
  *
  * 2. Per-page locale list: only offer locales that actually have a translation
- *    for the page being viewed (`availableLocales`, keyed by slug-path), plus the
+ *    for the page being viewed (`availableLocales`, looked up by slug-path), plus the
  *    current locale as a safety net. Without this the switcher lists every
  *    language and most pages are untranslated, so the choice just bounces the
  *    reader straight back to English.
@@ -38,7 +39,7 @@ export function DocsI18nProvider({
   children,
 }: {
   locale: string
-  availableLocales: Record<string, string[]>
+  availableLocales: LocaleAvailability
   children: ReactNode
 }) {
   const router = useRouter()
@@ -51,7 +52,7 @@ export function DocsI18nProvider({
   if (i18n.languages.includes(segments[0])) segments.shift()
   const slug = segments.slice(1).join('/')
 
-  const available = availableLocales[slug] ?? [i18n.defaultLanguage]
+  const available = localesForSlug(availableLocales, slug, i18n.languages, i18n.defaultLanguage)
   const locales = allLocales.filter(
     (item) => available.includes(item.locale) || item.locale === locale,
   )

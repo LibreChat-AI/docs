@@ -18,9 +18,11 @@ import {
 import { HomeLayout } from 'fumadocs-ui/layouts/home'
 import { baseOptions } from '@/app/layout.config'
 import FooterMenu from '@/components/FooterMenu'
+import { JsonLd } from '@/components/JsonLd'
 import Discord from '@/components/icons/discord'
 import X from '@/components/icons/x'
 import { ogImageUrl } from '@/lib/og'
+import { breadcrumbSchema } from '@/lib/structured-data'
 import type { Metadata } from 'next'
 
 export const metadata: Metadata = {
@@ -33,6 +35,7 @@ export const metadata: Metadata = {
       'LibreChat is a free, open-source AI platform that brings together all your AI conversations in one unified, customizable interface.',
     images: [ogImageUrl({ title: 'About LibreChat' })],
   },
+  alternates: { canonical: '/about' },
 }
 
 async function getGitHubData(): Promise<{
@@ -483,6 +486,12 @@ export default async function AboutPage() {
 
   return (
     <HomeLayout {...baseOptions}>
+      <JsonLd
+        data={breadcrumbSchema([
+          { name: 'Home', url: '/' },
+          { name: 'About', url: '/about' },
+        ])}
+      />
       <main id="main-content" tabIndex={-1} className="min-h-screen">
         <HeroSection />
         <StatsSection stars={stars} forks={forks} contributors={contributors} />

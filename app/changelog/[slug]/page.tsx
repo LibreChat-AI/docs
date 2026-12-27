@@ -5,6 +5,7 @@ import { changelog } from '@/lib/source'
 import { JsonLd } from '@/components/JsonLd'
 import { articleSchema, breadcrumbSchema } from '@/lib/structured-data'
 import { ogImageUrl } from '@/lib/og'
+import { changelogSearchPage, searchTitle, searchTitleText } from '@/lib/search-title'
 import type { Metadata } from 'next'
 
 interface PageProps {
@@ -93,14 +94,15 @@ export async function generateMetadata(props: PageProps): Promise<Metadata> {
   const entry = findEntry(params.slug)
   if (!entry) notFound()
 
+  const searchPage = changelogSearchPage(entry)
   const ogImage = entry.ogImage ?? ogImageUrl({ title: entry.title, type: 'changelog' })
 
   return {
-    title: entry.title,
+    title: searchTitle(searchPage),
     description: entry.description,
     alternates: { canonical: `/changelog/${params.slug}` },
     openGraph: {
-      title: entry.title,
+      title: searchTitleText(searchPage),
       description: entry.description,
       type: 'article',
       url: `/changelog/${params.slug}`,

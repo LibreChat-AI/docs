@@ -9,6 +9,8 @@ import { OptionTable } from '@/components/table'
 import { Frame } from '@/components/Frame'
 import { ThemeImage } from '@/components/ThemeImage'
 import { Video } from '@/components/Video'
+import { Availability } from '@/components/changelog/Availability'
+import { Fold } from '@/components/changelog/Fold'
 import { DocsHub } from '@/components/DocsHub'
 import { LocalInstallHub } from '@/components/LocalInstallHub'
 import { QuickStartHub } from '@/components/QuickStartHub'
@@ -21,6 +23,7 @@ import { CompatibilityMatrix } from '@/components/CompatibilityMatrix'
 import { ComponentPreview } from '@/components/component-preview'
 import { AnalyticsArchitecture } from '@/components/blog/AnalyticsArchitecture'
 import { SiteStats } from '@/components/blog/SiteStats'
+import { FlowDiagram, FlowNode } from '@/components/diagram/FlowDiagram'
 import type { ReactNode } from 'react'
 
 function mapCalloutType(type?: string): 'info' | 'warn' | 'error' {
@@ -235,7 +238,7 @@ function ImgCompat({ image: _, ...props }: { image?: boolean; [key: string]: any
   // Fumadocs' next/image wrapper. This adds click-to-zoom while correctly
   // handling both src forms — passing a plain <img> here would stringify the
   // static-import object into src="[object Object]".
-  return <ImageZoom {...(props as any)} />
+  return <ImageZoom {...props} />
 }
 
 export const mdxComponents = {
@@ -262,9 +265,13 @@ export const mdxComponents = {
   CompatibilityMatrix,
   AnalyticsArchitecture,
   SiteStats,
+  FlowDiagram,
+  FlowNode,
   Frame,
   ThemeImage,
   Video,
+  Availability,
+  Fold,
   Carousel,
   DocsHub,
   QuickStartHub,

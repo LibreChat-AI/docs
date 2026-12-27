@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const ja: UIStrings = {
   nav: {
@@ -70,7 +71,10 @@ export const ja: UIStrings = {
       contribute: '貢献',
     },
     items: {
-      quickStart: { title: 'クイックスタート', description: '5 分で Docker をセットアップ' },
+      quickStart: {
+        title: 'クイックスタート',
+        description: 'Docker、npm、または Railway で LibreChat をセットアップ',
+      },
       local: { title: 'ローカルインストール', description: 'Docker、npm、Helm Chart' },
       remote: { title: 'リモートホスティング', description: 'DigitalOcean、Railway など' },
       configuration: {
@@ -100,7 +104,6 @@ export const ja: UIStrings = {
     methods: {
       docker: {
         tag: '推奨',
-        time: '約5分',
         description: 'すべて込み — MongoDB、MeiliSearch、RAG API が自動で実行されます。',
         steps: [
           'リポジトリをクローン',
@@ -112,7 +115,6 @@ export const ja: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '約20分',
         description:
           'Node.js を使った手動セットアップ。MongoDB と MeiliSearch のインスタンスを個別に用意する必要があります。',
         steps: [
@@ -121,16 +123,21 @@ export const ja: UIStrings = {
           'npm run backend を実行',
           'localhost:3080 を開いてアカウント登録',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB インスタンス'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB インスタンス'],
       },
       railway: {
         tag: 'ワンクリック',
-        time: '約3分',
         description:
           'すぐにクラウドへデプロイ。ローカルのセットアップも Docker も、管理するサーバーも不要です。',
         steps: ['デプロイボタンをクリック', 'GitHub を接続', '環境変数を設定'],
         prereqs: ['Railway アカウント', 'GitHub アカウント'],
       },
+    },
+    tryDemo: {
+      title: 'まずは試してみたいですか？',
+      description:
+        'chat.librechat.ai の無料ホスト型デモでチャットできます。インストール不要です。評価専用であり、本番環境での利用は想定していません。',
+      newTab: '（新しいタブで開きます）',
     },
     afterInstallationHeading: 'インストール後',
     connectProviders: {
@@ -258,9 +265,9 @@ export const ja: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - オープンソースの AI プラットフォーム',
+    metaTitle: 'LibreChat：セルフホストできるオープンソースの ChatGPT 代替',
     metaDescription:
-      'LibreChat は、すべての AI 会話を統一されたカスタマイズ可能なインターフェースに集約します。',
+      'OpenAI、Anthropic、Google、ローカルモデルで自分専用の AI チャットを運用できます。LibreChat は無料のオープンソースでセルフホスト型。エージェント、MCP、シングルサインオンに対応しています。',
     starOnGitHub: 'GitHub でスター',
     starAria: 'GitHub で LibreChat にスター — {count} 個のスター',
     heroTitleTop: 'オープンソースの',
@@ -341,7 +348,7 @@ export const ja: UIStrings = {
     githubAria: 'GitHub の LibreChat',
     discordAria: 'Discord の LibreChat',
     ctaHeading: 'LibreChat で構築を始める',
-    ctaSubtitle: 'クイックスタートガイドで数分で立ち上げて実行',
+    ctaSubtitle: 'クイックスタートガイドで LibreChat を始めましょう',
     quickstartGuide: 'クイックスタートガイド',
     quickstartAria: 'クイックスタートガイドを読む',
   },

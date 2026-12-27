@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const tr: UIStrings = {
   nav: {
@@ -69,7 +70,10 @@ export const tr: UIStrings = {
       contribute: 'Katkıda bulun',
     },
     items: {
-      quickStart: { title: 'Hızlı Başlangıç', description: '5 dakikada Docker kurulumu' },
+      quickStart: {
+        title: 'Hızlı Başlangıç',
+        description: 'Docker, npm veya Railway ile LibreChat kurulumu',
+      },
       local: { title: 'Yerel Kurulum', description: 'Docker, npm ve Helm Chart' },
       remote: { title: 'Uzak Hosting', description: 'DigitalOcean, Railway ve daha fazlası' },
       configuration: {
@@ -96,7 +100,6 @@ export const tr: UIStrings = {
     methods: {
       docker: {
         tag: 'Önerilen',
-        time: '~5 dk',
         description: 'Her şey dahil — MongoDB, MeiliSearch ve RAG API otomatik olarak çalışır.',
         steps: [
           "Repository'yi klonla",
@@ -108,7 +111,6 @@ export const tr: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 dk',
         description: 'Node.js ile manuel kurulum. Ayrı MongoDB ve MeiliSearch örnekleri gerekir.',
         steps: [
           'Klonla ve bağımlılıkları yükle',
@@ -116,16 +118,21 @@ export const tr: UIStrings = {
           'npm run backend çalıştır',
           'localhost:3080 adresini açın ve kaydolun',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB örneği'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB örneği'],
       },
       railway: {
         tag: 'Tek tık',
-        time: '~3 dk',
         description:
           'Anında buluta dağıtın. Yerel kurulum yok, Docker yok, yönetilecek sunucu yok.',
         steps: ['Dağıtım düğmesine tıkla', "GitHub'ını bağla", 'Ortam değişkenlerini ayarla'],
         prereqs: ['Railway hesabı', 'GitHub hesabı'],
       },
+    },
+    tryDemo: {
+      title: 'Sadece denemek mi istiyorsunuz?',
+      description:
+        'chat.librechat.ai adresindeki ücretsiz barındırılan demoda sohbet edin. Kurulum gerekmez. Yalnızca değerlendirme amaçlıdır, üretim kullanımı için değildir.',
+      newTab: '(yeni sekmede açılır)',
     },
     afterInstallationHeading: 'Kurulumdan sonra',
     connectProviders: {
@@ -254,9 +261,9 @@ export const tr: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Open-source AI platformu',
+    metaTitle: 'LibreChat: açık kaynaklı, kendi sunucunuzda ChatGPT alternatifi',
     metaDescription:
-      'LibreChat, tüm AI konuşmalarınızı tek, birleşik ve özelleştirilebilir bir arayüzde toplar.',
+      'OpenAI, Anthropic, Google ve yerel modellerle kendi yapay zeka sohbetinizi çalıştırın. LibreChat ücretsiz, açık kaynaklı ve kendi sunucunuzda çalışır; ajanlar, MCP ve tek oturum açma sunar.',
     starOnGitHub: "GitHub'da yıldız ver",
     starAria: "GitHub'da LibreChat'e yıldız ver — {count} yıldız",
     heroTitleTop: 'Open-source',
@@ -339,7 +346,7 @@ export const tr: UIStrings = {
     githubAria: "GitHub'da LibreChat",
     discordAria: "Discord'da LibreChat",
     ctaHeading: 'LibreChat ile geliştirmeye başlayın',
-    ctaSubtitle: 'Hızlı başlangıç rehberimizle dakikalar içinde çalışır hale gelin',
+    ctaSubtitle: 'Hızlı başlangıç rehberimizle kurulumu tamamlayın',
     quickstartGuide: 'Hızlı başlangıç rehberi',
     quickstartAria: 'Hızlı başlangıç rehberini oku',
   },

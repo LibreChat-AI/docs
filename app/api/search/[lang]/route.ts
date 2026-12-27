@@ -1,6 +1,7 @@
 import { docsSource } from '@/lib/source'
 import { i18n } from '@/lib/i18n'
 import { SEARCH_LANGUAGE_BY_LOCALE } from '@/lib/search-languages'
+import { pruneSearchIndex } from '@/lib/search-index'
 import {
   createKoreanTokenizer,
   createPolishTokenizer,
@@ -17,6 +18,9 @@ import { createTokenizer as createJapaneseTokenizer } from '@orama/tokenizers/ja
 // — so a reader downloads only their own language (~2 MB gzipped, one Orama DB)
 // instead of the ~14 MB / six-DB combined blob. The client points its `from` at
 // /api/search/<locale> (see components/search-dialog.tsx).
+//
+// The exported database is pruned to the `content` property the client searches
+// (lib/search-index.ts); the unpruned English index was ~20 MB.
 //
 // This replaced the dynamic `GET` that rebuilt every locale index inside the
 // serverless function on each cold start, which exceeded the function's max
@@ -74,5 +78,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ lang: s
   const full = (await searchServer.export()) as ExportedData
   const locale = full.type === 'i18n' ? full.data[lang] : undefined
   // Keep the i18n envelope the static client expects; emit only this locale.
-  return Response.json({ type: 'i18n', data: locale ? { [lang]: locale } : {} })
+  // Drop the index structures the client never queries (see lib/search-index.ts) so the
+  // prerendered body stays well under Vercel's 20 MB limit.
+  return Response.json({ type: 'i18n', data: locale ? { [lang]: pruneSearchIndex(locale) } : {} })
 }

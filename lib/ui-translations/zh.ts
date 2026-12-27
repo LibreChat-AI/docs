@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const zh: UIStrings = {
   nav: {
@@ -70,7 +71,10 @@ export const zh: UIStrings = {
       contribute: '贡献',
     },
     items: {
-      quickStart: { title: '快速开始', description: '5 分钟完成 Docker 部署' },
+      quickStart: {
+        title: '快速开始',
+        description: '使用 Docker、npm 或 Railway 部署 LibreChat',
+      },
       local: { title: '本地安装', description: 'Docker、npm 和 Helm Chart' },
       remote: { title: '远程托管', description: 'DigitalOcean、Railway 等' },
       configuration: {
@@ -94,7 +98,6 @@ export const zh: UIStrings = {
     methods: {
       docker: {
         tag: '推荐',
-        time: '约 5 分钟',
         description: '一切尽在其中——MongoDB、MeiliSearch 和 RAG API 自动运行。',
         steps: [
           '克隆仓库',
@@ -106,7 +109,6 @@ export const zh: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '约 20 分钟',
         description: '使用 Node.js 手动部署。需要单独的 MongoDB 和 MeiliSearch 实例。',
         steps: [
           '克隆并安装依赖',
@@ -114,15 +116,20 @@ export const zh: UIStrings = {
           '运行 npm run backend',
           '打开 localhost:3080 并注册',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB 实例'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB 实例'],
       },
       railway: {
         tag: '一键部署',
-        time: '约 3 分钟',
         description: '即刻部署到云端。无需本地部署、无需 Docker、无需管理服务器。',
         steps: ['点击部署按钮', '连接你的 GitHub', '设置环境变量'],
         prereqs: ['Railway 账户', 'GitHub 账户'],
       },
+    },
+    tryDemo: {
+      title: '只想先试试？',
+      description:
+        '在 chat.librechat.ai 的免费托管演示中直接聊天，无需安装。仅供评估使用，不适用于生产环境。',
+      newTab: '（在新标签页中打开）',
     },
     afterInstallationHeading: '安装之后',
     connectProviders: {
@@ -246,8 +253,9 @@ export const zh: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - 开源 AI 平台',
-    metaDescription: 'LibreChat 将你所有的 AI 对话汇聚到一个统一、可定制的界面中。',
+    metaTitle: 'LibreChat：开源、可自托管的 ChatGPT 替代方案',
+    metaDescription:
+      '使用 OpenAI、Anthropic、Google 和本地模型运行你自己的 AI 聊天。LibreChat 免费、开源、可自托管，支持智能体、MCP 和单点登录。',
     starOnGitHub: '在 GitHub 上加星',
     starAria: '在 GitHub 上为 LibreChat 加星——{count} 颗星',
     heroTitleTop: '开源',
@@ -316,7 +324,7 @@ export const zh: UIStrings = {
     githubAria: 'GitHub 上的 LibreChat',
     discordAria: 'Discord 上的 LibreChat',
     ctaHeading: '开始用 LibreChat 进行构建',
-    ctaSubtitle: '借助我们的快速入门指南，几分钟内即可启动并运行',
+    ctaSubtitle: '借助我们的快速入门指南，启动并运行 LibreChat',
     quickstartGuide: '快速入门指南',
     quickstartAria: '阅读快速入门指南',
   },

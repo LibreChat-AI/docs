@@ -1,3 +1,4 @@
+import { Cpu } from 'lucide-react'
 import { Marquee } from '@/components/ui/marquee'
 import OpenAIIcon from '@/components/icons/providers/openai'
 import AnthropicIcon from '@/components/icons/providers/anthropic'
@@ -11,7 +12,6 @@ import OllamaIcon from '@/components/icons/providers/ollama'
 import OpenRouterIcon from '@/components/icons/providers/openrouter'
 import GroqIcon from '@/components/icons/providers/groq'
 import AnyscaleIcon from '@/components/icons/providers/anyscale'
-import ApipieIcon from '@/components/icons/providers/apipie'
 import CloudflareIcon from '@/components/icons/providers/cloudflare'
 import CohereIcon from '@/components/icons/providers/cohere'
 import DatabricksIcon from '@/components/icons/providers/databricks'
@@ -26,9 +26,11 @@ import NearAIIcon from '@/components/icons/providers/nearai'
 import NeuroChainIcon from '@/components/icons/providers/neurochain'
 import PerplexityIcon from '@/components/icons/providers/perplexity'
 import PortkeyIcon from '@/components/icons/providers/portkey'
+import ScalewayIcon from '@/components/icons/providers/scaleway'
 import ShuttleAIIcon from '@/components/icons/providers/shuttleai'
 import TogetherAIIcon from '@/components/icons/providers/togetherai'
 import TrueFoundryIcon from '@/components/icons/providers/truefoundry'
+import VercelIcon from '@/components/icons/providers/vercel'
 import VLLMIcon from '@/components/icons/providers/vllm'
 import VultrIcon from '@/components/icons/providers/vultr'
 
@@ -46,7 +48,6 @@ const providers = [
   { id: 'openrouter', name: 'OpenRouter', icon: OpenRouterIcon },
   { id: 'groq', name: 'Groq', icon: GroqIcon },
   { id: 'anyscale', name: 'Anyscale', icon: AnyscaleIcon },
-  { id: 'apipie', name: 'APIpie', icon: ApipieIcon },
   { id: 'cloudflare', name: 'Cloudflare Workers AI', icon: CloudflareIcon },
   { id: 'cohere', name: 'Cohere', icon: CohereIcon },
   { id: 'databricks', name: 'Databricks', icon: DatabricksIcon },
@@ -55,15 +56,18 @@ const providers = [
   { id: 'huggingface', name: 'Hugging Face', icon: HuggingFaceIcon },
   { id: 'lemonade', name: 'Lemonade', icon: LemonadeIcon },
   { id: 'litellm', name: 'LiteLLM', icon: LiteLLMIcon },
+  { id: 'llama-cpp', name: 'llama.cpp', icon: Cpu },
   { id: 'mlx', name: 'Apple MLX', icon: MLXIcon },
   { id: 'moonshot', name: 'Moonshot AI', icon: MoonshotIcon },
   { id: 'nearai', name: 'NEAR AI Cloud', icon: NearAIIcon },
   { id: 'neurochain', name: 'NeurochainAI', icon: NeuroChainIcon },
   { id: 'perplexity', name: 'Perplexity', icon: PerplexityIcon },
   { id: 'portkey', name: 'Portkey AI', icon: PortkeyIcon },
+  { id: 'scaleway', name: 'Scaleway', icon: ScalewayIcon },
   { id: 'shuttleai', name: 'ShuttleAI', icon: ShuttleAIIcon },
   { id: 'togetherai', name: 'Together AI', icon: TogetherAIIcon },
   { id: 'truefoundry', name: 'TrueFoundry', icon: TrueFoundryIcon },
+  { id: 'vercel', name: 'Vercel AI Gateway', icon: VercelIcon },
   { id: 'vllm', name: 'vLLM', icon: VLLMIcon },
   { id: 'vultrcloudinference', name: 'Vultr Cloud Inference', icon: VultrIcon },
 ]

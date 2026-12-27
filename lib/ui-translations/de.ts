@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const de: UIStrings = {
   nav: {
@@ -70,7 +71,10 @@ export const de: UIStrings = {
       contribute: 'Mitwirken',
     },
     items: {
-      quickStart: { title: 'Schnellstart', description: 'Docker-Einrichtung in 5 Minuten' },
+      quickStart: {
+        title: 'Schnellstart',
+        description: 'LibreChat mit Docker, npm oder Railway einrichten',
+      },
       local: { title: 'Lokale Installation', description: 'Docker, npm und Helm Chart' },
       remote: { title: 'Remote-Hosting', description: 'DigitalOcean, Railway und mehr' },
       configuration: {
@@ -97,7 +101,6 @@ export const de: UIStrings = {
     methods: {
       docker: {
         tag: 'Empfohlen',
-        time: '~5 Min.',
         description: 'Alles enthalten — MongoDB, MeiliSearch und RAG API laufen automatisch.',
         steps: [
           'Repository klonen',
@@ -109,7 +112,6 @@ export const de: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 Min.',
         description:
           'Manuelle Einrichtung mit Node.js. Erfordert separate MongoDB- und MeiliSearch-Instanzen.',
         steps: [
@@ -118,11 +120,10 @@ export const de: UIStrings = {
           'npm run backend ausführen',
           'localhost:3080 öffnen und registrieren',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB-Instanz'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB-Instanz'],
       },
       railway: {
         tag: 'Ein-Klick',
-        time: '~3 Min.',
         description:
           'Sofort in der Cloud bereitstellen. Keine lokale Einrichtung, kein Docker, keine zu verwaltenden Server.',
         steps: [
@@ -132,6 +133,12 @@ export const de: UIStrings = {
         ],
         prereqs: ['Railway-Konto', 'GitHub-Konto'],
       },
+    },
+    tryDemo: {
+      title: 'Einfach nur ausprobieren?',
+      description:
+        'Chatte in der kostenlosen gehosteten Demo unter chat.librechat.ai. Keine Installation nötig. Nur zum Testen, nicht für den Produktiveinsatz.',
+      newTab: '(öffnet in einem neuen Tab)',
     },
     afterInstallationHeading: 'Nach der Installation',
     connectProviders: {
@@ -263,9 +270,9 @@ export const de: UIStrings = {
     },
   },
   home: {
-    metaTitle: 'LibreChat - Die Open-Source-KI-Plattform',
+    metaTitle: 'LibreChat: Open-Source-Alternative zu ChatGPT zum Selbsthosten',
     metaDescription:
-      'LibreChat vereint all Ihre KI-Unterhaltungen in einer einheitlichen, anpassbaren Oberfläche.',
+      'Betreiben Sie Ihren eigenen KI-Chat mit OpenAI, Anthropic, Google und lokalen Modellen. LibreChat ist kostenlos, Open Source und selbst gehostet, mit Agenten, MCP und Single Sign-on.',
     starOnGitHub: 'Auf GitHub mit Stern markieren',
     starAria: 'LibreChat auf GitHub mit Stern markieren — {count} Sterne',
     heroTitleTop: 'Die Open-Source-',
@@ -351,7 +358,7 @@ export const de: UIStrings = {
     githubAria: 'LibreChat auf GitHub',
     discordAria: 'LibreChat auf Discord',
     ctaHeading: 'Beginnen Sie, mit LibreChat zu entwickeln',
-    ctaSubtitle: 'Mit unserer Schnellstartanleitung sind Sie in wenigen Minuten startklar',
+    ctaSubtitle: 'Starten Sie mit unserer Schnellstartanleitung',
     quickstartGuide: 'Schnellstartanleitung',
     quickstartAria: 'Schnellstartanleitung lesen',
   },

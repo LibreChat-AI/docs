@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const id: UIStrings = {
   nav: {
@@ -69,7 +70,10 @@ export const id: UIStrings = {
       contribute: 'Berkontribusi',
     },
     items: {
-      quickStart: { title: 'Mulai cepat', description: 'Pengaturan Docker dalam 5 menit' },
+      quickStart: {
+        title: 'Mulai cepat',
+        description: 'Siapkan LibreChat dengan Docker, npm, atau Railway',
+      },
       local: { title: 'Instalasi lokal', description: 'Docker, npm, dan Helm Chart' },
       remote: { title: 'Hosting remote', description: 'DigitalOcean, Railway, dan lainnya' },
       configuration: {
@@ -96,7 +100,6 @@ export const id: UIStrings = {
     methods: {
       docker: {
         tag: 'Direkomendasikan',
-        time: '~5 mnt',
         description:
           'Semuanya sudah termasuk — MongoDB, MeiliSearch, dan RAG API berjalan otomatis.',
         steps: [
@@ -109,7 +112,6 @@ export const id: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 mnt',
         description:
           'Pengaturan manual dengan Node.js. Membutuhkan instance MongoDB dan MeiliSearch terpisah.',
         steps: [
@@ -118,16 +120,21 @@ export const id: UIStrings = {
           'Jalankan npm run backend',
           'Buka localhost:3080 dan daftar',
         ],
-        prereqs: ['Node.js v24.22.1', 'Instance MongoDB'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'Instance MongoDB'],
       },
       railway: {
         tag: 'Sekali klik',
-        time: '~3 mnt',
         description:
           'Deploy ke cloud secara instan. Tanpa pengaturan lokal, tanpa Docker, tanpa server untuk dikelola.',
         steps: ['Klik tombol deploy', 'Hubungkan GitHub Anda', 'Atur variabel lingkungan'],
         prereqs: ['Akun Railway', 'Akun GitHub'],
       },
+    },
+    tryDemo: {
+      title: 'Hanya ingin mencoba?',
+      description:
+        'Mengobrol di demo hosting gratis di chat.librechat.ai. Tanpa instalasi. Hanya untuk evaluasi, bukan untuk penggunaan produksi.',
+      newTab: '(terbuka di tab baru)',
     },
     afterInstallationHeading: 'Setelah instalasi',
     connectProviders: {
@@ -341,7 +348,7 @@ export const id: UIStrings = {
     githubAria: 'LibreChat di GitHub',
     discordAria: 'LibreChat di Discord',
     ctaHeading: 'Mulai membangun dengan LibreChat',
-    ctaSubtitle: 'Siapkan dalam hitungan menit dengan panduan mulai cepat kami',
+    ctaSubtitle: 'Mulai jalankan LibreChat dengan panduan mulai cepat kami',
     quickstartGuide: 'Panduan mulai cepat',
     quickstartAria: 'Baca panduan mulai cepat',
   },
