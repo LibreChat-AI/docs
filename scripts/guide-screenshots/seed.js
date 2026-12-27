@@ -899,7 +899,12 @@ if (ACTION === 'seed-banner') {
     typeof BANNER_MESSAGE !== 'undefined' && BANNER_MESSAGE
       ? BANNER_MESSAGE
       : 'Scheduled maintenance is planned for Sunday, 2:00-6:00 AM UTC. Save your work beforehand.'
-  db.banners.deleteMany({})
+  db.banners.deleteMany({ bannerId: 'docs-guide-demo-banner' })
+  // Hide any pre-existing banners while the demo banner is up, then restore them on clear-banner.
+  db.banners.updateMany(
+    { type: 'banner', bannerId: { $ne: 'docs-guide-demo-banner' } },
+    { $set: { type: 'docs-guide-stashed-banner' } },
+  )
   db.banners.insertOne({
     bannerId: 'docs-guide-demo-banner',
     message,
@@ -917,6 +922,7 @@ if (ACTION === 'seed-banner') {
 
 if (ACTION === 'clear-banner') {
   db.banners.deleteMany({ bannerId: 'docs-guide-demo-banner' })
+  db.banners.updateMany({ type: 'docs-guide-stashed-banner' }, { $set: { type: 'banner' } })
   print('cleared banner')
   quit(0)
 }

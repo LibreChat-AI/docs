@@ -83,6 +83,9 @@ export default async function quickStart({
     await page.mouse.move(1, 1)
     await page.waitForTimeout(500)
     await shoot('set-api-key-dialog', { clip: dialog, padding: 24, outputDir: OUTPUT_DIR })
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden', timeout: 10_000 })
+    await page.waitForTimeout(300)
   }
 
   if (steps.has('custom-endpoint')) {
