@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 import { getUI } from '../lib/ui-i18n'
 
 const destinations = [

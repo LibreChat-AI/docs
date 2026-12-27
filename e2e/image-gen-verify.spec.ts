@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Image generation docs', () => {
   test('@scenario:image-gen-page-has-no-dalle-setup no page documents the retired DALL-E tool', async ({

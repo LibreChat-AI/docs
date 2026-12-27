@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 import { readdirSync } from 'node:fs'
 import path from 'node:path'
 import { getUI } from '../lib/ui-i18n'

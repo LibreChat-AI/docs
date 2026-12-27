@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Features page — mobile layout', () => {
   test.use({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 2 })

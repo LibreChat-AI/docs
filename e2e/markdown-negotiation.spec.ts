@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 function varyTokens(varyHeader: string | undefined): string[] {
   return (varyHeader ?? '')

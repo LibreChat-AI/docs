@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './fixtures'
 
 test('publishes self-contained auth.md agent discovery', async ({ request }) => {
   const response = await request.get('/auth.md')

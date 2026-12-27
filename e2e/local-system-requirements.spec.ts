@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
 const DOCKER = '/docs/local/docker'
 const NPM = '/docs/local/npm'
