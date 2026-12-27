@@ -172,13 +172,62 @@ export default async function prompts({
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
   await page.waitForTimeout(1200)
 
+  if (process.env.GUIDE_STEPS?.trim() === 'auto-send-off') {
+    const token = await apiToken(page)
+    for (const prompt of [NOTES_PROMPT, ...EXTRA_PROMPTS]) {
+      const status = await page.evaluate(
+        async ({ token, prompt }) => {
+          const res = await fetch('/api/prompts', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: { prompt: prompt.text, type: 'text' },
+              group: {
+                name: prompt.name,
+                oneliner: prompt.oneliner,
+                category: prompt.category,
+                command: prompt.command,
+              },
+            }),
+          })
+          return res.status
+        },
+        { token, prompt },
+      )
+      if (status >= 300) throw new Error(`creating prompt "${prompt.name}" failed with ${status}`)
+    }
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await openPromptsPanel(page)
+    await page.getByRole('switch', { name: 'Auto-send' }).click()
+    await page.waitForTimeout(300)
+    await page
+      .locator('#prompts-panel')
+      .getByRole('button', { name: /Draft a polite reply/ })
+      .click()
+    const replyDialog = page.getByRole('dialog', { name: 'Draft a polite reply' })
+    await replyDialog.waitFor()
+    await replyDialog
+      .getByLabel('message')
+      .fill("Could we move Thursday's design review to Friday morning?")
+    await replyDialog.getByRole('button', { name: 'Submit', exact: true }).click()
+    await page.waitForTimeout(600)
+    await settle(page, 500)
+    await snapshot(page, 'auto-send-off-draft')
+    await shoot('auto-send-off-draft')
+    return
+  }
+
   // --- Empty Prompts panel (#20781-#20783) -----------------------------------
   await openPromptsPanel(page)
   await page.getByText('No prompts yet', { exact: true }).waitFor()
   await blurActive(page)
   await settle(page, 600)
-  await snapshot(page, 'prompts-empty')
-  await shoot('prompts-empty')
+  await snapshot(page, 'prompts-empty-panel')
+  await shoot('prompts-empty-panel')
+  if (process.env.GUIDE_STEPS?.trim() === 'empty') {
+    return
+  }
 
   // --- Create a prompt (name, description, text with variables, category, command)
   await page.getByRole('button', { name: 'New prompt' }).click()
@@ -313,8 +362,8 @@ export default async function prompts({
   await replyDialog.getByRole('button', { name: 'Submit', exact: true }).click()
   await page.waitForTimeout(600)
   await settle(page, 500)
-  await snapshot(page, 'auto-send-off')
-  await shoot('auto-send-off')
+  await snapshot(page, 'auto-send-off-draft')
+  await shoot('auto-send-off-draft')
 
   // Turn Auto-send back on and clear the draft box.
   await autoSend.click()

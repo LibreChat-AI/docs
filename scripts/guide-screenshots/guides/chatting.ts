@@ -190,12 +190,24 @@ async function updateNotice({ page, baseURL, shoot }: GuideContext): Promise<voi
 
 export default async function chatting(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot, startModel } = ctx
-  const allSteps = ['main', 'update-notice']
+  const allSteps = ['main', 'update-notice', 'send-message']
   const requested = process.env.GUIDE_STEPS?.trim()
   const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
   if (unknown.length > 0) {
     throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
+  }
+  if (steps.length === 1 && steps[0] === 'send-message') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1500)
+    await page.getByTestId('text-input').fill(PROMPT)
+    await settle(page)
+    await shoot('send-message-draft')
+    return
   }
   if (steps.length === 1 && steps[0] === 'update-notice') {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
@@ -216,7 +228,7 @@ export default async function chatting(ctx: GuideContext) {
   await snapshot(page, 'new-chat')
   await page.getByTestId('text-input').fill(PROMPT)
   await settle(page)
-  await shoot('send-message')
+  await shoot('send-message-draft')
 
   await page.keyboard.press('Enter')
   await waitForReply(page)
