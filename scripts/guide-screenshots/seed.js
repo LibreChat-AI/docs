@@ -39,7 +39,7 @@
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, BANNER_MESSAGE, INSIGHTS_ITEMS, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, DOCS_AGENT_ID, BANNER_MESSAGE, INSIGHTS_ITEMS, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
@@ -877,6 +877,330 @@ if (ACTION === 'slack-origin') {
     },
   ])
   print(`SLACK_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
+if (ACTION === 'content-filter') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  const replyMessageId = crypto.randomUUID()
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Drafting a safety policy',
+    user: userId,
+    endpoint: 'openAI',
+    model: 'gpt-4o',
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: 'Write a short summary of our safety review guidelines.',
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: replyMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender: 'GPT-4o',
+      endpoint: 'openAI',
+      model: 'gpt-4o',
+      text: 'Here is a short summary of the review guidelines:\n\n1. **Check the scope** of the policy before publishing.\n2. **Verify edge cases** against the team checklist and',
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      finish_reason: 'content_filter',
+      createdAt: new Date(at.getTime() + 1000),
+      updatedAt: new Date(at.getTime() + 1000),
+    },
+  ])
+  print(`CONTENT_FILTER_CONVO=${conversationId}`)
+  quit(0)
+}
+
+if (ACTION === 'pull-requests') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  db.messages.deleteMany({ user: userId })
+  db.conversations.deleteMany({ user: userId })
+  const base = Date.now()
+  const rows = [
+    {
+      title: 'Add rate limiting to the API',
+      prompt: 'Add a token bucket rate limiter to the public API routes and open a pull request.',
+      reply:
+        'I added a token bucket limiter to the public routes, with tests, and opened a pull request for review.',
+    },
+    {
+      title: 'Upgrade the date library',
+      prompt: 'Upgrade date-fns to the latest release and fix any breaking imports.',
+      reply: 'Updated the date formatting helpers and opened a pull request.',
+    },
+    {
+      title: 'Dark mode for the settings page',
+      prompt: 'Update the settings tabs to use semantic color tokens in dark mode.',
+      reply: 'Replaced the remaining hardcoded colors and opened a draft pull request.',
+    },
+    {
+      title: 'Fix flaky login test',
+      prompt: 'Find why the login redirect test fails intermittently.',
+      reply: 'Waited for the config query before asserting the redirect and merged the fix.',
+    },
+    {
+      title: 'Summarize meeting notes',
+      prompt: 'Summarize our weekly engineering sync in three bullets.',
+      reply: 'Here are the three highlights from the sync.',
+    },
+  ]
+  for (const [index, row] of rows.entries()) {
+    const at = new Date(base - index * 60_000)
+    const conversationId = crypto.randomUUID()
+    const userMsgId = crypto.randomUUID()
+    const replyMsgId = crypto.randomUUID()
+    db.conversations.insertOne({
+      conversationId,
+      title: row.title,
+      user: userId,
+      endpoint: 'openAI',
+      model: 'gpt-4o',
+      messages: [],
+      tags: [SEED_TAG],
+      isTemporary: false,
+      isArchived: false,
+      ...(index < 4 ? { codeEnvironmentMode: 'attached' } : {}),
+      createdAt: at,
+      updatedAt: at,
+    })
+    db.messages.insertMany([
+      {
+        messageId: userMsgId,
+        conversationId,
+        user: userId,
+        parentMessageId: '00000000-0000-0000-0000-000000000000',
+        sender: 'User',
+        text: row.prompt,
+        isCreatedByUser: true,
+        error: false,
+        unfinished: false,
+        createdAt: at,
+        updatedAt: at,
+      },
+      {
+        messageId: replyMsgId,
+        conversationId,
+        user: userId,
+        parentMessageId: userMsgId,
+        sender: 'Coder',
+        endpoint: 'openAI',
+        model: 'gpt-4o',
+        text: row.reply,
+        isCreatedByUser: false,
+        error: false,
+        unfinished: false,
+        createdAt: new Date(at.getTime() + 1000),
+        updatedAt: new Date(at.getTime() + 1000),
+      },
+    ])
+    print(`PR_CONVO_${index + 1}=${conversationId}`)
+  }
+  quit(0)
+}
+
+if (ACTION === 'search-demo') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  db.messages.deleteMany({ user: userId })
+  db.conversations.deleteMany({ user: userId })
+  const base = Date.now()
+  const items = [
+    {
+      title: 'Docker Image Size Reduction',
+      prompt: 'How can I shrink a Docker image size? Answer in two sentences.',
+      reply:
+        'Use a multi-stage build with a minimal base image such as Alpine or Distroless so build tools stay out of the final image. Combine package install commands into a single layer and remove cache files in the same step.',
+    },
+    {
+      title: 'Docker Compose Postgres Setup',
+      prompt: 'How do I use Docker Compose to run Postgres locally? Answer in two sentences.',
+      reply:
+        'Add a postgres service to compose.yaml with POSTGRES_PASSWORD, a named volume for /var/lib/postgresql/data, and port 5432 mapped to localhost. Start it with docker compose up -d and connect using the configured credentials.',
+    },
+    {
+      title: 'Docker Images vs Containers',
+      prompt:
+        'What is the difference between a Docker image and a container? Answer in two sentences.',
+      reply:
+        'A **Docker image** is a read-only, static blueprint (layered filesystem + metadata) used to create containers. A **container** is a running (or stopped) instance of that image, with its own writable layer and isolated process environment.',
+    },
+    {
+      title: 'Node.js Dockerfile Guide',
+      prompt: 'How do I write a Dockerfile for a Node.js app? Answer in two sentences.',
+      reply:
+        'Start from a pinned node:22-alpine image, copy package.json and lockfiles first to cache dependency installs, then copy your source files. Set a non-root USER and define CMD to launch the production entry point.',
+    },
+  ]
+  const out = { conversations: [], messages: [] }
+  for (const [index, item] of items.entries()) {
+    const at = new Date(base - index * 60_000)
+    const conversationId = crypto.randomUUID()
+    const userMsgId = crypto.randomUUID()
+    const replyMsgId = crypto.randomUUID()
+    const convo = {
+      conversationId,
+      title: item.title,
+      user: userId,
+      endpoint: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      messages: [],
+      tags: [SEED_TAG],
+      isTemporary: false,
+      isArchived: false,
+      createdAt: at,
+      updatedAt: at,
+    }
+    const userMsg = {
+      messageId: userMsgId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: item.prompt,
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    }
+    const replyMsg = {
+      messageId: replyMsgId,
+      conversationId,
+      user: userId,
+      parentMessageId: userMsgId,
+      sender: 'Claude',
+      endpoint: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      text: item.reply,
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      createdAt: new Date(at.getTime() + 1000),
+      updatedAt: new Date(at.getTime() + 1000),
+    }
+    db.conversations.insertOne(convo)
+    db.messages.insertMany([userMsg, replyMsg])
+    out.conversations.push(convo)
+    out.messages.push({ ...replyMsg, title: item.title }, { ...userMsg, title: item.title })
+  }
+  print(`SEARCH_DATA=${JSON.stringify(out)}`)
+  quit(0)
+}
+
+if (ACTION === 'subagents-demo') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const userId = String(user._id)
+  const docsAgentId = typeof DOCS_AGENT_ID === 'undefined' ? '' : DOCS_AGENT_ID
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMsgId = crypto.randomUUID()
+  const replyMsgId = crypto.randomUUID()
+  const toolCallId = 'call_subagent_http3_demo'
+  db.conversations.insertOne({
+    conversationId,
+    title: 'RFC HTTP/3 Publication Year',
+    user: userId,
+    endpoint: 'agents',
+    agent_id: docsAgentId,
+    model: 'gpt-4o',
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMsgId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: 'Ask your Research Assistant subagent to find which year the first HTTP/3 RFC was published, then give me a one-sentence answer.',
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: replyMsgId,
+      conversationId,
+      user: userId,
+      parentMessageId: userMsgId,
+      sender: 'Docs Writer',
+      endpoint: 'agents',
+      model: docsAgentId,
+      text: '',
+      content: [
+        {
+          type: 'tool_call',
+          tool_call: {
+            id: toolCallId,
+            name: 'subagent',
+            progress: 1,
+            args: JSON.stringify({
+              subagent_type: 'Research Assistant',
+              description:
+                'Find and confirm which year the first HTTP/3 RFC was published by the IETF. Please include the RFC number and the exact publication year.',
+            }),
+            output:
+              '### Confirmed: The First HTTP/3 RFC\n\nThe first (and defining) HTTP/3 RFC was officially published by the IETF in **June 2022**.\n\n| Detail | Information |\n| --- | --- |\n| **RFC Number** | RFC 9114 |\n| **Publication Year** | **2022** (June 2022) |\n| **Title** | HTTP/3 |',
+          },
+        },
+        {
+          type: 'text',
+          text: 'The first HTTP/3 RFC (RFC 9114) was officially published by the IETF in **2022**.',
+        },
+      ],
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      createdAt: new Date(at.getTime() + 1000),
+      updatedAt: new Date(at.getTime() + 1000),
+    },
+  ])
+  print(`SUBAGENT_CONVO=${conversationId}`)
+  print(`SUBAGENT_MSG=${replyMsgId}`)
+  print(`SUBAGENT_CALL=${toolCallId}`)
   quit(0)
 }
 
