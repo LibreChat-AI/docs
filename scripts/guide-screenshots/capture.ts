@@ -29,6 +29,7 @@ import banner from './guides/banner'
 import chatting from './guides/chatting'
 import codeAndArtifacts from './guides/code-and-artifacts'
 import conversationSummary from './guides/conversation-summary'
+import discord from './guides/discord'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
 import imageGen from './guides/image-gen'
@@ -56,6 +57,7 @@ const GUIDES: Record<string, GuideRunner> = {
   'tool-approval': toolApproval,
   chatting,
   'conversation-summary': conversationSummary,
+  discord,
   marketplace,
   'agent-marketplace': agentMarketplace,
   'agent-categories': agentCategories,

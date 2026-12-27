@@ -23,6 +23,8 @@
  *                           call rating (1 to look at)
  *   insights-demo           seed multi-day demo conversations, messages, transactions and
  *                           teammates for the Admin Insights dashboard
+ *   insights-usage          seed item usage, tool results, and tool call error/rating counts
+ *                           for Insights (pass INSIGHTS_ITEMS JSON with agents, prompts, skills)
  *
  * Optional with seed:
  *   ROLE="USER"       set the account's role (the first account on a server is ADMIN)
@@ -36,7 +38,7 @@
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, BANNER_MESSAGE, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, BANNER_MESSAGE, INSIGHTS_ITEMS, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
@@ -586,6 +588,196 @@ if (ACTION === 'insights-demo') {
     ])
   }
   print(`seeded insights demo (${samples.length} conversations)`)
+  quit(0)
+}
+
+if (ACTION === 'insights-usage') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const items = JSON.parse(typeof INSIGHTS_ITEMS === 'undefined' ? '{}' : INSIGHTS_ITEMS)
+  const agents = items.agents || {}
+  const prompts = items.prompts || {}
+  const skills = items.skills || {}
+  const DAY = 86_400_000
+  const HOUR = 3_600_000
+  const now = new Date()
+  const todayMs = Math.floor(now.getTime() / DAY) * DAY
+  const utcDay = (daysAgo) => new Date(todayMs - daysAgo * DAY)
+  const usedAt = (daysAgo, minutesAgo) =>
+    daysAgo === 0
+      ? new Date(now.getTime() - minutesAgo * 60_000)
+      : new Date(todayMs - daysAgo * DAY + (10 + (minutesAgo % 8)) * HOUR)
+  const expires = (day) => new Date(day.getTime() + 90 * DAY)
+  const actors = [
+    '1111111111111111111111111111111111111111111111111111111111111111',
+    '2222222222222222222222222222222222222222222222222222222222222222',
+    '3333333333333333333333333333333333333333333333333333333333333333',
+    '4444444444444444444444444444444444444444444444444444444444444444',
+    '5555555555555555555555555555555555555555555555555555555555555555',
+    '6666666666666666666666666666666666666666666666666666666666666666',
+  ]
+
+  db.itemusages.deleteMany({ tenantId: null })
+  db.usagecoverages.deleteMany({ tenantId: null })
+
+  const since = utcDay(14)
+  db.usagecoverages.insertOne({
+    tenantId: null,
+    since,
+    tools: since,
+    calls: since,
+    retentionDays: 90,
+  })
+
+  const rows = []
+  const addUsage = (
+    kind,
+    itemId,
+    daysAgo,
+    actorIdx,
+    uses,
+    failed = 0,
+    extra = {},
+    recencyMin = 18,
+  ) => {
+    const day = utcDay(daysAgo)
+    rows.push({
+      tenantId: null,
+      kind,
+      itemId,
+      day,
+      actor: kind === 'call' ? '' : actors[actorIdx],
+      uses,
+      failed,
+      ...extra,
+      lastUsed: usedAt(daysAgo, recencyMin + actorIdx * 11),
+      expiresAt: expires(day),
+    })
+  }
+
+  // Item usage rows (agents, MCP servers, prompts, skills) across 6 days with varied recency.
+  const itemSeries = [
+    ['agent', agents.support, [5, 4, 3, 2, 1, 0], [8, 9, 11, 10, 12, 9], 5, 14],
+    ['agent', agents.research, [5, 4, 3, 2, 1, 0], [6, 7, 8, 9, 7, 8], 5, 48],
+    ['agent', agents.triage, [4, 3, 2, 1], [5, 6, 7, 8], 4, 95],
+    ['agent', agents.docs, [4, 2, 1], [4, 6, 6], 3, 180],
+    ['mcp', 'config:helpdesk', [5, 4, 3, 2, 1, 0], [6, 6, 8, 7, 8, 7], 5, 22],
+    ['mcp', 'config:analytics', [5, 3, 2, 1, 0], [5, 6, 5, 6, 5], 4, 155],
+    ['prompt', prompts.release, [5, 4, 2, 1, 0], [5, 4, 6, 5, 6], 5, 72],
+    ['prompt', prompts.triage, [4, 3, 2, 1], [4, 5, 5, 6], 4, 120],
+    ['prompt', prompts.reply, [3, 2, 1], [4, 5, 5], 3, 190],
+    ['skill', skills.sql, [5, 4, 3, 1, 0], [5, 6, 5, 6, 5], 4, 210],
+    ['skill', skills.incident, [4, 2, 1], [5, 6, 7], 3, 240],
+  ]
+  for (const [kind, itemId, days, totals, userCount, recencyMin] of itemSeries) {
+    if (!itemId) continue
+    for (const [idx, daysAgo] of days.entries()) {
+      const total = totals[idx]
+      const count = Math.min(userCount, total)
+      const base = Math.floor(total / count)
+      let rem = total % count
+      for (let u = 0; u < count; u++) {
+        const share = base + (rem > 0 ? 1 : 0)
+        if (rem > 0) rem--
+        addUsage(kind, itemId, daysAgo, u, share, 0, {}, recencyMin)
+      }
+    }
+  }
+
+  // Tool call rows (`kind: 'call'`, `actor: ''`) matching LibreChat's findFixes rules:
+  // 1. MCP server `helpdesk`: 2 tools failing with `auth` across 3 days (24 of 42 calls),
+  //    with earlier clean days so "First on <date>" shows.
+  // 2. Built-in `web_search`: `timeout` across 3 days (14 of 68 calls), shared by 2 agents.
+  // 3. `Support agent`: unknown tools (`?`) across 3 days (9 of 9 calls).
+  // 4. Built-in `file_search`: rated `cut_off` doubts across 3 days (7 of 54 checked).
+  const supportId = agents.support
+  const researchId = agents.research
+  const triageId = agents.triage
+  const docsId = agents.docs
+
+  // Helpdesk MCP: list_tickets (24 total, 14 auth) & update_ticket (18 total, 10 auth)
+  addUsage('call', `${supportId}/list_tickets_mcp_helpdesk`, 5, 0, 5, 0)
+  addUsage('call', `${triageId}/list_tickets_mcp_helpdesk`, 4, 0, 5, 0)
+  addUsage('call', `${supportId}/list_tickets_mcp_helpdesk`, 2, 0, 5, 5, { auth: 5 })
+  addUsage('call', `${triageId}/list_tickets_mcp_helpdesk`, 1, 0, 5, 5, { auth: 5 })
+  addUsage('call', `${supportId}/list_tickets_mcp_helpdesk`, 0, 0, 4, 4, { auth: 4 })
+
+  addUsage('call', `${supportId}/update_ticket_mcp_helpdesk`, 5, 0, 4, 0)
+  addUsage('call', `${triageId}/update_ticket_mcp_helpdesk`, 4, 0, 4, 0)
+  addUsage('call', `${supportId}/update_ticket_mcp_helpdesk`, 2, 0, 4, 4, { auth: 4 })
+  addUsage('call', `${triageId}/update_ticket_mcp_helpdesk`, 1, 0, 3, 3, { auth: 3 })
+  addUsage('call', `${supportId}/update_ticket_mcp_helpdesk`, 0, 0, 3, 3, { auth: 3 })
+
+  // Web Search: 68 calls, 14 timeouts starting 3 days ago, balanced across 2 agents
+  addUsage('call', `${researchId}/web_search`, 5, 0, 12, 0)
+  addUsage('call', `${supportId}/web_search`, 4, 0, 10, 0)
+  addUsage('call', `${researchId}/web_search`, 3, 0, 10, 0, { timeout: 4 })
+  addUsage('call', `${researchId}/web_search`, 2, 0, 9, 0, { timeout: 2 })
+  addUsage('call', `${supportId}/web_search`, 2, 0, 6, 0, { timeout: 2 })
+  addUsage('call', `${researchId}/web_search`, 1, 0, 9, 0, { timeout: 2 })
+  addUsage('call', `${supportId}/web_search`, 1, 0, 6, 0, { timeout: 2 })
+  addUsage('call', `${supportId}/web_search`, 0, 0, 6, 0, { timeout: 2 })
+
+  // Support agent calling tools it does not have (`?`): 9 unstarted across 3 days
+  addUsage('call', `${supportId}/?`, 2, 0, 3, 0, { unstarted: 3 })
+  addUsage('call', `${supportId}/?`, 1, 0, 3, 0, { unstarted: 3 })
+  addUsage('call', `${supportId}/?`, 0, 0, 3, 0, { unstarted: 3 })
+
+  // File Search: 60 calls, 54 rated, 7 cut_off across 2 of 3 agents (shows "2 agents")
+  addUsage('call', `${triageId}/file_search`, 4, 0, 10, 0, { rated: 9 })
+  addUsage('call', `${researchId}/file_search`, 4, 0, 10, 0, { rated: 9 })
+  addUsage('call', `${docsId}/file_search`, 3, 0, 10, 0, { rated: 8 })
+  addUsage('call', `${researchId}/file_search`, 2, 0, 10, 0, { rated: 9, cut_off: 2 })
+  addUsage('call', `${docsId}/file_search`, 1, 0, 10, 0, { rated: 10, cut_off: 3 })
+  addUsage('call', `${researchId}/file_search`, 0, 0, 10, 0, { rated: 9, cut_off: 2 })
+
+  // Tool results rows (`kind: 'tool'`, per actor) matching the exact totals above plus execute_code
+  const toolRows = [
+    // list_tickets_mcp_helpdesk: 24 uses, 14 failed, 5 users
+    ['list_tickets_mcp_helpdesk', 5, 0, 5, 0, {}],
+    ['list_tickets_mcp_helpdesk', 4, 1, 5, 0, {}],
+    ['list_tickets_mcp_helpdesk', 2, 2, 5, 5, {}],
+    ['list_tickets_mcp_helpdesk', 1, 3, 5, 5, {}],
+    ['list_tickets_mcp_helpdesk', 0, 4, 4, 4, {}],
+    // web_search: 68 uses, 14 timeout, 3 empty, 6 users
+    ['web_search', 5, 0, 12, 0, { empty: 1 }],
+    ['web_search', 4, 1, 10, 0, {}],
+    ['web_search', 3, 2, 10, 0, { empty: 1 }],
+    ['web_search', 2, 3, 15, 0, { timeout: 6 }],
+    ['web_search', 1, 4, 15, 0, { timeout: 6, empty: 1 }],
+    ['web_search', 0, 5, 6, 0, { timeout: 2 }],
+    // update_ticket_mcp_helpdesk: 18 uses, 10 failed, 4 users
+    ['update_ticket_mcp_helpdesk', 5, 0, 4, 0, {}],
+    ['update_ticket_mcp_helpdesk', 4, 1, 4, 0, {}],
+    ['update_ticket_mcp_helpdesk', 2, 2, 4, 4, {}],
+    ['update_ticket_mcp_helpdesk', 1, 3, 3, 3, {}],
+    ['update_ticket_mcp_helpdesk', 0, 0, 3, 3, {}],
+    // ? (Unknown tool): 9 uses, 9 unstarted, 3 users
+    ['?', 2, 0, 3, 0, { unstarted: 3 }],
+    ['?', 1, 1, 3, 0, { unstarted: 3 }],
+    ['?', 0, 2, 3, 0, { unstarted: 3 }],
+    // execute_code (Code Interpreter): 32 uses, 2 failed, 2 empty, 11 exit, 5 users
+    ['execute_code', 4, 0, 7, 1, { exit: 3 }],
+    ['execute_code', 3, 1, 6, 0, { empty: 1, exit: 2 }],
+    ['execute_code', 2, 2, 7, 1, { exit: 3 }],
+    ['execute_code', 1, 3, 6, 0, { empty: 1, exit: 2 }],
+    ['execute_code', 0, 4, 6, 0, { exit: 1 }],
+    // file_search (File Search): 60 uses, 4 empty, 6 users
+    ['file_search', 4, 0, 12, 0, { empty: 1 }],
+    ['file_search', 3, 1, 10, 0, {}],
+    ['file_search', 2, 2, 10, 0, { empty: 1 }],
+    ['file_search', 1, 3, 10, 0, { empty: 1 }],
+    ['file_search', 0, 4, 10, 0, { empty: 1 }],
+    ['file_search', 0, 5, 8, 0, {}],
+  ]
+  for (const [toolName, daysAgo, actorIdx, uses, failed, extra] of toolRows) {
+    addUsage('tool', toolName, daysAgo, actorIdx, uses, failed, extra)
+  }
+
+  db.itemusages.insertMany(rows)
+  print(`seeded insights usage (${rows.length} rows)`)
   quit(0)
 }
 
