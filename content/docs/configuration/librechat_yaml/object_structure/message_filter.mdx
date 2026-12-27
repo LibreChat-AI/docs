@@ -11,7 +11,7 @@ LibreChat provides three server-side content protection configurations:
 
 - `filters` applies source-aware policy to selected fields across messages, prompts, agents, files, skills, memories, tools, and other reusable content.
 - `messageFilter` is the legacy message-text filter. Existing deployments can keep using it while migrating to `filters.messages`.
-- `outputProtection` inspects streamed assistant prose or calculator tool text during interactive runs and blocks matching output.
+- `outputProtection` is experimental. It checks the answers of one narrow kind of chat and refuses every chat it cannot check. See [Output Protection](#output-protection) before you turn it on.
 
 All three are opt-in. When both `filters` and `messageFilter` are configured, both policies apply.
 
@@ -21,6 +21,63 @@ All three are opt-in. When both `filters` and `messageFilter` are configured, bo
   every replica together and verify that each loaded the same base configuration before treating
   the policy as active.
 </Callout>
+
+## Try a Policy, Then Enforce It
+
+Start with `action: audit`. It reports what a policy would find and changes nothing for the people who use LibreChat.
+
+<Callout type="info" title="Newer than v0.9.0-rc1">
+  The [ready-made patterns](#ready-made-patterns), and reports for chat messages and agent runs, are
+  available in releases after v0.9.0-rc1.
+</Callout>
+
+<Steps>
+<Step>
+
+### Audit
+
+Name the patterns you care about, set `action: audit`, and restart LibreChat:
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    pii:
+      action: audit
+      starterPatterns: [email_address, payment_card, iban]
+  files:
+    pii:
+      action: audit
+      starterPatterns: [payment_card, iban]
+```
+
+</Step>
+<Step>
+
+### Read the reports
+
+Send a message with a test card number, such as `4242 4242 4242 4242`. The server log then has a line at level `info`:
+
+```text
+[content-filter] Audit-only finding {"action":"audit","detectorId":"pii-pattern","ruleId":"payment_card","label":"payment card number","source":"message","field":"text","provenance":"user","occurrences":1}
+```
+
+A report names the rule, where the match was, and how often it occurred. It never contains the matched text. With `CONSOLE_JSON=true` the same values are separate fields, along with `request_id`.
+
+Count reports with care:
+
+- One message can be checked more than once on its way to the model. Lines with the same `request_id` belong to one request.
+- Earlier messages of a chat are part of every later request, so a match in one of them is reported again.
+- A rule that reports far more than you expected is probably matching harmless text. Narrow it or drop it before you enforce.
+
+</Step>
+<Step>
+
+### Enforce
+
+When the reports show what you want to stop, change `action` to `block`, or to `redact` for chat messages (see [Redaction](#redaction)). Sources are independent, so you can enforce one and keep auditing another.
+
+</Step>
+</Steps>
 
 ## Source-Aware Filters
 
@@ -53,17 +110,28 @@ For each enabled source:
 
 - Omit `action` or set it to `block` to reject matches. Set `action: audit` for a shadow rollout that records findings without rejecting, changing, or redacting content. Set `action: redact` to opt into redaction (see [Redaction](#redaction)).
 - Omit `fields` to inspect every supported field for that source. An explicit list must contain between 1 and 256 supported field names.
-- Omit `starterPatterns` to enable the full starter catalog. Set it to `[]` to disable starter patterns while retaining any `customPatterns`.
-- Configure `customPatterns` with an `id`, user-facing `label`, and `regex`. Optionally set `category` to one of `email`, `phone`, `name`, `credential`, or `custom`.
+- Omit `starterPatterns` to enable the three starter patterns. Set it to `[]` to disable them while retaining any `customPatterns`. [Ready-made patterns](#ready-made-patterns) run only when you name them.
+- Configure `customPatterns` with an `id`, user-facing `label`, and `regex`. Optionally set `category` to one of `email`, `phone`, `name`, `credential`, or `custom`; it names the marker that `redact` writes. Releases after v0.9.0-rc1 also accept `payment_card`, `bank_account`, and `government_id`.
 - `maxCharacters` (1 to 262144, default 65536) bounds the total text inspected per transformation session, and `maxMatches` (1 to 4096, default 256) bounds the matches per session. Both apply to `redact`.
 
-Audit mode evaluates all configured fragments and rules so operators can measure findings before enforcement. Each info-level audit record identifies the action, detector, rule, label, source, field, and provenance, but never includes the matched text or source content. In `audit` mode nothing is changed or redacted. Action values other than `block`, `audit`, and `redact` are rejected when the configuration loads.
+Audit mode evaluates all configured fragments and rules, and changes nothing. See [Read the reports](#read-the-reports) for what it writes. Action values other than `block`, `audit`, and `redact` are rejected when the configuration loads.
 
 Actions are configured independently per source, so one source can audit while another blocks. `filters.files.pii.uninspectable: block` remains an independent fail-closed rule for opaque or oversized selected file content, even when that source's pattern action is `audit`.
 
 ### Redaction
 
-`action: redact` transforms matches in fresh, text-only interactive Agent chat submissions that carry a `clientRequestId`. Edits, resumes, files, quotes, other endpoints, and other fields still use blocking checks.
+`action: redact` replaces each match with a marker such as `[EMAIL_1]` before the model sees it. It works in one place: the text of a new chat message that is only text. The sender still sees the original, with a note that private details were hidden from the model.
+
+Everywhere else `redact` blocks what it finds:
+
+| Where | What `redact` does |
+| --- | --- |
+| Text of a new chat message without files or quotes | Replaces each match |
+| Edited or resumed messages, messages with files or quotes | Blocks |
+| Agents API, scheduled runs, and other endpoints | Blocks |
+| Other fields of `messages`, and every source other than `messages` | Blocks |
+
+In releases after v0.9.0-rc1, the server log warns at start-up about each source where `redact` can only block.
 
 Redaction requires a valid `CREDS_KEY`. The original text is stored as an encrypted, unindexed field that is deleted or expires with the message, so keep the same `CREDS_KEY` to preserve owner recovery of originals; changing it makes existing originals unavailable. The message text remains canonical and filtered in ordinary exports.
 
@@ -86,6 +154,26 @@ The built-in starter pattern IDs are:
 - `sk_prefix`: `sk-`-style token prefixes.
 - `bearer_header`: bearer tokens in text.
 - `api_key_header`: `api-key` header-shaped text.
+
+### Ready-Made Patterns
+
+In releases after v0.9.0-rc1, more patterns can be named in `starterPatterns` of any source. None of them runs unless you name it. Naming some patterns replaces the default set, so list the starter patterns too if you want both.
+
+| ID | Finds | Marker | Keep in mind |
+| --- | --- | --- | --- |
+| `email_address` | Email addresses | `[EMAIL_1]` | A package version such as `name@git.main` can look like one |
+| `phone_international` | Phone numbers that start with `+` and a country code | `[PHONE_1]` | Numbers without `+` are not found |
+| `phone_north_america` | US and Canadian numbers in groups, such as `212-555-0123` | `[PHONE_1]` | Ten digits without separators are not found; other numbers grouped 3-3-4 can match |
+| `payment_card` | Card numbers of the large card networks with a valid check digit | `[PAYMENT_CARD_1]` | About 2 in 100 random 16-digit numbers also match |
+| `iban` | International bank account numbers with valid check digits | `[BANK_ACCOUNT_1]` | |
+| `us_ssn` | US Social Security numbers written `000-00-0000` | `[GOVERNMENT_ID_1]` | Has no check digit, so most numbers grouped 3-2-4 match |
+| `private_key` | Private key blocks (`-----BEGIN … PRIVATE KEY-----`) | `[CREDENTIAL_1]` | |
+| `aws_access_key` | AWS access key IDs | `[CREDENTIAL_1]` | Finds the ID, not the secret key |
+| `github_token` | GitHub tokens | `[CREDENTIAL_1]` | |
+| `slack_token` | Slack tokens | `[CREDENTIAL_1]` | |
+| `json_web_token` | JSON Web Tokens | `[CREDENTIAL_1]` | |
+
+A pattern recognizes a format. It does not find names, street addresses, or values written in words, and it cannot tell whether an address is private. The legacy `messageFilter` accepts these names too, and always blocks. `outputProtection` accepts only the starter patterns.
 
 Custom patterns use RE2JS's bounded, linear-time regular-expression syntax. Backreferences and lookaround are unsupported, and some escapes differ from JavaScript regular expressions. LibreChat rejects invalid or unsupported patterns while loading the configuration.
 
@@ -159,6 +247,20 @@ messageFilter:
 The legacy filter checks chat-route user text and caller-supplied text across all roles in OpenAI-compatible Chat Completions and Responses requests. It uses the same built-in IDs and linear-time custom-regex rules described above.
 
 ## Output Protection
+
+<Callout type="warning" title="Experimental, and it refuses most chats">
+  This is a narrow pilot, not a filter for a normal deployment. While it is set, LibreChat refuses
+  every chat it cannot check. To protect what people send, use `filters` instead.
+</Callout>
+
+What still works while it is set:
+
+| Setting | Works only for |
+| --- | --- |
+| `assistantText` | A new text message to a single agent without tools, files, or subagents, on OpenAI Chat Completions with GPT-4o, GPT-4o mini, or GPT-4.1 (including mini and nano). The answer must be plain prose. |
+| `toolText` | The first message of a conversation with a single OpenAI Chat Completions agent whose only tool is the calculator. |
+
+Regenerating, editing, resuming, scheduled runs, and the Agents API are refused with either setting.
 
 `outputProtection` inspects model-generated prose or tool output during interactive streaming runs and blocks replies that match configured patterns. It is deployment-owned YAML only (base configuration; role, group, user, and database overrides cannot change it).
 
