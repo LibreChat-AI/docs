@@ -36,7 +36,7 @@
  * Assistant replies are written directly, so no model is called.
  */
 
-/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, print, quit */
+/* global db, GUIDE_EMAIL, ACTION, ROLE, EXTRAS, SHARE_PERMS, SHARE_CHATS, SKILL_NAME, SCHEDULE_NAME, ARTIFACT_ID, ARTIFACT_TITLE, ARTIFACT_KIND, AGENT_ID, AGENT_NAME, BANNER_MESSAGE, print, quit */
 
 const SEED_TAG = 'docs-guide-seed'
 const DEMO_TEAMMATE_EMAIL = 'sam@example.com'
@@ -124,6 +124,9 @@ function deleteUserData(target) {
   db.artifactnotes.deleteMany({ author: id })
   db.artifactmarkups.deleteMany({ author: id })
   db.transactions.deleteMany({ user: id })
+  db.skillrevisions.deleteMany({
+    $or: [{ skillId: { $in: skillIds } }, { author: id }, { userId: id }],
+  })
   db.skillfiles.deleteMany({ skillId: { $in: skillIds } })
   db.skills.deleteMany({ author: id })
   if (projectIds.length > 0) {
@@ -887,6 +890,126 @@ if (ACTION === 'event-grant-expired') {
     quit(1)
   }
   print(`event-grant-expired ${expired.modifiedCount}`)
+  quit(0)
+}
+
+if (ACTION === 'seed-banner') {
+  const now = new Date()
+  const message =
+    typeof BANNER_MESSAGE !== 'undefined' && BANNER_MESSAGE
+      ? BANNER_MESSAGE
+      : 'Scheduled maintenance is planned for Sunday, 2:00-6:00 AM UTC. Save your work beforehand.'
+  db.banners.deleteMany({})
+  db.banners.insertOne({
+    bannerId: 'docs-guide-demo-banner',
+    message,
+    displayFrom: new Date(now.getTime() - 60 * 60 * 1000),
+    displayTo: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+    type: 'banner',
+    isPublic: false,
+    persistable: false,
+    createdAt: now,
+    updatedAt: now,
+  })
+  print('seeded banner')
+  quit(0)
+}
+
+if (ACTION === 'clear-banner') {
+  db.banners.deleteMany({ bannerId: 'docs-guide-demo-banner' })
+  print('cleared banner')
+  quit(0)
+}
+
+if (ACTION === 'seed-adaptive-skills') {
+  if (!user || typeof SKILL_NAME === 'undefined' || !SKILL_NAME) {
+    print(`ERROR: seed-adaptive-skills needs SKILL_NAME and an existing account (${GUIDE_EMAIL})`)
+    quit(1)
+  }
+  const skill = db.skills.findOne({ author: user._id, name: SKILL_NAME })
+  if (!skill) {
+    print(`ERROR: no skill named ${SKILL_NAME} for ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const now = new Date()
+  const HOUR = 60 * 60 * 1000
+  const expiresAt = new Date(now.getTime() + 90 * 24 * HOUR)
+  const baseBody =
+    '# Release notes\n\nGroup changes into New, Improved, and Fixed.\nLead each item with the user-visible outcome.\n'
+  const currentBody =
+    '# Release notes\n\nGroup changes into Breaking changes, New, Improved, and Fixed.\nLead each item with the user-visible outcome.\nKeep breaking changes at the top with a short migration step.\n'
+  const suggestedBody =
+    '# Release notes\n\nGroup changes into Breaking changes, New, Improved, and Fixed.\nLead each item with the user-visible outcome.\nKeep breaking changes at the top with a short migration step.\nEnd with a one-line link to the full changelog.\n'
+
+  const nextVersion = Math.max(2, (skill.version || 1) + 1)
+  db.skills.updateOne(
+    { _id: skill._id },
+    { $set: { body: currentBody, learning: 'automatic', version: nextVersion, updatedAt: now } },
+  )
+  db.skillrevisions.deleteMany({ skillId: skill._id })
+  const convo = db.conversations.findOne({ user: String(user._id) })
+  const conversationId = convo ? convo.conversationId : undefined
+
+  db.skillrevisions.insertMany([
+    {
+      skillId: skill._id,
+      attemptId: 'docs-guide-rev-1',
+      fromVersion: nextVersion - 1,
+      toVersion: nextVersion,
+      status: 'committed',
+      author: user._id,
+      preImage: {
+        name: skill.name,
+        description: skill.description || '',
+        body: baseBody,
+        frontmatter: skill.frontmatter || {},
+        alwaysApply: Boolean(skill.alwaysApply),
+      },
+      actor: 'agent',
+      userId: user._id,
+      conversationId,
+      mode: 'automatic',
+      title: 'Put breaking changes first',
+      reason: 'Users missed breaking changes when they were mixed under Improved.',
+      verdict: 'automatic',
+      expiresAt,
+      createdAt: new Date(now.getTime() - 2 * HOUR),
+      updatedAt: new Date(now.getTime() - 2 * HOUR),
+    },
+    {
+      skillId: skill._id,
+      attemptId: 'docs-guide-sug-1',
+      fromVersion: nextVersion,
+      status: 'suggested',
+      author: user._id,
+      preImage: {
+        name: skill.name,
+        description: skill.description || '',
+        body: currentBody,
+        frontmatter: skill.frontmatter || {},
+        alwaysApply: Boolean(skill.alwaysApply),
+      },
+      proposed: {
+        name: skill.name,
+        description: skill.description || '',
+        body: suggestedBody,
+        frontmatter: skill.frontmatter || {},
+        alwaysApply: Boolean(skill.alwaysApply),
+      },
+      actor: 'agent',
+      userId: user._id,
+      conversationId,
+      mode: 'automatic',
+      title: 'Add a changelog link at the end',
+      reason: 'Include a pointer to the full changelog for readers who want every commit.',
+      held: 'tainted',
+      verdict: 'review',
+      expiresAt,
+      createdAt: new Date(now.getTime() - 20 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 20 * 60 * 1000),
+    },
+  ])
+  print(`seeded adaptive-skills for ${SKILL_NAME}`)
   quit(0)
 }
 

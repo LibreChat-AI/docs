@@ -1,5 +1,5 @@
 import type { Page } from 'playwright'
-import type { MailSink, ScriptedReply, ShotOptions } from '../lib'
+import type { MailSink, ModelStandInOptions, ScriptedReply, ShotOptions } from '../lib'
 
 export interface GuideContext {
   page: Page
@@ -14,7 +14,7 @@ export interface GuideContext {
    * Starts the model stand-in on `GUIDE_MODEL_PORT`, answering with these replies. The server
    * reaches it through `OPENAI_REVERSE_PROXY` (see the README).
    */
-  startModel: (replies: ScriptedReply[]) => Promise<void>
+  startModel: (replies: ScriptedReply[], options?: ModelStandInOptions) => Promise<void>
 }
 
 export type GuideRunner = (ctx: GuideContext) => Promise<void>

@@ -17,20 +17,26 @@ import {
   createShooter,
   hideDevOverlays,
 } from './lib'
-import type { ScriptedReply } from './lib'
+import type { ModelStandInOptions, ScriptedReply } from './lib'
 import type { GuideContext, GuideRunner } from './guides/types'
 import a2aAgents from './guides/a2a-agents'
+import adaptiveSkills from './guides/adaptive-skills'
+import adminPanel from './guides/admin-panel'
+import agentPlugins from './guides/agent-plugins'
 import agents from './guides/agents'
 import automations from './guides/automations'
+import banner from './guides/banner'
 import chatting from './guides/chatting'
 import codeAndArtifacts from './guides/code-and-artifacts'
 import conversationSummary from './guides/conversation-summary'
 import files from './guides/files'
 import gettingStarted from './guides/getting-started'
+import imageGen from './guides/image-gen'
 import insights from './guides/insights'
 import playground from './guides/playground'
 import projects from './guides/projects'
 import prompts from './guides/prompts'
+import quickStart from './guides/quick-start'
 import settings from './guides/settings'
 import sharingAndOrganizing from './guides/sharing-and-organizing'
 import skills from './guides/skills'
@@ -60,10 +66,16 @@ const GUIDES: Record<string, GuideRunner> = {
   'code-and-artifacts': codeAndArtifacts,
   agents,
   'a2a-agents': a2aAgents,
+  'adaptive-skills': adaptiveSkills,
+  'admin-panel': adminPanel,
+  'agent-plugins': agentPlugins,
   automations,
+  banner,
+  'image-gen': imageGen,
   insights,
   playground,
   projects,
+  'quick-start': quickStart,
   'sharing-and-organizing': sharingAndOrganizing,
   skills,
   voice,
@@ -115,8 +127,8 @@ async function main() {
   const page = await context.newPage()
   const { shoot, written } = createShooter(page, guide)
   let model: ModelStandIn | undefined
-  const startModel = async (replies: ScriptedReply[]) => {
-    model = new ModelStandIn(replies)
+  const startModel = async (replies: ScriptedReply[], options?: ModelStandInOptions) => {
+    model = new ModelStandIn(replies, options)
     await model.start(modelPort)
   }
   const ctx: GuideContext = { page, baseURL, mongoURI, mail, shoot, startModel }
