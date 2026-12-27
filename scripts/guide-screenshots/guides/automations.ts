@@ -117,6 +117,20 @@ type Schedule = {
   enabled?: boolean
   failureCount?: number
   lastRun?: { status: string; conversationId?: string }
+  mcpWait?: { scheduledFor: string; until: string; servers: string[]; decision?: string }
+}
+
+const MCP_CONTROL_URL = `http://127.0.0.1:${process.env.GUIDE_MCP_PORT?.trim() || '4013'}/control`
+
+async function mcpControl(change: Record<string, unknown>): Promise<void> {
+  const res = await fetch(MCP_CONTROL_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(change),
+  })
+  if (!res.ok) {
+    throw new Error(`MCP control ${JSON.stringify(change)} answered ${res.status}`)
+  }
 }
 
 const listSchedules = (page: Page) =>
@@ -238,13 +252,13 @@ async function creating({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await page.setViewportSize(TALL)
   await settle(page)
   await snapshot(page, 'new-filled')
-  await shoot('new-schedule')
+  await shoot('new-schedule-form')
 
   await form.getByRole('radio', { name: 'Custom', exact: true }).click()
   await form.getByTestId('schedule-cron-input').fill('0 9,17 * * 1-5')
   await settle(page)
   await snapshot(page, 'cron')
-  await shoot('schedule-custom', { clip: form, padding: 0, maxHeight: 620 })
+  await shoot('schedule-custom-form', { clip: form, padding: 0, maxHeight: 560 })
   await form.getByTestId('schedule-cron-input').fill('*/15 * * * *')
   await settle(page)
   await snapshot(page, 'cron-short')
@@ -265,7 +279,7 @@ async function managing({ page, baseURL, shoot }: GuideContext): Promise<void> {
   const form = editor(page)
   await form.waitFor()
   await settle(page)
-  await shoot('schedule-editor')
+  await shoot('schedule-editor-form')
   const time = form.locator('button[aria-labelledby^="schedule-panel-time-label"]')
   await time.scrollIntoViewIfNeeded()
   await time.click()
@@ -291,9 +305,10 @@ async function running({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await openPanel(page, baseURL)
   await openRow(page, 'Morning briefing')
   await editor(page).getByText('Recent runs').waitFor()
+  await editor(page).getByText('Recent runs').scrollIntoViewIfNeeded()
   await settle(page, 1000)
   await snapshot(page, 'saved')
-  await shoot('schedule-saved')
+  await shoot('schedule-saved-form')
   await page.setViewportSize(DESKTOP)
 
   await page.goto(`${baseURL}/c/${done.lastRun?.conversationId}`)
@@ -313,8 +328,8 @@ async function running({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await page.keyboard.press('Escape')
 }
 
-/** Runs that skip, wait for an answer, go without a server, and fail until the schedule stops. */
-async function trouble({ page, baseURL, shoot }: GuideContext): Promise<void> {
+/** Runs that skip, wait for an answer, go without a server, wait for a down server, and fail until the schedule stops. */
+async function trouble({ page, baseURL, mongoURI, shoot }: GuideContext): Promise<void> {
   const run = async (name: string) => {
     const { id } = await findSchedule(page, name)
     return api(page, 'POST', `/api/schedules/${id}/run`)
@@ -337,17 +352,81 @@ async function trouble({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await snapshot(page, 'approval')
   await shoot('run-approval')
 
-  // A server that needs a sign-in: the run goes ahead without it.
+  // A server that needs a sign-in: the run goes ahead without it, and the open schedule names it with a Sign in button.
   await run('Handbook check')
   await waitForRun(page, 'Handbook check', ['success'])
   await page.setViewportSize(TALL)
   await openPanel(page, baseURL)
   await openRow(page, 'Handbook check')
   await editor(page).getByText('Recent runs').waitFor()
+  await editor(page)
+    .getByRole('button', { name: /Sign in/ })
+    .first()
+    .waitFor({ timeout: 20_000 })
   await settle(page, 1000)
-  await snapshot(page, 'without-server')
-  await shoot('schedule-without-server', { clip: editor(page), padding: 0, maxHeight: 440 })
+  await snapshot(page, 'server-sign-in')
+  await shoot('schedule-server-sign-in', { clip: editor(page), padding: 0, maxHeight: 420 })
   await page.setViewportSize(DESKTOP)
+
+  // A server that cannot be reached: the due run waits and offers Run without it and Skip this run.
+  const stockAgent = await createAgent(page, 'Inventory Helper', 'Checks items in stock.', [
+    'sys__all__sys_mcp_inventory',
+  ])
+  const stockSchedule = await createSchedule(page, {
+    name: 'Inventory check',
+    agent_id: stockAgent,
+    prompt: 'Check how many notebooks are in stock today.',
+    cadence: { frequency: 'daily', hour: 11, minute: 0 },
+  })
+  await mcpControl({ down: 'inventory' })
+  try {
+    mongosh(mongoURI, SEED_SCRIPT, {
+      GUIDE_EMAIL: DEMO_USER.email,
+      ACTION: 'schedule-due',
+      SCHEDULE_NAME: 'Inventory check',
+    })
+    await waitForSchedule(
+      page,
+      'Inventory check',
+      'waiting for Inventory',
+      (schedule) => Boolean(schedule.mcpWait?.servers?.includes('inventory')),
+      90,
+    )
+
+    // The Automations list shows Handbook check with Sign in to Team Calendar + Sign in button,
+    // and Inventory check waiting for Inventory.
+    await openPanel(page, baseURL)
+    await rowOf(page, 'Handbook check')
+      .getByRole('button', { name: 'Team Calendar: Sign in', exact: true })
+      .waitFor({ timeout: 20_000 })
+    await rowOf(page, 'Inventory check')
+      .getByText(/Waiting for Inventory/)
+      .waitFor({ timeout: 20_000 })
+    await settle(page, 800)
+    await snapshot(page, 'server-fix')
+    await shoot('automations-server-fix')
+
+    // The open schedule waiting for Inventory shows until when it keeps trying, Run without it, and Skip this run.
+    await page.setViewportSize(TALL)
+    await openRow(page, 'Inventory check')
+    await editor(page)
+      .getByRole('button', { name: 'Run without it', exact: true })
+      .waitFor({ timeout: 20_000 })
+    await editor(page)
+      .getByRole('button', { name: 'Skip this run', exact: true })
+      .waitFor({ timeout: 20_000 })
+    await settle(page, 800)
+    await snapshot(page, 'server-wait')
+    await shoot('schedule-server-wait', { clip: editor(page), padding: 0, maxHeight: 455 })
+    await page.setViewportSize(DESKTOP)
+
+    // End the wait and remove the temporary schedule before shooting Needs attention and Activity.
+    await editor(page).getByRole('button', { name: 'Skip this run', exact: true }).click()
+    await page.waitForTimeout(1000)
+    await api(page, 'DELETE', `/api/schedules/${stockSchedule.id}`)
+  } finally {
+    await mcpControl({ up: 'inventory' })
+  }
 
   // Five failures in a row turn the schedule off.
   for (let i = 0; i < 5; i++) {
@@ -364,7 +443,7 @@ async function trouble({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await openPanel(page, baseURL)
   await settle(page)
   await snapshot(page, 'attention')
-  await shoot('automations-attention')
+  await shoot('automations-needs-attention')
   await openRow(page, 'Nightly figures')
   await editor(page).waitFor()
   await settle(page, 1000)

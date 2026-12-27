@@ -11,6 +11,7 @@
  *   mark-context-reloaded   set promptCacheReset metadata on the newest assistant reply
  *   clear-context-reloaded  clear promptCacheReset metadata on the newest assistant reply
  *   schedules-due           make the account's active schedules due now, so the next pass runs them
+ *   schedule-due            make the schedule named SCHEDULE_NAME due now
  *   schedule-overdue        make the schedule named SCHEDULE_NAME 70 minutes overdue, so the
  *                           next pass records that run as missed
  *   event-grant-expired     move the account's event subscription tool access end into the past
@@ -1042,6 +1043,23 @@ if (ACTION === 'schedules-due') {
   }
   db.schedules.updateMany({ user: user._id, enabled: true }, { $set: { nextRunAt: new Date() } })
   print(`schedules-due ${GUIDE_EMAIL}`)
+  quit(0)
+}
+
+if (ACTION === 'schedule-due') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const due = db.schedules.updateOne(
+    { user: user._id, name: SCHEDULE_NAME, enabled: true },
+    { $set: { nextRunAt: new Date() }, $unset: { retryAt: '', mcpWait: '' } },
+  )
+  if (due.matchedCount !== 1) {
+    print(`ERROR: no active schedule named ${SCHEDULE_NAME}`)
+    quit(1)
+  }
+  print(`schedule-due ${SCHEDULE_NAME}`)
   quit(0)
 }
 
