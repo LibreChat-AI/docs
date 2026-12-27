@@ -210,6 +210,19 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
     await page.waitForTimeout(1500)
 
+    if (process.env.GUIDE_STEPS?.trim() === 'drag-and-drop') {
+      const drop = await dragOver(page, {
+        name: 'garden-handbook.pdf',
+        type: 'application/pdf',
+        path: fixtures.pdf,
+      })
+      await page.getByText('Drop any file here to add it to the conversation').waitFor()
+      await page.waitForTimeout(500)
+      await shoot('drag-and-drop-upload')
+      await drop()
+      return
+    }
+
     // --- Empty library --------------------------------------------------------
     let library = await openLibrary(page)
     await library.getByText('You have no files yet').waitFor()
@@ -238,7 +251,7 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
     })
     await page.getByText('Drop any file here to add it to the conversation').waitFor()
     await page.waitForTimeout(500)
-    await shoot('drag-and-drop')
+    await shoot('drag-and-drop-upload')
     await drop()
     await waitForUploads(page)
 

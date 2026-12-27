@@ -21,8 +21,21 @@ import { signUp, waitForReply } from './chatting'
 import { simplePdf, startRagStandIn } from './files'
 
 const TRIP_PROMPT = 'Plan a 3-day trip to Lisbon and save it to my trip notes.'
+const TOOL_NOTES_PROMPT = 'Check my Lisbon trip weather, saved bookings, and calendar.'
 
 const REPLIES: ScriptedReply[] = [
+  {
+    match: /Lisbon trip weather/i,
+    title: 'Lisbon trip check',
+    toolCalls: [
+      { name: 'tool_search', args: { query: 'calendar' } },
+      { name: 'list_bookings', args: { city: 'Lisbon' } },
+      { name: 'fetch_weather', args: { city: 'Lisbon' } },
+    ],
+    answers: [
+      'I could not pull those details yet:\n\n- **Calendar:** no matching calendar tool was found.\n- **Bookings:** no saved bookings came back for Lisbon.\n- **Weather:** the weather lookup timed out.\n\nTry again in a moment, or tell me which dates you want to plan.',
+    ],
+  },
   {
     match: /trip to Lisbon/i,
     title: 'Lisbon weekend plan',
@@ -200,9 +213,121 @@ async function toolRatingDoubt({ page, baseURL, mongoURI, shoot }: GuideContext)
   await shoot('tool-rating-doubt')
 }
 
+async function toolCallNoResult({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  const token = await apiToken(page)
+  const agentId = await page.evaluate(async (authToken) => {
+    const res = await fetch('/api/agents', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Trip Planner',
+        description: 'Checks weather, bookings, and calendars for upcoming trips',
+        provider: 'openAI',
+        model: 'gpt-4o',
+        instructions: 'Check the trip tools and summarize what came back.',
+        tools: ['list_bookings_mcp_notes', 'fetch_weather_mcp_notes', 'archive_notes_mcp_notes'],
+        tool_options: {
+          archive_notes_mcp_notes: { defer_loading: true },
+        },
+      }),
+    })
+    if (!res.ok) {
+      throw new Error(`Creating Trip Planner agent failed: ${res.status} ${await res.text()}`)
+    }
+    const data = (await res.json()) as { id: string }
+    return data.id
+  }, token)
+
+  await page.goto(`${baseURL}/c/new?agent_id=${agentId}`)
+  const input = page.getByTestId('text-input')
+  await input.waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(1000)
+  await input.fill(TOOL_NOTES_PROMPT)
+  await input.press('Enter')
+
+  await page.getByText('I could not pull those details yet').waitFor({ timeout: 60_000 })
+  await waitForReply(page)
+  await page.waitForTimeout(800)
+
+  // Expand the tool call group if it collapsed so the header and all three notes show.
+  const emptyCount = page.getByText('2 empty').first()
+  await emptyCount.waitFor({ timeout: 15_000 })
+  if (!(await page.getByText('nothing found').first().isVisible())) {
+    await emptyCount.click()
+  }
+  await page.getByText('nothing found').first().waitFor({ timeout: 15_000 })
+  await page.getByText('empty result').first().waitFor({ timeout: 15_000 })
+  await page.getByText('timed out').first().waitFor({ timeout: 15_000 })
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'tool-call-no-result')
+  await shoot('tool-call-no-result')
+}
+
+async function agentChatStart({ page, shoot }: GuideContext): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'guide-agents-start-'))
+  const avatar = join(dir, 'trip-planner.png')
+  await sharp(Buffer.from(AVATAR_SVG)).png().toFile(avatar)
+  try {
+    await page.getByRole('button', { name: 'Agent Builder' }).click()
+    const form = builder(page)
+    await form.getByRole('textbox', { name: 'Agent name' }).waitFor()
+    await form.getByRole('button', { name: 'Upload agent avatar image' }).click()
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('menuitem', { name: 'Upload an image' }).click(),
+    ])
+    await chooser.setFiles(avatar)
+    await page.waitForTimeout(1200)
+    await closeDialogs(page)
+    await form.getByRole('textbox', { name: 'Agent name' }).fill('Trip Planner')
+    await form.getByRole('textbox', { name: 'Agent description' }).fill('Plans trips day by day')
+    await form.getByRole('textbox', { name: 'Instructions' }).fill(INSTRUCTIONS)
+    await form.getByRole('button', { name: /^Model/ }).click()
+    await form.getByRole('button', { name: 'Back to builder' }).waitFor()
+    await form.getByRole('button', { name: /^Model/ }).click()
+    await page
+      .getByRole('treeitem', { name: /^OpenAI/ })
+      .first()
+      .hover()
+    await page.waitForTimeout(500)
+    await page
+      .getByRole('option', { name: /^gpt-4o( |$)/ })
+      .first()
+      .click()
+    await page.waitForTimeout(600)
+    await form.getByRole('button', { name: 'Back to builder' }).click()
+    await page.waitForTimeout(500)
+    const starter = form.getByRole('textbox', { name: 'Conversation starters' })
+    await starter.fill(TRIP_PROMPT)
+    await starter.press('Enter')
+    await page.waitForTimeout(400)
+    await form.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.getByRole('button', { name: 'Select agent' }).waitFor({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Select agent' }).click()
+    await page.waitForTimeout(1000)
+    const chats = page.getByRole('button', { name: 'Chats', exact: true }).first()
+    if ((await chats.getAttribute('aria-pressed')) !== 'true') {
+      await chats.click()
+      await page.waitForTimeout(800)
+    }
+    await page.getByText(TRIP_PROMPT).first().waitFor({ timeout: 15_000 })
+    await blurActive(page)
+    await settle(page, 600)
+    await snapshot(page, 'agent-chat-start')
+    await shoot('agent-chat-start')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 export default async function agents(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot, startModel } = ctx
-  const allSteps = ['builder', 'tool-rating']
+  const allSteps = ['builder', 'tool-rating', 'tool-notes', 'agent-chat']
   const requested = process.env.GUIDE_STEPS?.trim()
   const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
@@ -216,6 +341,25 @@ export default async function agents(ctx: GuideContext) {
     await page.reload()
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
     await toolRatingDoubt(ctx)
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'tool-notes') {
+    await startModel(REPLIES)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await toolCallNoResult(ctx)
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'agent-chat') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await agentChatStart(ctx)
     return
   }
   await startModel(REPLIES)
@@ -476,8 +620,8 @@ export default async function agents(ctx: GuideContext) {
     await mine.getByRole('option', { name: /^Trip Planner/ }).click()
     await page.waitForTimeout(2000)
     await settle(page, 600)
-    await snapshot(page, 'agent-chat')
-    await shoot('agent-chat')
+    await snapshot(page, 'agent-chat-start')
+    await shoot('agent-chat-start')
 
     // --- Approve a tool call ------------------------------------------------------------------------------
     await page.getByText(TRIP_PROMPT).first().click()
@@ -497,6 +641,9 @@ export default async function agents(ctx: GuideContext) {
 
     if (steps.includes('tool-rating')) {
       await toolRatingDoubt(ctx)
+    }
+    if (steps.includes('tool-notes')) {
+      await toolCallNoResult(ctx)
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })

@@ -71,6 +71,32 @@ export default async function gettingStarted({
     return
   }
 
+  if (steps.has('interface-new-chat')) {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await page.goto(`${baseURL}/register`)
+    await page.getByTestId('name').fill(DEMO_USER.name)
+    await page.getByTestId('username').fill(DEMO_USER.username)
+    await page.getByTestId('email').fill(DEMO_USER.email)
+    await page.getByTestId('password').fill(DEMO_USER.password)
+    await page.getByTestId('confirm_password').fill(DEMO_USER.password)
+    await page.locator('button[type="submit"]').click()
+    await page.waitForURL(/\/(c|login)\b/, { timeout: 30_000 })
+    await page.waitForTimeout(1500)
+    if (page.url().includes('/login')) {
+      await signIn(page, baseURL, DEMO_USER.password)
+    }
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1500)
+    await blurActive(page)
+    await page.mouse.move(1, 1)
+    await page.waitForTimeout(400)
+    await shoot('interface-new-chat-screen')
+    return
+  }
+
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
 
   // --- Sign in screen -------------------------------------------------------
@@ -171,7 +197,7 @@ export default async function gettingStarted({
   await page.waitForURL(/\/c\//, { timeout: 30_000 })
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
   await page.waitForTimeout(1500)
-  await shoot('interface-new-chat')
+  await shoot('interface-new-chat-screen')
 
   if (conversationId) {
     await page.goto(`${baseURL}/c/${conversationId}`)
