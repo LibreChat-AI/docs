@@ -155,6 +155,19 @@ function deleteUserData(target) {
   db.promptgroups.deleteMany({ author: id })
   db.agents.deleteMany({ author: id })
   db.actions.deleteMany({ user: id })
+  const connectionIds = db.agenteventconnections
+    .find({ createdBy: userId }, { _id: 1 })
+    .toArray()
+    .map((connection) => connection._id)
+  if (connectionIds.length > 0) {
+    db.aclentries.deleteMany({ resourceId: { $in: connectionIds } })
+    db.agenteventconnections.deleteMany({ _id: { $in: connectionIds } })
+  }
+  db.agenteventsubscriptions.deleteMany({ user: id })
+  db.agenteventwatches.deleteMany({ user: id })
+  db.agenteventlogs.deleteMany({ user: id })
+  db.agenttriggerdeliveries.deleteMany({ user: id })
+  db.integrationaccounts.deleteMany({ user: userId })
   db.schedules.deleteMany({ user: id })
   db.scheduleruns.deleteMany({ user: id })
   db.mcpservers.deleteMany({ author: id })
