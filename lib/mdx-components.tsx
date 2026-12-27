@@ -9,6 +9,8 @@ import { OptionTable } from '@/components/table'
 import { Frame } from '@/components/Frame'
 import { ThemeImage } from '@/components/ThemeImage'
 import { Video } from '@/components/Video'
+import { Availability } from '@/components/changelog/Availability'
+import { Fold } from '@/components/changelog/Fold'
 import { DocsHub } from '@/components/DocsHub'
 import { LocalInstallHub } from '@/components/LocalInstallHub'
 import { QuickStartHub } from '@/components/QuickStartHub'
@@ -236,7 +238,7 @@ function ImgCompat({ image: _, ...props }: { image?: boolean; [key: string]: any
   // Fumadocs' next/image wrapper. This adds click-to-zoom while correctly
   // handling both src forms — passing a plain <img> here would stringify the
   // static-import object into src="[object Object]".
-  return <ImageZoom {...(props as any)} />
+  return <ImageZoom {...props} />
 }
 
 export const mdxComponents = {
@@ -268,6 +270,8 @@ export const mdxComponents = {
   Frame,
   ThemeImage,
   Video,
+  Availability,
+  Fold,
   Carousel,
   DocsHub,
   QuickStartHub,

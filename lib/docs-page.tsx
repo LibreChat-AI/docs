@@ -17,6 +17,7 @@ import { isUpcomingCandidate } from '@/lib/docs-version-order'
 import { i18n, localizedDocsHref } from '@/lib/i18n'
 import { mdxComponents } from '@/lib/mdx-components'
 import { ogImageUrl } from '@/lib/og'
+import { searchTitle, searchTitleText } from '@/lib/search-title'
 import { docsSource } from '@/lib/source'
 import { articleSchema, breadcrumbSchema } from '@/lib/structured-data'
 import { DocsBody, DocsDescription, DocsPage, DocsTitle } from 'fumadocs-ui/page'
@@ -273,7 +274,7 @@ export async function generateDocsMetadata(params: DocsRouteParams): Promise<Met
   }
 
   return {
-    title: page.data.title,
+    title: searchTitle(page.data),
     description: page.data.description,
     alternates: {
       canonical: page.url,
@@ -299,7 +300,7 @@ export async function generateDocsMetadata(params: DocsRouteParams): Promise<Met
       ),
     },
     openGraph: {
-      title: page.data.title,
+      title: searchTitleText(page.data),
       description: page.data.description,
       type: 'article',
       url: page.url,

@@ -7,7 +7,7 @@ import { test, expect, Page } from '@playwright/test'
  */
 async function setYamlEditorValue(page: Page, value: string) {
   await page.waitForFunction(() => {
-    const el = document.getElementById('YAML_EDITOR') as (HTMLElement & { env?: unknown }) | null
+    const el = document.getElementById('YAML_EDITOR')
     const w = window as unknown as { ace?: { edit?: (id: string) => unknown } }
     return Boolean(el && ((el as { env?: { editor?: unknown } }).env?.editor || w.ace?.edit))
   })

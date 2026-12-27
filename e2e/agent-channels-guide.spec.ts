@@ -55,7 +55,7 @@ test.describe('Agent Channels guide', () => {
         for (const image of await shown.all()) {
           await image.scrollIntoViewIfNeeded()
           await expect(image).toBeVisible()
-          await expect(image).toHaveAttribute('src', new RegExp(`-${colorScheme}\\.png$`))
+          await expect(image).toHaveAttribute('src', new RegExp(`-${colorScheme}\\.(png|webp)$`))
           await expect(image).toHaveAttribute('alt', /\S/)
           await expect
             .poll(() => image.evaluate((img) => (img as HTMLImageElement).naturalWidth))

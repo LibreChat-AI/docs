@@ -4,11 +4,15 @@ import { Pin } from 'lucide-react'
 import { getAuthorById } from '@/lib/authors'
 import { blog } from '@/lib/source'
 import { cn } from '@/lib/utils'
+import { JsonLd } from '@/components/JsonLd'
+import { breadcrumbSchema } from '@/lib/structured-data'
 import type { Metadata } from 'next'
 
 export const metadata: Metadata = {
-  title: 'Blog',
-  description: 'Latest news and guides from the LibreChat team.',
+  title: { absolute: 'LibreChat Blog: News, Roadmaps and Setup Guides' },
+  description:
+    'Read the LibreChat blog: yearly roadmaps, project news, and step-by-step guides for running LibreChat with tools such as Ollama, LiteLLM and Podman.',
+  alternates: { canonical: '/blog' },
 }
 
 interface FeedEntry {
@@ -65,6 +69,12 @@ export default function BlogPage() {
 
   return (
     <div>
+      <JsonLd
+        data={breadcrumbSchema([
+          { name: 'Home', url: '/' },
+          { name: 'Blog', url: '/blog' },
+        ])}
+      />
       <header className="mb-12">
         <h1 className="text-4xl font-bold tracking-tight text-foreground">Blog</h1>
         <p className="mt-4 text-lg text-muted-foreground">

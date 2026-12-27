@@ -4,6 +4,7 @@ import { GeistMono } from 'geist/font/mono'
 import type { ReactNode } from 'react'
 import type { Metadata } from 'next'
 import { Banner } from 'fumadocs-ui/components/banner'
+import { HtmlRoot } from '@/components/HtmlRoot'
 import { Provider } from '@/components/provider'
 import { AskAILoader } from '@/components/ai/AskAILoader'
 import { CoreWebVitalsMonitor } from '@/components/analytics/CoreWebVitalsMonitor'
@@ -80,11 +81,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       : DEFAULT_CWV_SAMPLE_RATE
 
   return (
-    <html
-      lang="en"
-      className={`${GeistSans.variable} ${GeistMono.variable}`}
-      suppressHydrationWarning
-    >
+    <HtmlRoot className={`${GeistSans.variable} ${GeistMono.variable}`} suppressHydrationWarning>
       <body className="flex min-h-screen flex-col antialiased">
         <a href="#main-content" className="skip-to-content">
           Skip to main content
@@ -148,6 +145,6 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             controls and clears Reo's first-party cookies on withdrawal. */}
         {reoClientId && <ReoAnalyticsConsent clientId={reoClientId} />}
       </body>
-    </html>
+    </HtmlRoot>
   )
 }

@@ -5,6 +5,7 @@ import { DocsI18nProvider } from '@/components/DocsI18nProvider'
 import { docsSource } from '@/lib/source'
 import { archivedDocsSource, docsVersionOptions } from '@/lib/docs-archive'
 import { getAvailableLocalesBySlug } from '@/lib/doc-locales'
+import { compactLocales, withoutFileRefs } from '@/lib/docs-client-data'
 import { baseOptions } from '@/app/layout.config'
 import { i18n, localizedDocsHref, localizedHomeHref } from '@/lib/i18n'
 import { getUI } from '@/lib/ui-i18n'
@@ -34,10 +35,13 @@ export function renderDocsLayout({
   return (
     <DocsI18nProvider
       locale={lang}
-      availableLocales={archivedVersion ? {} : getAvailableLocalesBySlug()}
+      availableLocales={compactLocales(
+        archivedVersion ? {} : getAvailableLocalesBySlug(),
+        i18n.languages,
+      )}
     >
       <DocsLayout
-        tree={tree}
+        tree={withoutFileRefs(tree)}
         i18n={!archivedVersion}
         {...baseOptions}
         nav={{ ...baseOptions.nav, url: localizedHomeHref(lang) }}

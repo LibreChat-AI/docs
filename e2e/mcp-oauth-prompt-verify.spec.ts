@@ -11,8 +11,10 @@ test.describe('MCP OAuth sign-in timing docs', () => {
     await expect(main.locator('[id="oauthprompt"]')).toHaveCount(1)
     await expect(main.locator('[id="oauthtoolcatalog"]')).toHaveCount(1)
     await expect(main).toContainText('the sign-in prompt appears when the conversation turn starts')
-    await expect(main).toContainText('The prompt appears when the agent first calls one of the')
-    await expect(main).toContainText('Without one, the server keeps the turn-start prompt')
+    await expect(main).toContainText('the first call to one of them asks for the sign-in')
+    await expect(main).toContainText(
+      'Otherwise the agent gets a single tool that asks the user to sign in',
+    )
     await expect(main).toContainText('fails config validation instead of being ignored')
     const admin = main.getByRole('link', { name: 'admin configuration overrides', exact: true })
     await expect(admin).toHaveAttribute(

@@ -435,7 +435,7 @@ export function collectUrls(body: string): string[] {
     ) {
       out.push(node.url)
     }
-    if (node.children) for (const child of node.children) visit(child as MdNode & { url?: string })
+    if (node.children) for (const child of node.children) visit(child)
   }
   visit(tree)
   out.push(...collectRawUrls(body))

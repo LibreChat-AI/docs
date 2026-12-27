@@ -69,5 +69,9 @@ test.describe('docs hydration', () => {
     const sitemap = documents.join('\n')
     expect(sitemap).toContain('/docs/quick_start')
     expect(sitemap).not.toMatch(/\/en\/docs(?:\/|<)/)
+    // Markdown copies, APIs and machine-readable files are not pages.
+    expect(sitemap).not.toMatch(
+      /\/(llms\.mdx|llms\.txt|llms-full\.txt|api|openapi\.json|auth\.md)[/<]/,
+    )
   })
 })

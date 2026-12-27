@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import matter from 'gray-matter'
 import { runTranslation } from './run'
 import { TruncatedOutputError, type TranslateModel } from './engine'
 import { TM } from './tm'
@@ -39,6 +40,25 @@ describe('runTranslation', () => {
 
     const cacheFiles = await readdir(cache)
     expect(cacheFiles).toContain('de.json')
+  })
+
+  it('translates every prose front matter value and copies the rest', async () => {
+    await writeFile(
+      join(content, 'index.mdx'),
+      `---\ntitle: Overview\nseoTitle: Set up single sign-on\ndescription: How to sign in.\nicon: Lock\n---\n\nBody.\n`,
+    )
+    const upper: TranslateModel = {
+      generate: async (input) => (await stub.generate(input)).toUpperCase(),
+    }
+    await runTranslation({ contentDir: content, cacheDir: cache, locales: ['de'], model: upper })
+
+    const { data } = matter(await readFile(join(content, 'index.de.mdx'), 'utf8'))
+    expect(data).toEqual({
+      title: 'OVERVIEW',
+      seoTitle: 'SET UP SINGLE SIGN-ON',
+      description: 'HOW TO SIGN IN.',
+      icon: 'Lock',
+    })
   })
 
   it('on a second run reuses the cache and translates zero blocks', async () => {

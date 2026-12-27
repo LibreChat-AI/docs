@@ -19,7 +19,7 @@ import {
 import { validatePreservedText, validateTranslation } from './validate'
 import { translate, TruncatedOutputError, type TranslateInput, type TranslateModel } from './engine'
 import { TM } from './tm'
-import { TARGET_LOCALES, VALIDATOR_VERSION } from './config'
+import { TARGET_LOCALES, TRANSLATED_FRONTMATTER_KEYS, VALIDATOR_VERSION } from './config'
 import { progress } from './progress'
 
 export interface RunOptions {
@@ -352,7 +352,7 @@ export async function runTranslation(opts: RunOptions): Promise<RunStats> {
               tm.markUsed(segHash)
               tm.markUsed(giveUpKey(segHash, seg.jsQuote ? 'inline' : 'block'))
             }
-            for (const key of ['title', 'description']) {
+            for (const key of TRANSLATED_FRONTMATTER_KEYS) {
               const val = quarantined.data[key]
               if (typeof val === 'string' && /\p{L}/u.test(val)) {
                 const valHash = hashText(val)
@@ -414,7 +414,7 @@ export async function runTranslation(opts: RunOptions): Promise<RunStats> {
             outSegs.push({ text })
           }
           const outData: Record<string, unknown> = { ...parsed.data }
-          for (const key of ['title', 'description']) {
+          for (const key of TRANSLATED_FRONTMATTER_KEYS) {
             const val = parsed.data[key]
             if (typeof val === 'string' && /\p{L}/u.test(val))
               outData[key] = await translateString(ctx, val, 'inline')

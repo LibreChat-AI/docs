@@ -90,6 +90,33 @@ describe('searchDocsApi', () => {
     expect(body).toMatchObject({ q: 'port', hybrid: { embedder: 'bge', semanticRatio: 0.5 } })
   })
 
+  it('re-ranks with a keyword-only request when the top hit has no query word', async () => {
+    const unrelated = [{ ...hits[1], page_id: 'other', url: '/docs/other', title: 'Traefik' }]
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(okResponse({ hits: unrelated }))
+      .mockResolvedValueOnce(okResponse({ hits }))
+    const results = await searchDocsApi('docker', config, { fetchImpl })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const [, init] = fetchImpl.mock.calls[1] as unknown as [string, RequestInit]
+    expect(JSON.parse(init.body as string).hybrid.semanticRatio).toBe(0)
+    expect(results[0].url).toBe('/docs/configuration/dotenv')
+  })
+
+  it('keeps the hybrid order when the keyword request fails or the top hit matches', async () => {
+    const unrelated = [{ ...hits[1], page_id: 'other', url: '/docs/other', title: 'Traefik' }]
+    const failing = vi
+      .fn()
+      .mockResolvedValueOnce(okResponse({ hits: unrelated }))
+      .mockResolvedValueOnce(new Response('no', { status: 500 }))
+    const results = await searchDocsApi('docker', config, { fetchImpl: failing })
+    expect(results[0].url).toBe('/docs/other')
+
+    const matching = vi.fn(async () => okResponse({ hits }))
+    await searchDocsApi('environment', config, { fetchImpl: matching })
+    expect(matching).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects on HTTP errors and bodies without hits', async () => {
     await expect(
       searchDocsApi('x', config, { fetchImpl: async () => new Response('no', { status: 403 }) }),
