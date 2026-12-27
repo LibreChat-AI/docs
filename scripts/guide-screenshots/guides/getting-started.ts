@@ -56,6 +56,21 @@ export default async function gettingStarted({
   shoot,
 }: GuideContext) {
   const card = authCard(page)
+  const steps = new Set(
+    (process.env.GUIDE_STEPS ?? '')
+      .split(',')
+      .map((one) => one.trim())
+      .filter(Boolean),
+  )
+
+  if (steps.has('sign-ups-closed')) {
+    await page.goto(`${baseURL}/register`)
+    await waitForAuthHeading(page, 'Sign-ups are closed')
+    await blurActive(page)
+    await shoot('sign-ups-closed', { clip: card })
+    return
+  }
+
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
 
   // --- Sign in screen -------------------------------------------------------

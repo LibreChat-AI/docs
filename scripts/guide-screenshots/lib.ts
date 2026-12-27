@@ -246,11 +246,21 @@ function messageText(message: ChatMessage | undefined): string {
   return ''
 }
 
+export interface ModelStandInOptions {
+  /** Model IDs returned by GET /v1/models (for custom endpoints with fetch: true). */
+  models?: string[]
+  /** PNG image returned by POST /v1/images/generations (for image generation shots). */
+  imagePng?: () => Promise<Buffer> | Buffer
+}
+
 export class ModelStandIn {
   private server: HttpServer | undefined
   private served = new Map<ScriptedReply, number>()
 
-  constructor(private readonly replies: ScriptedReply[]) {}
+  constructor(
+    private readonly replies: ScriptedReply[],
+    private readonly options: ModelStandInOptions = {},
+  ) {}
 
   async start(port: number): Promise<void> {
     this.server = createHttpServer((req, res) => {
@@ -276,11 +286,32 @@ export class ModelStandIn {
     for await (const chunk of req) {
       raw += chunk
     }
+    if (
+      req.method === 'POST' &&
+      req.url?.endsWith('/images/generations') &&
+      this.options.imagePng
+    ) {
+      const png = await this.options.imagePng()
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          created: Math.floor(Date.now() / 1000),
+          data: [{ b64_json: png.toString('base64') }],
+        }),
+      )
+      return
+    }
     if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+      const data = (this.options.models ?? []).map((id) => ({
+        id,
+        object: 'model',
+        created: 1_700_000_000,
+        owned_by: 'demo',
+      }))
       res.writeHead(req.url?.endsWith('/models') ? 200 : 404, {
         'content-type': 'application/json',
       })
-      res.end(JSON.stringify({ object: 'list', data: [] }))
+      res.end(JSON.stringify({ object: 'list', data }))
       return
     }
     const body = JSON.parse(raw || '{}')
@@ -436,6 +467,8 @@ export interface ShotOptions {
   padding?: number
   /** Cuts the shot off this many CSS pixels below its top, to drop empty space. */
   maxHeight?: number
+  /** Directory relative to repo root, overriding `public/images/user_guides/<guide>`. */
+  outputDir?: string
 }
 
 /**
@@ -446,7 +479,9 @@ export interface ShotOptions {
 async function applyTheme(page: Page, theme: Theme): Promise<void> {
   await page.emulateMedia({ colorScheme: theme })
   await page.waitForFunction(
-    (dark) => document.documentElement.classList.contains('dark') === dark,
+    (dark) =>
+      (document.documentElement.classList.contains('dark') ||
+        document.documentElement.getAttribute('data-cui-theme') === 'dark') === dark,
     theme === 'dark',
     { timeout: 5_000 },
   )
@@ -498,7 +533,11 @@ export function createShooter(page: Page, guide: string) {
       } else {
         png = await page.screenshot()
       }
-      const file = imagePath(guide, name, theme)
+      const targetDir = options.outputDir
+        ? resolve(process.cwd(), options.outputDir)
+        : imageDir(guide)
+      mkdirSync(targetDir, { recursive: true })
+      const file = resolve(targetDir, `${name}-${theme}.webp`)
       await sharp(png).webp({ quality: WEBP_QUALITY }).toFile(file)
       written.push(file)
       console.log(`  ${name}-${theme}.webp`)

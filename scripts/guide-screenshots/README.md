@@ -4,6 +4,7 @@ Captures the screenshots for the end-user guides in `content/docs/user_guides/` 
 
 ```bash
 pnpm guide-shots getting-started
+pnpm guide-shots quick-start
 pnpm guide-shots settings
 pnpm guide-shots integrations
 pnpm guide-shots tool-approval
@@ -16,6 +17,11 @@ pnpm guide-shots files
 pnpm guide-shots code-and-artifacts
 pnpm guide-shots agents
 pnpm guide-shots automations
+pnpm guide-shots banner
+pnpm guide-shots image-gen
+pnpm guide-shots adaptive-skills
+pnpm guide-shots admin-panel
+pnpm guide-shots agent-plugins
 pnpm guide-shots projects
 pnpm guide-shots sharing-and-organizing
 pnpm guide-shots skills
@@ -229,6 +235,13 @@ The script plays the event source itself: it adds a webhook source and posts a s
 - `pnpm guide-shots insights` shoots the `/workspace/insights` dashboard for [Admin Insights](/docs/features/insights). Keeps the demo account as an admin and seeds multi-day demo conversations, messages, token transactions, and teammates directly in MongoDB. Needs no model stand-in.
 - `pnpm guide-shots playground` shoots Playground mode and the inline **Add message** editor for [Conversation Playground](/docs/features/playground). Uses seeded conversations and needs no model stand-in.
 - `pnpm guide-shots a2a-agents` shoots **Runs on** in the Agent Builder for [Remote A2A Agents](/docs/features/a2a_agents). Needs `endpoints.agents.sdkRuntimes.travel` configured for the `USER` role in `librechat.yaml`; mocks `GET /api/agents/a2a/travel` in the browser so no external agent is contacted.
+- `GUIDE_STEPS=sign-ups-closed pnpm guide-shots getting-started` shoots the **Sign-ups are closed** screen at `/register` when `ALLOW_REGISTRATION=false`.
+- `pnpm guide-shots quick-start` shoots the **Set API key for OpenAI** dialog (`GUIDE_STEPS=set-api-key`, with `OPENAI_API_KEY=user_provided`) and a custom endpoint with fetched models in the model picker (`GUIDE_STEPS=custom-endpoint`, with `fixtures/quick-start/librechat.yaml`) into `public/images/quick_start/`.
+- `pnpm guide-shots banner` seeds a demo announcement banner and shoots it above a conversation for [Banner](/docs/configuration/banner).
+- `pnpm guide-shots image-gen` shoots an agent chat with a generated demo poster for [Image Generation & Editing](/docs/features/image_gen), using the built-in stand-in for both chat completions and `/v1/images/generations` (`IMAGE_GEN_OAI_API_KEY=sk-demo`, `IMAGE_GEN_OAI_BASEURL=http://127.0.0.1:4010/v1`).
+- `pnpm guide-shots adaptive-skills` shoots the **Self-improve** setting, queued **Suggestions** diff, and **History** on the skill page for [Adaptive Skills](/docs/features/adaptive_skills). Needs `fixtures/adaptive-skills/librechat.yaml` (`endpoints.agents.skills.learning.enabled: true`, `maxMode: automatic`).
+- `pnpm guide-shots agent-plugins` shoots a read-only skill bundled in `fixtures/agent-plugins/plugin/` for [Agent Plugins](/docs/features/agent_plugins). Needs `DEPLOYMENT_PLUGINS_DIR` pointed at that directory.
+- `pnpm guide-shots admin-panel` shoots the **Access** and **Configuration** pages of the standalone [Admin Panel](/docs/features/admin_panel). Needs the Admin Panel running at `GUIDE_ADMIN_URL` (default `http://127.0.0.1:4025`) pointed at the LibreChat backend.
 - `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) and [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) project screens: the **New project** dialog, the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), the file removal confirmation dialog, the **Share** project dialog with people and groups, and the full `/workspace/projects/<id>` workspace with **Shared chats**. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset. The share dialog needs `share: true` and `shareChats: true` under `interface.projects` and `users`, `groups` and `roles` under `interface.peoplePicker` in `librechat.yaml`, because a running server does not see permissions the seed changes.
 - `pnpm guide-shots sharing-and-organizing` shoots the [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) guide and refreshes the [Shareable Links](/docs/features/shareable_links) and [Sidebar and Navigation](/docs/features/navigation) screens: the **Chat options** menu with a pinned chat in the sidebar, the **Filter and sort chats** menu with its **Filter** submenu open, the **Add bookmarks** header menu, the **Bookmarks** side panel, archived chats in the sidebar, the **Share link to chat** dialog, the **Manage access** dialog, the **Share chat** dialog with **Share with project**, the **Shared chats** table in **Settings > Data controls**, and the read-only shared link view. Uses the `chatting` server and model stand-in with `ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`, and `SHARED_LINKS_SNAPSHOT_FILES=true`. Any localhost share URL is rewritten to `https://chat.example.com/share/demo-launch-plan` before shooting.
 - `pnpm guide-shots skills` shoots the [Skills](/docs/user_guides/skills) guide and refreshes the skills screens on the [Skills](/docs/features/skills) feature page, the [Agents](/docs/user_guides/agents#add-skills) guide and the [Composer](/docs/features/composer) page: the empty and filled **Skills** panel, the **New skill**, **Import skill** and **Install from GitHub** dialogs, the `$` and **+** menus, chats where a skill is picked or chosen by the model, a skill's files, the edit, share and delete dialogs, the skill picker in the Agent Builder, the full-page editor, and a skill someone else shared, with **Allow in agents that selected it** (the seed hands one of the demo account's skills to the demo teammate). Uses the `chatting` server and model stand-in (`GUIDE_MODEL_PORT`), with default `interface.skills.githubImport` (`true`). The share dialog needs `share: true` and `public: true` under `interface.skills` and `users`, `groups` and `roles` under `interface.peoplePicker` in `librechat.yaml`, because a running server does not see permissions the seed changes. The GitHub response that lists several skills is mocked in the browser, so nothing is downloaded during capture. Resetting the demo account also deletes its skills.
