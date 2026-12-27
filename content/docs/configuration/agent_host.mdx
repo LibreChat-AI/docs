@@ -1,0 +1,433 @@
+---
+title: Agent Host
+seoTitle: Run LibreChat Agent Runs in a Separate Process
+icon: Cpu
+description: 'Run LibreChat agent runs in a second process with its own environment, least-privilege MongoDB login, and Docker Compose or Helm setup.'
+---
+
+In releases after v0.9.0-rc1, LibreChat can execute agent runs in a second process of the same release (the agent host). The web process keeps sign-in, pages, and the HTTP API, hands agent runs to the second process, and passes their answers back. Small installs do not need it. Without `endpoints.agents.host` in `librechat.yaml`, everything stays in one process and nothing changes.
+
+## Requirements and Process Split
+
+Running agent runs in their own process requires:
+
+- **Same release on both processes:** both processes must run the same LibreChat release (after v0.9.0-rc1, containing `api/server/agent-host.js`).
+- **Redis with Redis Streams:** both processes must connect to the same Redis with `USE_REDIS=true` and `USE_REDIS_STREAMS` unset (it defaults to `USE_REDIS`) or set to `true`.
+- **Durable checkpointer:** `endpoints.agents.checkpointer.type` must be omitted or `mongo`. `memory` is rejected on startup.
+- **Shared internal secrets:** both processes share `AGENT_SIGNING_KEY` (at least 32 characters, different from `JWT_SECRET`) and the service token (`AGENT_HOST_TOKEN` or `endpoints.agents.host.tokenFile`, at least 32 visible ASCII characters).
+- **Database logins:** for least-privilege database access, the web process needs `readWrite` on the LibreChat database plus `collMod` on the `run_users` view (or `dbAdmin`, `dbOwner`, or `root`), while the agent host gets its own login with per-collection rights only.
+- **Shared files:** object storage (S3, Azure, or Firebase) is recommended. With local file storage, both processes must share `/app/client/public/images` and `/app/uploads` (and `/app/skill` or `DEPLOYMENT_PLUGINS_DIR` if used).
+
+### What Each Process Holds
+
+| Area | Web process (`api`) | Run process (`agent-host`) |
+| --- | --- | --- |
+| Variables | `.env` (Compose) or `global.librechat.existingSecretName` + `librechat.configEnv` + `global.librechat.env` (Helm) | `.env.agent-host` + Compose service addresses, or `agentHost.existingSecretName` + filtered `librechat.configEnv` + `agentHost.configEnv` + `agentHost.env` (Helm) |
+| MongoDB login | `librechat` (read/write on the LibreChat database, plus `collMod` on `run_users`) | `agent-host` (per-collection rights only; reads users through the `run_users` view; cannot create or drop collections or indexes) |
+| Web-only secrets | Yes | None (refuses to start if any is present) |
+| Shared secrets | `AGENT_SIGNING_KEY` and service token (`tokenFile` or `AGENT_HOST_TOKEN`) | `AGENT_SIGNING_KEY` and service token (`AGENT_HOST_TOKEN` or `tokenFile`) |
+| Network | Default network and `agents` (Compose); Ingress + cluster Services (Helm) | `agents` network only (Compose); internal ClusterIP Service and optional NetworkPolicy (Helm) |
+| Published port | Yes (for example `3080`) | None (internal port `3081` by default) |
+| ServiceAccount (Helm) | Chart default | Dedicated ServiceAccount with `automountServiceAccountToken: false` |
+| Node binary (Docker/Helm) | Standard `node` | `/usr/local/libexec/librechat/node` (execute-only mode `0111`) |
+
+### Why Secrets Are Split
+
+The web process holds every credential that belongs to sign-in, encryption at rest, inbound integrations, or service signing. The agent host refuses to start if any of these variables are set in its environment or env file:
+
+- **Encryption at rest:** `CREDS_KEY`, `CREDS_KEY_PREVIOUS`, `CREDS_IV`
+- **User sessions and identity providers:** `JWT_SECRET`, `JWT_REFRESH_SECRET`, `OPENID_CLIENT_SECRET`, `OPENID_SESSION_SECRET`, `SAML_SESSION_SECRET`, `GOOGLE_CLIENT_SECRET`, `FACEBOOK_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`, `DISCORD_CLIENT_SECRET`, `APPLE_PRIVATE_KEY_PATH`, `LDAP_BIND_CREDENTIALS`, `ADMIN_PANEL_SESSION_SECRET`
+- **Mail and channel services:** `EMAIL_PASSWORD`, `MAILGUN_API_KEY`, `CHANNEL_SERVICE_TOKEN`, `DISCORD_SERVICE_TOKEN`, `DISCORD_EDGE_SIGNING_KEY`
+- **Code sandbox and RAG signing:** `CODEAPI_JWT_PRIVATE_KEY`, `CODEAPI_JWT_PRIVATE_KEY_BASE64`, `CODEAPI_JWT_PRIVATE_JWK_JSON`, `RAG_JWT_SECRET` (other `CODEAPI_JWT_*` settings go to both processes)
+- **Personal computer pairing admin tokens:** `CODE_BRIDGE_ADMIN_TOKEN`, plus any variable named by `endpoints.agents.statefulCodeSessions.environments[].pairing.tokenEnv` in `librechat.yaml`
+
+When a run needs a user's stored API key, plugin or MCP credential, OAuth/OpenID access token, short-lived RAG or code sandbox token, or personal computer status, the agent host asks the web process for it under a signed per-run ticket.
+
+Both processes share `AGENT_SIGNING_KEY` so the agent host can sign short-lived tokens that the web process verifies later (such as action sign-in links and persisted MCP App bindings) without holding `JWT_SECRET`. Both share the service token (`tokenFile` or `AGENT_HOST_TOKEN`) to authenticate internal calls between the two processes; keep it private, because its holder can start a run as any user.
+
+In MongoDB, the web process creates and updates indexes and the `run_users` view, which omits password hashes, second-factor secrets, refresh tokens, and other private user fields. The agent host reads users through `run_users` and cannot create or drop collections or indexes. Balance debits, tool-approval persistence, initial resource ownership grants, and moderation violations are sent to the web process to record.
+
+In the official Docker images, the agent host starts from `/usr/local/libexec/librechat/node`, a copy of `node` owned by `root` with mode `0111` (executable but not readable by the non-root container user). On Linux, that prevents other processes running as the same user, such as `stdio` MCP servers, from reading the agent host's environment or memory. A shell started manually with `docker compose exec` still receives the container's environment, and this is a process-level OS boundary rather than a full container sandbox.
+
+## Setup with Docker Compose
+
+In releases after v0.9.0-rc1, `docker-compose.agent-host.yml` is an overlay for `docker-compose.yml`. It runs both `api` and `agent-host` from `ghcr.io/librechat-ai/librechat:${LIBRECHAT_IMAGE_TAG:-latest}`, adds Redis and a one-shot `mongodb-logins` setup container, turns on MongoDB authentication (`mongod --auth`), and places `agent-host` on an internal `agents` network with no published port.
+
+`deploy-compose.yml` (which uses `librechat-api`) has a different layout and does not work with this overlay. `docker-compose.mongo-replica.yml` also cannot be combined with it, because an authenticated replica set requires a key file.
+
+If you do not have the LibreChat repository cloned locally, download `docker-compose.agent-host.yml` from your release into the same directory as `docker-compose.yml` before starting, and make sure `librechat.yaml` exists as a file in that directory.
+
+<Steps>
+  <Step>
+
+### Add Shared Variables to `.env`
+
+Add these variables to `.env`. Generate unique random values with `openssl rand -hex 32`:
+
+- `MONGO_ROOT_PASSWORD`, `MONGO_APP_PASSWORD`, and `MONGO_AGENT_HOST_PASSWORD` must each be at least 16 characters of letters, digits, `_`, or `-`, and all three must be different.
+- `AGENT_HOST_TOKEN` must be at least 32 visible ASCII characters.
+- `AGENT_SIGNING_KEY` must be at least 32 characters and must differ from `JWT_SECRET`.
+
+```bash filename=".env"
+LIBRECHAT_IMAGE_TAG=<release-tag-after-v0.9.0-rc1>
+AGENT_HOST_TOKEN=<random-32+-chars>
+AGENT_SIGNING_KEY=<random-32+-chars>
+MONGO_ROOT_PASSWORD=<random-16+-alnum-or-dash-underscore>
+MONGO_APP_PASSWORD=<different-random-16+-chars>
+MONGO_AGENT_HOST_PASSWORD=<different-random-16+-chars>
+REDIS_PASSWORD=<random-password>
+```
+
+  </Step>
+  <Step>
+
+### Create `.env.agent-host`
+
+Create `.env.agent-host` for the run process. Do not copy `.env` into it, because the agent host refuses to start if any web-only secret is present. The overlay supplies `MONGO_URI`, Redis settings, `DOMAIN_CLIENT`, `DOMAIN_SERVER`, `MEILI_HOST`, `RAG_API_URL`, `AGENT_HOST_TOKEN`, and `AGENT_SIGNING_KEY` automatically.
+
+```bash filename=".env.agent-host"
+# Model provider keys that agents use, plus every variable referenced by
+# librechat.yaml for models, MCP servers, remote A2A agents, or tools.
+OPENAI_API_KEY=<your-key>
+ANTHROPIC_API_KEY=<your-key>
+
+# Copy any run-relevant non-secret settings from .env with the same values:
+# file storage, code execution (excluding CODEAPI_JWT_PRIVATE_KEY*),
+# web search, moderation, and limits.
+
+# Optional: index answers in Meilisearch as soon as they are saved.
+# SEARCH=true
+# MEILI_MASTER_KEY=<same-as-meilisearch>
+
+# Optional: enable /metrics on port 3081 with Authorization: Bearer <METRICS_SECRET>.
+# METRICS_SECRET=<random-secret>
+```
+
+  </Step>
+  <Step>
+
+### Configure `endpoints.agents.host` in `librechat.yaml`
+
+Add the `host` block under `endpoints.agents` in `librechat.yaml` **before** starting the containers. Set `webUrl` to match `PORT` in `.env` (`3080` by default).
+
+```yaml filename="librechat.yaml"
+version: 1.3.20
+endpoints:
+  agents:
+    host:
+      url: http://agent-host:3081
+      webUrl: http://api:3080
+      tokenFile: /run/secrets/agent-host-token
+```
+
+  </Step>
+  <Step>
+
+### Start Both Processes
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml up -d
+```
+
+Keep this order: update `librechat.yaml` first, then start. The web process creates the required MongoDB indexes and `run_users` view only when it starts with `endpoints.agents.host` configured. Because `up -d` does not restart a running container when only `librechat.yaml` changes, restart both services after any later edit to `librechat.yaml`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml restart api agent-host
+```
+
+  </Step>
+</Steps>
+
+### Database Logins in Compose and External MongoDB
+
+With `docker-compose.agent-host.yml`, the `mongodb-logins` container runs before `api` and `agent-host` on every start. It creates the `root`, `librechat`, and `agent-host` logins (including on an existing database that previously had no authentication), updates the passwords of `librechat` and `agent-host` when `.env` changes, and refreshes the `agent-host` role privileges for the running release. Leave `checkpointCollectionName` and `checkpointWritesCollectionName` unset when using `mongodb-logins` so the default collection names match. The `root` password stays whatever it was on first setup; to change it, update it in MongoDB first and then in `.env`.
+
+If you use an external MongoDB instead of the Compose overlay's bundled database, create the role and user yourself. First print the release's required privileges (replace `LibreChat` with your database name):
+
+```bash
+docker run --rm ghcr.io/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+```
+
+(On the full `librechat` image, `npm run --silent agent-host:rights -- LibreChat` prints the same JSON; `node /app/config/agent-host-rights.js` works on both `librechat` and `librechat-api`.) If `librechat.yaml` renames `agent_checkpoints` or `agent_checkpoint_writes`, replace those collection names in `rights.json` before applying it. Then run in `mongosh` as an administrator in the directory containing `rights.json`:
+
+```js
+use admin
+const privileges = JSON.parse(fs.readFileSync('rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+The generated privileges include `listCollections`, which the agent host uses to verify the `run_users` view definition.
+
+The web process login must also be able to update the `run_users` view with `collMod`, which MongoDB's built-in `readWrite` role does not include. Unless your web login already has `dbAdmin`, `dbOwner`, or `root`, grant it `collMod` on `run_users` (replace `LibreChat` and `librechat` with your database and login names):
+
+```js
+use admin
+db.createRole({
+  role: 'run-users-view',
+  privileges: [{ resource: { db: 'LibreChat', collection: 'run_users' }, actions: ['collMod'] }],
+  roles: [],
+})
+db.grantRolesToUser('librechat', ['run-users-view'])
+```
+
+<Callout type="warning" title="Amazon DocumentDB 5 and older">
+  Amazon DocumentDB 5 and older do not support views, so the agent host cannot read users through `run_users`. On those versions, its login also needs `find` on `users`, which means the agent host can read password hashes and second-factor fields. Use a MongoDB version that supports views if you want user secrets hidden from the run process.
+</Callout>
+
+### Verify Docker Compose Setup
+
+1. Check container health: `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml ps` should show `api` running and `agent-host` as `healthy` (its health check calls `http://127.0.0.1:3081/readyz`).
+2. Check startup logs: `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml logs api agent-host` should include `Agent host listening on port 3081` and no `[agent host] Not ready` or refused-command lines.
+3. Send a message to an agent in the web app and confirm the streamed answer completes and saves.
+
+### Go Back to One Process (Docker Compose)
+
+1. Remove the `host` block from `endpoints.agents` in `librechat.yaml`.
+2. Stop the overlay stack and start without the overlay:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml down
+docker compose up -d
+```
+
+Your existing MongoDB data stays intact; `docker-compose.yml` alone starts MongoDB without `--auth` again.
+
+## Setup with Helm (Kubernetes)
+
+In releases after v0.9.0-rc1, setting `agentHost.enabled: true` in the LibreChat Helm chart adds a second Deployment of the same image (`<release>-librechat-agent-host`), a ClusterIP Service, a filtered ConfigMap, a dedicated ServiceAccount without an API token, and an optional NetworkPolicy. The default is `false`, which leaves the chart output unchanged. The chart works with either the `librechat` or `librechat-api` image (note that `librechat-api` does not pre-install `python3` if you run Python `stdio` MCP servers).
+
+<Steps>
+  <Step>
+
+### Enable Redis and Choose a Compatible Release
+
+Enable bundled Redis (`redis.enabled: true`) or configure an external Redis with `USE_REDIS: "true"`, `REDIS_URI`, and `USE_REDIS_STREAMS` left unset or `"true"`. Set `image.tag` to a release after v0.9.0-rc1 that includes `api/server/agent-host.js`; both Deployments share the same image and tag.
+
+  </Step>
+  <Step>
+
+### Create the Agent Host MongoDB Login
+
+Print the release's rights JSON and apply it to MongoDB. For the bundled MongoDB subchart:
+
+```bash
+docker run --rm registry.librechat.ai/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+kubectl exec -i deployment/<release>-mongodb -- sh -c 'cat > /tmp/rights.json' < rights.json
+kubectl exec -it deployment/<release>-mongodb -- mongosh admin -u root -p
+```
+
+Inside `mongosh`:
+
+```js
+const privileges = JSON.parse(fs.readFileSync('/tmp/rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+If `librechat.yaml` renames the checkpoint collections, update `rights.json` first. For an external MongoDB where the web process does not log in as `root`/`dbAdmin`/`dbOwner`, also grant `collMod` on `run_users` as shown in [Database Logins in Compose and External MongoDB](#database-logins-in-compose-and-external-mongodb).
+
+  </Step>
+  <Step>
+
+### Add `AGENT_SIGNING_KEY` to the Web Process Secret
+
+Generate a key with `openssl rand -hex 32` (at least 32 characters, different from `JWT_SECRET`) and add `AGENT_SIGNING_KEY` to the web process Secret named by `global.librechat.existingSecretName`.
+
+  </Step>
+  <Step>
+
+### Create the Two Agent Host Secrets
+
+Create an env file (for example `run.env`) containing only what the run process needs:
+
+- `MONGO_URI` using the `agent-host` login with a URL-safe password, such as `mongodb://agent-host:<password>@<release>-mongodb:27017/LibreChat?authSource=admin`
+- `AGENT_SIGNING_KEY` (the exact same value as in the web process Secret)
+- Model provider API keys used by agents, and every other variable named in `librechat.yaml` for models, MCP servers, remote A2A agents, or tools
+- `METRICS_SECRET` if you plan to scrape `/metrics` on the agent host
+
+Do not include any web-only secret (such as `JWT_SECRET`, `CREDS_KEY`, `RAG_JWT_SECRET`, or `CODEAPI_JWT_PRIVATE_KEY*`). Then create both Kubernetes Secrets:
+
+```bash
+kubectl create secret generic librechat-agent-host --from-env-file=run.env
+openssl rand -hex 32 | tr -d '\n' | \
+  kubectl create secret generic librechat-agent-host-token --from-file=token=/dev/stdin
+```
+
+  </Step>
+  <Step>
+
+### Configure `values.yaml` and Deploy
+
+Set `agentHost.enabled: true`, reference both Secrets (`agentHost.existingSecretName` must be different from `global.librechat.existingSecretName`), choose the file-storage mode (`agentHost.sharedImageVolume`), and add `endpoints.agents.host` to `librechat.yaml` with `tokenFile: /etc/librechat/agent-host/token`.
+
+If `DOMAIN_CLIENT`, `DOMAIN_SERVER`, or other run settings come from `global.librechat.env` or the web Secret instead of `librechat.configEnv`, add them to `agentHost.configEnv` or `agentHost.env`. Do not put a custom `pairing.tokenEnv` variable in `librechat.configEnv` (keep it in the web Secret or `global.librechat.env`), because the chart strips `CODE_BRIDGE_ADMIN_TOKEN` from `librechat.configEnv` automatically but not custom variable names.
+
+```yaml filename="values.yaml"
+agentHost:
+  enabled: true
+  existingSecretName: librechat-agent-host
+  tokenSecret:
+    name: librechat-agent-host-token
+  # Set false when storing files in S3, Azure, or Firebase.
+  # Set true only for local file storage (requires ReadWriteMany volumes below).
+  sharedImageVolume: false
+
+librechat:
+  configYamlContent: |
+    version: 1.3.20
+    endpoints:
+      agents:
+        host:
+          url: http://<release>-librechat-agent-host:3081
+          webUrl: http://<release>-librechat:3080
+          tokenFile: /etc/librechat/agent-host/token
+```
+
+If you store files locally instead of in object storage, set `agentHost.sharedImageVolume: true`, set `librechat.imageVolume.accessModes: ReadWriteMany`, and mount the same `ReadWriteMany` PVC at `/app/uploads` in both Deployments:
+
+```yaml filename="values.yaml"
+librechat:
+  imageVolume:
+    enabled: true
+    accessModes: ReadWriteMany
+
+volumes: &shared-uploads
+  - name: uploads
+    persistentVolumeClaim:
+      claimName: librechat-uploads
+volumeMounts: &shared-uploads-mount
+  - name: uploads
+    mountPath: /app/uploads
+
+agentHost:
+  sharedImageVolume: true
+  volumes: *shared-uploads
+  volumeMounts: *shared-uploads-mount
+```
+
+Install or upgrade the release:
+
+```bash
+helm upgrade --install <release> oci://ghcr.io/librechat-ai/librechat-chart/librechat -f values.yaml
+```
+
+If you manage `librechat.yaml` in your own ConfigMap (`librechat.existingConfigYaml`), add `endpoints.agents.host` to that ConfigMap **before** running the Helm upgrade that sets `agentHost.enabled: true`. Because Helm does not detect later edits to an external ConfigMap, restart both Deployments together after any change to it:
+
+```bash
+kubectl rollout restart deployment/<release>-librechat deployment/<release>-librechat-agent-host
+```
+
+  </Step>
+</Steps>
+
+### Helm Network Policy, Probes, and Metrics
+
+- **NetworkPolicy (`agentHost.networkPolicy.enabled: true`):** enforced only if your cluster's network plugin enforces Kubernetes NetworkPolicies, and applied to agent host pods only. By default it allows ingress on port `3081` from the web pods, sibling agent host pods (for multi-replica `stdio` MCP forwarding), and `agentHost.networkPolicy.metricsFrom`. It allows egress to DNS, the web pods, sibling agent host pods, the chart's bundled services (MongoDB, Redis, Meilisearch, RAG API, Langfuse fanout), and public IP addresses on `agentHost.networkPolicy.publicPorts` (`[443]` by default). Add `agentHost.networkPolicy.egress` rules for any external database, private model endpoint, or private MCP server outside the chart. Because the web process also calls remote A2A agents directly, any separate NetworkPolicy you apply to the web pods must allow outbound traffic to those A2A endpoints.
+- **Probes:** startup and liveness probes call `/livez`, which returns `200 OK` as soon as the agent host listens. The readiness probe calls `/readyz`, which returns `503 NOT_READY` until startup finishes (including Redis readiness and the startup check of MongoDB indexes and the `run_users` view), whenever Redis disconnects, and while the pod is draining on shutdown.
+- **Metrics:** `/metrics` on port `3081` returns `401` unless `METRICS_SECRET` is set in `agentHost.existingSecretName` and the scraper sends `Authorization: Bearer <METRICS_SECRET>`. Add scrape annotations under `agentHost.service.annotations` and allow your scraper namespace/pods in `agentHost.networkPolicy.metricsFrom`.
+
+### Verify Helm Setup
+
+1. Wait for both Deployments to become ready: `kubectl get pods -l app.kubernetes.io/instance=<release>`.
+2. Check agent host logs: `kubectl logs deployment/<release>-librechat-agent-host` should show `Agent host listening on port 3081` without `[agent host] Not ready` or MongoDB refusal errors.
+3. Send a message to an agent in LibreChat and confirm it streams and saves normally.
+
+### Go Back to One Process (Helm)
+
+Remove `endpoints.agents.host` from `librechat.yaml` (`librechat.configYamlContent` or your `librechat.existingConfigYaml` ConfigMap), set `agentHost.enabled: false` in your values, and run `helm upgrade`. If you use `librechat.existingConfigYaml`, also run `kubectl rollout restart deployment/<release>-librechat`.
+
+## Configuration Keys and Environment Variables
+
+The `endpoints.agents.host` block is read from `librechat.yaml` at startup only and cannot be changed in the admin panel or per-user overrides. For full YAML and environment reference tables, see [`endpoints.agents.host`](/docs/configuration/librechat_yaml/object_structure/agents#host) and [Agent Host environment variables](/docs/configuration/dotenv#agent-host).
+
+### `endpoints.agents.host` Keys
+
+| Key | Type | Default | Range / Rules | Purpose |
+| --- | --- | --- | --- | --- |
+| `url` | String (URL) | Required | Valid URL | Internal address where the web process reaches the agent host. Never expose publicly. |
+| `webUrl` | String (URL) | Required | Valid URL | Internal address where the agent host reaches the web process for follow-up queuing and brokered calls. Never expose publicly. |
+| `tokenFile` | String | Required | Non-empty path | File containing the shared service token (32+ visible ASCII characters per line). Overridden when `AGENT_HOST_TOKEN` is set in the environment. |
+| `queueTimeoutMs` | Integer | `30000` | `1000` to `300000` | Milliseconds the agent host waits for the web process to queue follow-up work or accept a charge request. |
+| `tokenTimeoutMs` | Integer | `60000` | `1000` to `300000` | Milliseconds the agent host waits for the web process to answer brokered token, credential, approval, or secret requests. |
+| `ticketGraceMs` | Integer | `3600000` | `0` to `86400000` | Milliseconds after a run ends during which it may still ask for user tokens (for background tools or subagents that outlive the main run). |
+| `programPingMs` | Integer | `15000` | `1000` to `300000` | Milliseconds between keepalive pings on a `stdio` MCP server connection between web and agent host. |
+| `programIdleMs` | Integer | `45000` | `2000` to `600000` | Milliseconds of silence before a `stdio` MCP connection and its program end. Must be at least `2 * programPingMs`. |
+
+### Environment Variables
+
+| Variable | Process | Default | Rules / Purpose |
+| --- | --- | --- | --- |
+| `AGENT_SIGNING_KEY` | Both | None (required) | At least 32 characters; must match in both processes and differ from `JWT_SECRET`. Signs action sign-in state and persisted MCP App bindings. |
+| `AGENT_HOST_TOKEN` | Agent host (or both) | None | Takes precedence over `tokenFile` when set. One or more tokens (one per line), each at least 32 visible ASCII characters. First line is sent; all lines are accepted. |
+| `LIBRECHAT_ENV_PATH` | Both | `.env` (web) / `.env.agent-host` (agent host) | Path to the env file loaded on startup. |
+| `HOST` | Agent host | `localhost` (`0.0.0.0` in Compose and Helm) | Listen address (`::` for IPv6-only clusters via `agentHost.listenAddress` in Helm). |
+| `PORT` | Agent host | `3081` | Internal HTTP port (`agentHost.service.port` in Helm). |
+| `METRICS_SECRET` | Agent host | None | Bearer token required to scrape `/metrics` on the agent host. Returns `401` when unset. |
+| `CONTINUE_ON_UNCAUGHT_EXCEPTION` | Agent host | `false` | When `true`, keeps the agent host process alive after an uncaught exception so one failing run does not end other in-flight runs. |
+
+In Docker Compose (`docker-compose.agent-host.yml`), `.env` also requires `LIBRECHAT_IMAGE_TAG` (defaults to `latest`), `MONGO_ROOT_PASSWORD`, `MONGO_APP_PASSWORD`, `MONGO_AGENT_HOST_PASSWORD` (16+ characters of `[A-Za-z0-9_-]`, all three distinct), and `REDIS_PASSWORD`.
+
+## What Runs Where, Limits, and Downtime Behavior
+
+### Workload Placement
+
+| Workload | Where it runs | Notes |
+| --- | --- | --- |
+| Chat turns (messages, edits, regenerations, approvals/resumes, session handoffs) | Agent host | The web process authenticates, checks bans, terms, private text, and rate limits, and hands the turn over. Browser SSE streams, Stop, and Steer stay in the web process and talk to the run over Redis. |
+| Agents API (`chat/completions`, `responses`, background responses, and A2A tasks via Responses) | Agent host | The web process authenticates, applies rate limits, hands execution over, and relays the answer. Management API routes (`/api/agents/v1/agents`, `/api/agents/v1/skills`) and read/cancel endpoints stay in the web process. |
+| Schedules | Triggering in web process; run execution in agent host | Schedule timers, persistence, and queuing stay in the web process. When a schedule fires or resumes, its turn routes through the chat path to the agent host. |
+| Event triggers | Ingestion and queuing in web process; run execution in agent host | Inbound event routes (`/api/agents/events/in`), trigger queuing, and follow-up queuing stay in the web process. Dispatched event runs execute in the agent host. |
+| Channels (Slack, Discord) | Gateway/webhooks and tokens in web process; run execution in agent host | Channel service tokens stay in the web process (and channel gateway). Dispatched agent turns execute in the agent host. |
+| MCP servers over `stdio` | Agent host | The agent host starts all `stdio` programs, including for startup tool discovery, per-user connections, schedule checks, and MCP Apps. The web process starts none and communicates over `/api/agents/programs`. |
+| Code sessions | Agent runs in agent host; signing and worker status in web process | The web process holds `CODEAPI_JWT_PRIVATE_KEY*` and `pairing.tokenEnv` (such as `CODE_BRIDGE_ADMIN_TOKEN`), mints short-lived sandbox tokens, and answers worker status checks for each run. |
+| Sign-in, pages, billing, approvals, violations, credentials, leader tasks | Web process | User sign-in, UI serving, balance debits and transactions, remembered tool approvals, initial ownership grants, violation/ban logging, stored credential decryption, OAuth refreshes/exchanges, database index and `run_users` view creation, and cluster leader tasks (such as expired file cleanup and event renewal) stay in the web process. |
+
+Both processes call remote A2A agents directly, so environment variables referenced by `librechat.yaml` for remote A2A agents (and for `stdio` MCP servers) must have the same values in both processes.
+
+### Limits and Operational Notes
+
+- **Request sizes:** the agent host accepts up to `4 MB` JSON handover payloads and up to `1 MB` per MCP program message request (chunked at `512 KiB`).
+- **Shutdown window:** on `SIGTERM`, the agent host stops taking new runs and drains or saves active runs for up to `60` seconds. Keep `stop_grace_period` (Compose) and `agentHost.terminationGracePeriodSeconds` (Helm) higher (`75` seconds by default; Helm also runs a 5-second `preStop` sleep before `SIGTERM`).
+- **Run ticket lifetime:** each handed-over run carries a signed ticket valid for `24` hours. After a run ends, the web process still honors user token requests for `ticketGraceMs` (`1` hour by default) for background tools or subagents that outlive the main turn.
+- **`stdio` MCP memory and files:** every `stdio` server process for every web replica and user runs inside the agent host, so size its memory limit accordingly. Mount any files needed by `stdio` servers into the agent host, mount `DEPLOYMENT_PLUGINS_DIR` into both processes if used, and install any runtime binaries beyond `node`, `npx`, `uvx`, and `python3` (the `librechat-api` image omits `python3`).
+- **Proxies and multiple replicas for `stdio` MCP:** a custom proxy between the web process and agent host must allow idle connections longer than `programPingMs` (default 15 s) and must not buffer `/api/agents/programs` (the agent host sets `x-accel-buffering: no`, so default nginx needs no change). With multiple agent host replicas, replicas forward `stdio` messages directly to the pod IP and port where the stream opened; a sidecar proxy that hands connections over from a loopback address breaks multi-replica `stdio` forwarding.
+
+### What Users See When the Agent Host Is Down
+
+- **Chat turns:** the web process returns HTTP `503` with `code: "SERVER_NOT_READY"`, `Retry-After: 1`, and `"Agent runs are unavailable right now."` The browser waits and retries with the same request ID.
+- **Agents API:** requests return HTTP `503` with `code: "agent_host_unavailable"`, `Retry-After: 1`, and `"Agent runs are unavailable right now."`
+- **Connection lost mid-handover:** if the connection breaks after TCP connect on an API request (or a turn without a client request ID), the web process returns HTTP `502` with `code: "agent_run_outcome_unknown"` and `"The connection to the agent run was lost. It may have started."` and does not automatically replay it. For a chat turn with a client request ID, retrying rejoins the active run or returns the finished answer without charging twice.
+- **Runs already in progress:** if the agent host crashes mid-run, another server fences its writes and ends the run as failed once its Redis generation lease expires (`ttlMs + recoverAfterMs`, 40 seconds by default, checked every 15 seconds) or after `startWithinMs` (2 minutes by default, plus the 15-second sweep) if it died before its first lease. Saved partial answers are kept and the user is asked to try again. See [`redisGenerationLease`](/docs/configuration/librechat_yaml/object_structure/agents#redisgenerationlease).
+- **`stdio` MCP servers:** tool calls fail while the agent host is unreachable. When the agent host restarts, its `stdio` programs exit and the web process reconnects to them automatically.
+
+## Updating, Rolling Updates, Mixed Versions, and Rollback
+
+- **Update both processes to the same release:** keep `api` and `agent-host` on the exact same image tag. In Compose, update `LIBRECHAT_IMAGE_TAG` and run `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml pull` followed by `up -d`.
+- **Update MongoDB rights first (Helm and external MongoDB):** before starting a newer agent host release against an external or Helm-managed MongoDB, print the new release's privileges (`node /app/config/agent-host-rights.js LibreChat > rights.json`) and apply `db.updateRole('agent-host', { privileges })`. The Compose overlay handles this automatically via `mongodb-logins`.
+- **Rolling updates and mixed versions:** the Helm chart rolls both Deployments concurrently (`maxSurge: 1`, `maxUnavailable: 0`) in no fixed order. While old and new pods overlap, if `mcpServers` changed, a new agent host pod started before the new web pod only knows the old MCP server list until the web pod is up. After any change to `librechat.yaml` in Compose or an external `existingConfigYaml` ConfigMap in Helm, restart both processes together so the web process refreshes database indexes and the `run_users` view.
+- **Rotate the service token without downtime:** `tokenFile` and `AGENT_HOST_TOKEN` accept multiple tokens, one per line. Both processes accept any listed token and send the first line. To rotate:
+  1. Append the new token on line 2 and restart both processes.
+  2. Move the new token to line 1 (leaving the old token on line 2) and restart both processes.
+  3. Remove the old token and restart both processes.
+- **Rollback:** move both processes back to the same previous release together, or remove `endpoints.agents.host` to return to a single-process setup with no data loss. If rolling back to v0.9.0-rc1 or earlier, stop the agent host and remove `endpoints.agents.host` from `librechat.yaml` first, because v0.9.0-rc1 does not include the agent host process.
+
+## Common Errors
+
+| Message | Cause and what to do |
+| --- | --- |
+| `endpoints.agents.host needs USE_REDIS and USE_REDIS_STREAMS` | Redis Streams is not active on this process. Set `USE_REDIS=true`, provide `REDIS_URI`, and leave `USE_REDIS_STREAMS` unset or `true` on both processes. |
+| `endpoints.agents.host cannot be used with an in-memory checkpointer` | `endpoints.agents.checkpointer.type` is set to `memory`. Remove it or set `type: mongo`. |
+| `endpoints.agents.host.programIdleMs must be at least twice as long as programPingMs` | `programIdleMs` is less than `2 * programPingMs`. Raise `programIdleMs` or lower `programPingMs`. |
+| `endpoints.agents.host needs AGENT_SIGNING_KEY, the same in both processes, with at least 32 characters` | `AGENT_SIGNING_KEY` is missing or shorter than 32 characters. Generate one with `openssl rand -hex 32` and set the same value in both processes. |
+| `AGENT_SIGNING_KEY must differ from JWT_SECRET when endpoints.agents.host is set` | `AGENT_SIGNING_KEY` matches `JWT_SECRET`. Generate a separate value for `AGENT_SIGNING_KEY`. |
+| `endpoints.agents.host.tokenFile holds no token`, `A service token needs at least 32 characters`, or `A service token may hold only visible ASCII characters` | The service token in `AGENT_HOST_TOKEN` or `tokenFile` is blank, shorter than 32 characters, or contains whitespace or non-ASCII characters. Replace it with a value from `openssl rand -hex 32`. |
+| `The agent host must not have the web process's secrets ...` | One or more web-only secrets are present in the agent host's environment or `.env.agent-host` (`LIBRECHAT_ENV_PATH`). Remove the listed variables from the agent host's environment or Secret (and in Helm, keep any custom `pairing.tokenEnv` variable out of `librechat.configEnv`). |
+| `endpoints.agents.host is not configured` | The agent host started without `endpoints.agents.host` in its `librechat.yaml`. Mount the same `librechat.yaml` with `endpoints.agents.host` configured into both processes. |
+| `[agent host] Not ready. The database lacks ...` | Required indexes, the `run_users` view, or `listCollections` right are missing, so `/readyz` stays `503`. Confirm the web process started with `endpoints.agents.host` set (restart the web process if `librechat.yaml` was edited after it started), that its login can run `collMod` on `run_users`, and that the `agent-host` role includes `listCollections`. |
+| `[agent host] The database login of agent runs has no right for a command` | MongoDB refused a command (`code: 13`) on the collection named in the log. Regenerate `rights.json` from the current release image, apply `db.updateRole('agent-host', { privileges })`, and check custom checkpoint collection names if you renamed them. |
+| `The program of the MCP server "<name>" is not running: ...` | The `stdio` MCP server failed on the agent host. Check whether the agent host is reachable, whether `librechat.yaml` and referenced environment variables match on both processes, and inspect the agent host logs for the startup failure. |
+| `MONGO_ROOT_PASSWORD is not the one that this database was set up with` / `... needs 16 or more letters, digits, "_" or "-"` / `Each MongoDB login needs a password of its own` | Printed by `mongodb-logins` in Docker Compose. Ensure all three MongoDB passwords meet the format rules and are distinct; if `root` already exists in the MongoDB volume, set `MONGO_ROOT_PASSWORD` to the existing root password. |
+| Helm render errors (`agentHost.existingSecretName must not be global.librechat.existingSecretName`, `agentHost.sharedImageVolume needs librechat.imageVolume.accessModes: ReadWriteMany`, or `agentHost.enabled needs this in librechat.configYamlContent`) | Fix the Helm values: use a separate Secret for `agentHost.existingSecretName`, set `agentHost.sharedImageVolume` to `false` (object storage) or configure `ReadWriteMany` volumes for images and `/app/uploads` (local storage), and include `endpoints.agents.host` with `tokenFile: /etc/librechat/agent-host/token` in `librechat.configYamlContent`. |
