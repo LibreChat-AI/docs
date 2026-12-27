@@ -412,10 +412,11 @@ async function deliver(address: string, secret: string, payload: unknown): Promi
   if (!res.ok) throw new Error(`The delivery was refused: ${res.status} ${await res.text()}`)
 }
 
-/** An event trigger on a webhook source: creating it, allowing tools, testing it, and a run. */
-async function events({ page, baseURL, shoot }: GuideContext): Promise<void> {
+/** An event trigger on a webhook source: creating it with tool access, storing it, dialog, testing, run, and chat notice. */
+async function events({ page, baseURL, mongoURI, shoot }: GuideContext): Promise<void> {
   const agent = await createAgent(page, 'Build Watcher', 'Explains failed builds.', [
     'search_handbook_mcp_docs_search',
+    'read_page_mcp_docs_search',
   ])
   const base = '/api/agents/events'
   // Leftovers of an earlier run would make the connection a choice.
@@ -448,48 +449,21 @@ async function events({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await form
     .getByRole('textbox', { name: 'Instructions' })
     .fill('A build of our website failed. Say which test broke and where to start looking.')
-  await settle(page)
+  // Wait for the new Tool access section to load, then untick one tool.
+  const readPageBox = form.getByRole('checkbox', { name: /read_page/i })
+  await readPageBox.waitFor({ timeout: 20_000 })
+  await readPageBox.uncheck()
+  await form.getByText(/Allowed until/i).scrollIntoViewIfNeeded()
+  await settle(page, 600)
   await snapshot(page, 'event-filled')
   await shoot('event-trigger')
   await form.getByRole('button', { name: 'Create', exact: true }).click()
   await form.waitFor({ state: 'hidden', timeout: 20_000 })
   await page.waitForTimeout(1000)
   await snapshot(page, 'event-list')
-  await openRow(page, 'Build Watcher')
-  await form.waitFor()
-  await settle(page, 1000)
-  await snapshot(page, 'event-saved')
-
-  // Tools stay off until the owner allows them.
-  await form.getByRole('button', { name: 'Tool access' }).last().click()
-  let dialog = page.getByRole('dialog').last()
-  await dialog.waitFor()
-  await settle(page, 1000)
-  await dialog.getByRole('checkbox', { name: 'Run the whole agent' }).click()
-  await page.waitForTimeout(1000)
-  await dialog.getByRole('checkbox', { name: /handbook/i }).check()
-  await settle(page)
-  await snapshot(page, 'event-tools')
-  await shoot('event-tool-access', { clip: dialog, padding: 0 })
-  await dialog.getByRole('button', { name: 'Confirm authorization' }).click()
-  await dialog.getByRole('button', { name: 'Confirm authorization' }).waitFor()
-  await page.waitForTimeout(1500)
-  await snapshot(page, 'event-tools-allowed')
-  await page.keyboard.press('Escape')
-  await dialog.waitFor({ state: 'hidden' })
-
-  await form.getByRole('button', { name: 'Test with a sample event' }).click()
-  dialog = page.getByRole('dialog').last()
-  await dialog.waitFor()
-  await dialog.getByRole('button', { name: 'Test', exact: true }).click()
-  await dialog.getByText('It would').first().waitFor()
-  await settle(page, 600)
-  await snapshot(page, 'event-test')
-  await shoot('event-test', { clip: dialog, padding: 0 })
-  await page.keyboard.press('Escape')
-  await page.setViewportSize(DESKTOP)
 
   // The printed address is the server's public one; the shots reach it through the app.
+  await page.setViewportSize(DESKTOP)
   await deliver(`${baseURL}${new URL(source.url).pathname}`, secret, {
     type: 'build.failed',
     timestamp: new Date().toISOString(),
@@ -505,9 +479,52 @@ async function events({ page, baseURL, shoot }: GuideContext): Promise<void> {
   await row.first().waitFor({ timeout: 30_000 })
   await row.first().getByRole('link', { name: 'Open chat' }).click()
   await page.getByText('Start with the rounding change').first().waitFor({ timeout: 30_000 })
+  const eventChatURL = page.url()
   await settle(page, 1500)
   await snapshot(page, 'event-run')
   await shoot('event-run')
+
+  // Stored trigger showing Allowed until, Saving allows these tools until, and Recent runs.
+  await page.setViewportSize(TALL)
+  await openPanel(page, baseURL)
+  await openRow(page, 'Build Watcher')
+  await form.waitFor()
+  await form.getByText(/Allowed until/i).waitFor({ timeout: 20_000 })
+  await form.getByText(/Recent runs/i).scrollIntoViewIfNeeded()
+  await settle(page, 1000)
+  await snapshot(page, 'event-saved')
+  await shoot('event-saved')
+
+  // Tool access dialog with single tools listed by name, Allowed until, and Select all.
+  await form.getByRole('button', { name: 'Tool access' }).last().click()
+  let dialog = page.getByRole('dialog').last()
+  await dialog.waitFor()
+  await dialog.getByText(/Allowed until/i).waitFor({ timeout: 20_000 })
+  await settle(page, 800)
+  await snapshot(page, 'event-tools')
+  await shoot('event-tool-access', { clip: dialog, padding: 0 })
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+
+  await form.getByRole('button', { name: 'Test with a sample event' }).click()
+  dialog = page.getByRole('dialog').last()
+  await dialog.waitFor()
+  await dialog.getByRole('button', { name: 'Test', exact: true }).click()
+  await dialog.getByText('It would').first().waitFor()
+  await settle(page, 600)
+  await snapshot(page, 'event-test')
+  await shoot('event-test', { clip: dialog, padding: 0 })
+  await page.keyboard.press('Escape')
+  await page.setViewportSize(DESKTOP)
+
+  // Expire tool access so the event run's chat shows the Tool access expired notice with Choose tools.
+  mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'event-grant-expired' })
+  await page.goto(eventChatURL)
+  await page.getByText('Tool access expired').first().waitFor({ timeout: 30_000 })
+  await page.getByRole('button', { name: 'Choose tools' }).first().waitFor({ timeout: 15_000 })
+  await settle(page, 1000)
+  await snapshot(page, 'event-chat-notice')
+  await shoot('event-chat-notice')
 
   // The same automations, reached from the agent they run.
   await page.goto(`${baseURL}/c/new?agent_id=${agent}`)
