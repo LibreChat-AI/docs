@@ -962,6 +962,7 @@ async function followed({ page, baseURL, shoot }: GuideContext): Promise<void> {
   }
 
   // Wait until the lost-access event settles as refused/account_unlinked and #61 logs as unfollowed.
+  let settled = false
   for (let i = 0; i < 30; i++) {
     const [{ activity: agentEntries }, { activity: followEntries }] = await Promise.all([
       api<{ activity: { run?: { status: string; reason?: string } }[] }>(
@@ -977,8 +978,14 @@ async function followed({ page, baseURL, shoot }: GuideContext): Promise<void> {
     ])
     const hasUnlinked = agentEntries.some((e) => e.run?.reason === 'account_unlinked')
     const hasUnfollowed = followEntries.some((e) => e.reason === 'unfollowed')
-    if (hasUnlinked && hasUnfollowed) break
+    if (hasUnlinked && hasUnfollowed) {
+      settled = true
+      break
+    }
     await page.waitForTimeout(1000)
+  }
+  if (!settled) {
+    throw new Error('Timed out waiting for account_unlinked and unfollowed activity entries')
   }
 }
 
