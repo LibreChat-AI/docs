@@ -1,6 +1,5 @@
 import Link from 'next/link'
 import {
-  Clock,
   CheckCircle2,
   ArrowRight,
   Plug,
@@ -60,7 +59,7 @@ function RailwayLogo({ className, ...props }: ComponentProps<'svg'>) {
 
 type MethodKey = keyof UIStrings['quickStartHub']['methods']
 
-// Brand titles and structural fields stay here; localized copy (tag, time,
+// Brand titles and structural fields stay here; localized copy (tag,
 // description, steps, prereqs) is pulled from the dictionary by `key`.
 const methods: { icon: typeof DockerLogo; title: string; key: MethodKey; href: string }[] = [
   { icon: DockerLogo, title: 'Docker', key: 'docker', href: '/docs/local/docker' },
@@ -126,17 +125,11 @@ export function QuickStartHub({ lang }: { lang?: string }) {
                   <div className="inline-flex rounded-lg border border-fd-border bg-fd-background p-2 transition-colors group-hover:border-fd-foreground/20">
                     <Icon className="size-5" aria-hidden="true" />
                   </div>
-                  <div className="flex items-center gap-2">
-                    {m.tag && (
-                      <span className="rounded-full border border-fd-border px-2 py-0.5 text-[10px] font-medium text-fd-muted-foreground">
-                        {m.tag}
-                      </span>
-                    )}
-                    <span className="inline-flex items-center gap-1 text-xs text-fd-muted-foreground">
-                      <Clock className="size-3" aria-hidden="true" />
-                      {m.time}
+                  {m.tag && (
+                    <span className="rounded-full border border-fd-border px-2 py-0.5 text-[10px] font-medium text-fd-muted-foreground">
+                      {m.tag}
                     </span>
-                  </div>
+                  )}
                 </div>
                 <h3 className="mb-1 text-base font-semibold text-fd-foreground">{method.title}</h3>
                 <p className="text-sm leading-relaxed text-fd-muted-foreground">{m.description}</p>

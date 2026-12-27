@@ -2,7 +2,6 @@ import Link from 'next/link'
 import {
   ArrowRight,
   CheckCircle2,
-  Clock,
   Database,
   FileSearch,
   HardDrive,
@@ -14,6 +13,7 @@ import {
 import type { ComponentProps } from 'react'
 import { localizedDocsHref } from '@/lib/i18n'
 import { getUI, type UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 function DockerLogo(props: ComponentProps<'svg'>) {
   return (
@@ -67,7 +67,6 @@ const methods: {
   title: string
   recommended: boolean
   href: string
-  time: string
   difficulty: DifficultyKey
   prereqs: { label: string; href: string | null }[]
   commands: string[]
@@ -79,7 +78,6 @@ const methods: {
     title: 'Docker Compose',
     recommended: true,
     href: '/docs/local/docker',
-    time: '~5 min',
     difficulty: 'Beginner',
     prereqs: [
       { label: 'Git', href: 'https://git-scm.com/downloads' },
@@ -99,10 +97,9 @@ const methods: {
     title: 'npm',
     recommended: false,
     href: '/docs/local/npm',
-    time: '~20 min',
     difficulty: 'Intermediate',
     prereqs: [
-      { label: 'Node.js v24.22.1', href: 'https://nodejs.org/en/download' },
+      { label: RECOMMENDED_NODE_LABEL, href: 'https://nodejs.org/en/download' },
       { label: 'Git', href: 'https://git-scm.com/downloads' },
       { label: 'MongoDB', href: '/docs/configuration/mongodb/mongodb_atlas' },
     ],
@@ -121,7 +118,6 @@ const methods: {
     title: 'Helm Chart',
     recommended: false,
     href: '/docs/local/helm_chart',
-    time: '~15 min',
     difficulty: 'Advanced',
     prereqs: [
       { label: 'Kubernetes cluster', href: null },
@@ -233,10 +229,6 @@ export function LocalInstallHub({ lang }: { lang?: string }) {
                     <p className="text-sm leading-relaxed text-fd-muted-foreground">
                       {t.methods[method.id].description}
                     </p>
-                  </div>
-                  <div className="hidden shrink-0 items-center gap-1.5 text-xs text-fd-muted-foreground sm:flex">
-                    <Clock className="size-3" aria-hidden="true" />
-                    {method.time}
                   </div>
                 </div>
 
