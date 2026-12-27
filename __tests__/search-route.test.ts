@@ -35,20 +35,14 @@ vi.mock('@/lib/source', async () => {
 })
 
 import { GET } from '@/app/api/search/[lang]/route'
-
-type ExportedIndex = {
-  data: Record<
-    string,
-    { docs: { docs: Record<string, { url: string; type: string; content: string }> } }
-  >
-}
+import { unpackSearchIndex, type PackedSearchIndex } from '@/lib/search-index'
 
 async function indexedPages(lang: string): Promise<{ url: string; title: string }[]> {
   const response = await GET(new Request(`https://www.librechat.ai/api/search/${lang}`), {
     params: Promise.resolve({ lang }),
   })
-  const body = (await response.json()) as ExportedIndex
-  return Object.values(body.data[lang].docs.docs)
+  const body = (await response.json()) as { data: Record<string, PackedSearchIndex> }
+  return Object.values(unpackSearchIndex(body.data[lang]).docs.docs)
     .filter((doc) => doc.type === 'page')
     .map((doc) => ({ url: doc.url, title: doc.content }))
     .sort((a, b) => a.url.localeCompare(b.url))
