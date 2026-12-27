@@ -74,17 +74,59 @@ export default async function gettingStarted({
   if (steps.has('interface-new-chat')) {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
     await page.goto(`${baseURL}/register`)
+    await waitForAuthHeading(page, 'Create your account')
     await page.getByTestId('name').fill(DEMO_USER.name)
     await page.getByTestId('username').fill(DEMO_USER.username)
     await page.getByTestId('email').fill(DEMO_USER.email)
     await page.getByTestId('password').fill(DEMO_USER.password)
     await page.getByTestId('confirm_password').fill(DEMO_USER.password)
+    const seen = mail.count
     await page.locator('button[type="submit"]').click()
-    await page.waitForURL(/\/(c|login)\b/, { timeout: 30_000 })
-    await page.waitForTimeout(1500)
-    if (page.url().includes('/login')) {
+
+    // Support both the documented getting-started server (email verification + enforced 2FA)
+    // and servers with email/2FA disabled.
+    const checkEmail = page.getByRole('heading', { name: 'Check your email' }).first()
+    const chatComposer = page.getByTestId('text-input')
+    const signInHeading = page.getByRole('heading', { name: /welcome|sign in/i }).first()
+    const twoFactorHeading = page.getByRole('heading', { name: 'Set up two-factor' }).first()
+    await checkEmail.or(chatComposer).or(signInHeading).or(twoFactorHeading).waitFor({
+      timeout: 30_000,
+    })
+
+    if (await checkEmail.isVisible().catch(() => false)) {
+      const verifyMail = await mail.waitFor(DEMO_USER.email, seen)
+      await page.goto(extractLink(verifyMail.data, '/verify', baseURL))
+      await waitForAuthHeading(page, 'Confirm your email')
+      await page.getByRole('button', { name: 'Confirm email' }).click()
+      await waitForAuthHeading(page, 'Email verified')
       await signIn(page, baseURL, DEMO_USER.password)
+      await chatComposer.or(twoFactorHeading).waitFor({ timeout: 30_000 })
+    } else if (await signInHeading.isVisible().catch(() => false)) {
+      await signIn(page, baseURL, DEMO_USER.password)
+      await chatComposer.or(twoFactorHeading).waitFor({ timeout: 30_000 })
     }
+
+    if (await twoFactorHeading.isVisible().catch(() => false)) {
+      await page.getByRole('button', { name: 'Generate QR code' }).click()
+      await page.locator('[data-testid="two-factor-setup-phase"] svg').first().waitFor()
+      const secretText = (
+        await page.getByTestId('two-factor-setup-phase').locator('.font-mono').first().innerText()
+      ).replaceAll(/\s+/g, '')
+      if (!secretText) {
+        throw new Error('Could not read the two-factor secret from the setup screen')
+      }
+      const secret = base32Decode(secretText)
+      await page.getByRole('button', { name: 'Next' }).click()
+      await waitForAuthHeading(page, 'Enter the 6-digit code')
+      await typeCode(page, await freshCode(page, secret))
+      await page.getByRole('button', { name: 'Verify' }).click()
+      await waitForAuthHeading(page, 'Save your backup codes')
+      const download = page.waitForEvent('download')
+      await page.getByRole('button', { name: 'Download' }).click()
+      await download
+      await page.getByRole('button', { name: 'Continue' }).click()
+    }
+
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
     await page.goto(`${baseURL}/c/new`)

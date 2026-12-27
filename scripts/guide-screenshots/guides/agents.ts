@@ -327,9 +327,10 @@ async function agentChatStart({ page, shoot }: GuideContext): Promise<void> {
 
 export default async function agents(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot, startModel } = ctx
-  const allSteps = ['builder', 'tool-rating', 'tool-notes', 'agent-chat']
+  const defaultSteps = ['builder', 'tool-rating']
+  const allSteps = [...defaultSteps, 'tool-notes', 'agent-chat']
   const requested = process.env.GUIDE_STEPS?.trim()
-  const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
+  const steps = requested ? requested.split(',').map((s) => s.trim()) : defaultSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
   if (unknown.length > 0) {
     throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
