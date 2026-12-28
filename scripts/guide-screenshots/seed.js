@@ -26,6 +26,9 @@
  *                           Delete account stops before erasing anything and names the files
  *   tool-rating-doubt       add an agent conversation whose activity group has a doubtful tool
  *                           call rating (1 to look at)
+ *   own-secret-needed       hand AGENT_ID and its secrets to the demo teammate, leave the demo
+ *                           account as Viewer, and seed a command reply that needs the user's
+ *                           own value for REGISTRY_TOKEN
  *   insights-demo           seed multi-day demo conversations, messages, transactions and
  *                           teammates for the Admin Insights dashboard
  *   insights-usage          seed item usage, tool results, and tool call error/rating counts
@@ -84,10 +87,14 @@ function deleteUserData(target) {
     .find({ user: userId }, { _id: 1 })
     .toArray()
     .map((project) => project._id)
-  const agentIds = db.agents
-    .find({ author: id }, { _id: 1 })
-    .toArray()
-    .map((agent) => agent._id)
+  const agentDocs = db.agents.find({ author: id }, { _id: 1, id: 1 }).toArray()
+  const agentIds = agentDocs.map((agent) => agent._id)
+  const agentStringIds = agentDocs.map((agent) => agent.id).filter(Boolean)
+  if (agentStringIds.length > 0) {
+    db.agentsecrets.deleteMany({ agentId: { $in: agentStringIds } })
+    db.ownagentsecrets.deleteMany({ agentId: { $in: agentStringIds } })
+  }
+  db.ownagentsecrets.deleteMany({ userId })
   const promptGroupIds = db.promptgroups
     .find({ author: id }, { _id: 1 })
     .toArray()
@@ -455,6 +462,121 @@ if (ACTION === 'tool-rating-doubt') {
     },
   ])
   print(`RATED_CONVERSATION=${conversationId}`)
+  quit(0)
+}
+
+if (ACTION === 'own-secret-needed') {
+  const teammate = db.users.findOne({ email: DEMO_TEAMMATE_EMAIL })
+  const viewer = db.accessroles.findOne({ accessRoleId: 'agent_viewer' })
+  const agent =
+    user && typeof AGENT_ID !== 'undefined' && AGENT_ID ? db.agents.findOne({ id: AGENT_ID }) : null
+  if (!user || !teammate || !viewer || !agent) {
+    print('ERROR: own-secret-needed needs AGENT_ID, the teammate (SHARE_PERMS) and agent_viewer')
+    quit(1)
+  }
+  const userId = String(user._id)
+  const teammateId = String(teammate._id)
+  const sender =
+    typeof AGENT_NAME !== 'undefined' && AGENT_NAME ? AGENT_NAME : agent.name || 'Release Helper'
+  db.agents.updateOne({ _id: agent._id }, { $set: { author: teammate._id } })
+  db.agentsecrets.updateMany({ agentId: agent.id }, { $set: { setBy: teammateId } })
+  const ownerEntry = db.aclentries.findOne({
+    resourceType: 'agent',
+    resourceId: agent._id,
+    principalId: user._id,
+  })
+  if (ownerEntry) {
+    const { _id, ...entry } = ownerEntry
+    db.aclentries.insertOne({ ...entry, principalId: teammate._id })
+    db.aclentries.updateOne(
+      { _id },
+      { $set: { roleId: viewer._id, permBits: viewer.permBits, grantedBy: teammate._id } },
+    )
+  } else {
+    db.aclentries.insertOne({
+      principalType: 'user',
+      principalId: user._id,
+      principalModel: 'User',
+      resourceType: 'agent',
+      resourceId: agent._id,
+      permBits: viewer.permBits,
+      roleId: viewer._id,
+      grantedBy: teammate._id,
+      grantedAt: new Date(),
+    })
+  }
+  const at = new Date()
+  const conversationId = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  const assistantMessageId = crypto.randomUUID()
+  db.conversations.insertOne({
+    conversationId,
+    title: 'Check package registry access',
+    user: userId,
+    endpoint: 'agents',
+    agent_id: agent.id,
+    messages: [],
+    tags: [SEED_TAG],
+    isTemporary: false,
+    isArchived: false,
+    createdAt: at,
+    updatedAt: at,
+  })
+  db.messages.insertMany([
+    {
+      messageId: userMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: '00000000-0000-0000-0000-000000000000',
+      sender: 'User',
+      text: 'Check whether registry.example.com responds using $REGISTRY_TOKEN.',
+      isCreatedByUser: true,
+      error: false,
+      unfinished: false,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      messageId: assistantMessageId,
+      conversationId,
+      user: userId,
+      parentMessageId: userMessageId,
+      sender,
+      text: '',
+      content: [
+        {
+          type: 'tool_call',
+          tool_call: {
+            type: 'tool_call',
+            id: 'call_own_secret_0',
+            stepId: 'step_own_secret_0',
+            name: 'bash',
+            executor: 'attached_workspace',
+            args: JSON.stringify({
+              command:
+                'curl -sSI -H "Authorization: Bearer $REGISTRY_TOKEN" https://registry.example.com/v2/',
+            }),
+            output:
+              'stdout:\nHTTP/2 401 Unauthorized\n\n[exit code: 1]\n[own secrets needed: REGISTRY_TOKEN. Not set for this command. Add a value.]',
+            progress: 1,
+            runStepStatus: 'completed',
+          },
+        },
+        {
+          type: 'text',
+          text: 'The registry returned **401 Unauthorized** because `REGISTRY_TOKEN` is not set on your computer yet. Add your own value below, then ask me to run the check again.',
+        },
+      ],
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      endpoint: 'agents',
+      model: agent.id,
+      createdAt: new Date(at.getTime() + 4000),
+      updatedAt: new Date(at.getTime() + 4000),
+    },
+  ])
+  print(`OWN_SECRET_CONVERSATION=${conversationId}`)
   quit(0)
 }
 

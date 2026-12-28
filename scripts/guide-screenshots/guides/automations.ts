@@ -1019,6 +1019,61 @@ async function followed({ page, baseURL, shoot }: GuideContext): Promise<void> {
   }
 }
 
+/** Needs attention with a webhook event trigger created without allowed tools (Attention). */
+async function eventNeedsAttention({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  await createAgent(page, 'Build Watcher', 'Explains failed builds.', [
+    'tavily_search_results_json',
+  ])
+  const briefing = await createAgent(
+    page,
+    'Briefing Assistant',
+    'Prepares concise briefings and checklists.',
+  )
+  await createSchedule(page, {
+    name: 'Morning briefing',
+    agent_id: briefing,
+    prompt: BRIEFING_PROMPT,
+    cadence: { frequency: 'weekdays', hour: 9, minute: 0 },
+  })
+  const base = '/api/agents/events'
+  const { subscriptions } = await api<{ subscriptions: { id: string }[] }>(
+    page,
+    'GET',
+    `${base}/subscriptions`,
+  )
+  for (const { id } of subscriptions) await api(page, 'DELETE', `${base}/subscriptions/${id}`)
+  const { sources } = await api<{ sources: { id: string }[] }>(page, 'GET', `${base}/setup/sources`)
+  for (const { id } of sources) await api(page, 'DELETE', `${base}/setup/sources/${id}`)
+  await api(page, 'POST', `${base}/setup/sources`, { name: 'Build alerts' })
+  await page.setViewportSize(TALL)
+  await openPanel(page, baseURL)
+  await page.getByTestId('automations-create-menu').click()
+  await page.getByRole('menuitem', { name: 'Webhook', exact: true }).click()
+  const form = eventEditor(page)
+  await form.waitFor()
+  await form.getByRole('combobox', { name: 'Start a run when' }).click()
+  await page.getByRole('option').first().click()
+  await page.keyboard.press('Escape')
+  await choose(page, form, 'Agent', 'Build Watcher')
+  await form
+    .getByRole('textbox', { name: 'Instructions' })
+    .fill('A build of our website failed. Say which test broke and where to start looking.')
+  const tavilyBox = form.getByRole('checkbox', { name: /Tavily/i })
+  await tavilyBox.waitFor({ timeout: 20_000 })
+  await tavilyBox.uncheck()
+  await form.getByRole('button', { name: 'Create', exact: true }).click()
+  await form.waitFor({ state: 'hidden', timeout: 20_000 })
+  await page.setViewportSize(DESKTOP)
+  await openPanel(page, baseURL)
+  const attention = page.getByRole('region', { name: 'Needs attention' })
+  await attention.waitFor({ timeout: 20_000 })
+  await attention.getByText('Build Watcher').waitFor({ timeout: 15_000 })
+  await attention.getByText('Attention', { exact: true }).waitFor({ timeout: 15_000 })
+  await settle(page, 600)
+  await snapshot(page, 'event-needs-attention')
+  await shoot('event-needs-attention')
+}
+
 const SECTIONS: Record<string, (ctx: GuideContext) => Promise<void>> = {
   creating,
   panel: panelMenu,
@@ -1101,6 +1156,15 @@ export default async function automations(ctx: GuideContext): Promise<void> {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
     await prepare(page)
     await menuAndRunStarted(ctx)
+    return
+  }
+  if (steps === 'event-needs-attention') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'ADMIN' })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await eventNeedsAttention(ctx)
     return
   }
   if (steps === 'followApproval') {
