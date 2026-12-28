@@ -598,56 +598,25 @@ export default async function agents(ctx: GuideContext) {
   if (unknown.length > 0) {
     throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
   }
-  if (steps.length === 1 && steps[0] === 'ask-user') {
-    await startModel(REPLIES)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
-    await signUp(page, baseURL)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
-    await page.reload()
-    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-    await askUserQuestions(ctx)
-    return
-  }
-  if (steps.length === 1 && steps[0] === 'agent-secrets') {
+  if (!steps.includes('builder')) {
+    if (steps.some((step) => step === 'ask-user' || step === 'tool-notes')) {
+      await startModel(REPLIES)
+    }
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
     await signUp(page, baseURL)
     mongosh(mongoURI, SEED_SCRIPT, {
       GUIDE_EMAIL: DEMO_USER.email,
       ACTION: 'seed',
       ROLE: 'USER',
-      SHARE_PERMS: '1',
+      ...(steps.includes('agent-secrets') ? { SHARE_PERMS: '1' } : {}),
     })
     await page.reload()
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-    await agentSecrets(ctx)
-    return
-  }
-  if (steps.length === 1 && steps[0] === 'tool-rating') {
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
-    await signUp(page, baseURL)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
-    await page.reload()
-    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-    await toolRatingDoubt(ctx)
-    return
-  }
-  if (steps.length === 1 && steps[0] === 'tool-notes') {
-    await startModel(REPLIES)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
-    await signUp(page, baseURL)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
-    await page.reload()
-    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-    await toolCallNoResult(ctx)
-    return
-  }
-  if (steps.length === 1 && steps[0] === 'agent-chat') {
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
-    await signUp(page, baseURL)
-    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
-    await page.reload()
-    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
-    await agentChatStart(ctx)
+    if (steps.includes('tool-rating')) await toolRatingDoubt(ctx)
+    if (steps.includes('tool-notes')) await toolCallNoResult(ctx)
+    if (steps.includes('agent-chat')) await agentChatStart(ctx)
+    if (steps.includes('ask-user')) await askUserQuestions(ctx)
+    if (steps.includes('agent-secrets')) await agentSecrets(ctx)
     return
   }
   await startModel(REPLIES)
@@ -932,6 +901,18 @@ export default async function agents(ctx: GuideContext) {
     }
     if (steps.includes('tool-notes')) {
       await toolCallNoResult(ctx)
+    }
+    if (steps.includes('ask-user')) {
+      await askUserQuestions(ctx)
+    }
+    if (steps.includes('agent-secrets')) {
+      mongosh(mongoURI, SEED_SCRIPT, {
+        GUIDE_EMAIL: DEMO_USER.email,
+        ACTION: 'seed',
+        ROLE: 'USER',
+        SHARE_PERMS: '1',
+      })
+      await agentSecrets(ctx)
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })
