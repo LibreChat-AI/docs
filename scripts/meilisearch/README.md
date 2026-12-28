@@ -70,3 +70,12 @@ curl -X POST "$MEILI_URL/keys" -H "Authorization: Bearer $MEILI_MASTER_KEY" \
 
 Only that search key goes into `NEXT_PUBLIC_DOCS_SEARCH_KEY`; the master key never
 leaves the server.
+
+## Result excerpts
+
+The nightly snapshot must include `content` and `description` in
+`displayedAttributes`. These fields contain public English docs text and page
+descriptions from the same files as the static search index. The search-only
+key can retrieve those fields in full. The dialog requests only cropped text in
+`_formatted` and renders highlights as text. Until the snapshot is replaced,
+the same request returns the original page and heading links without excerpts.

@@ -1,5 +1,6 @@
-import { createContentHighlighter, type SortedResult } from 'fumadocs-core/search'
+import type { SortedResult } from 'fumadocs-core/search'
 import type { SearchClient } from 'fumadocs-core/search/client'
+import { excerpt, type DocsResult } from '@/lib/search-excerpt'
 import indexConfig from '@/lib/docs-search-index.json'
 
 /**
@@ -33,37 +34,41 @@ export type SearchHit = {
   page_id: string
   url: string
   title: string
+  _formatted?: { content?: string; description?: string }
   heading?: string
   breadcrumbs?: string[]
 }
 
-/**
- * One page row per hit (the index is distinct on page_id), followed by the
- * matched section when the hit is a heading rather than the page intro. This is
- * the same page-then-fragments shape lib/search-ranking.ts returns for Orama.
- */
-export function mapHitsToResults(hits: SearchHit[], query: string): SortedResult[] {
-  const highlighter = createContentHighlighter(query)
+/** Older snapshots have no formatted text. Keep their page and section links intact. */
+export function mapHitsToResults(hits: SearchHit[], query: string): DocsResult[] {
   const seen = new Set<string>()
-  const list: SortedResult[] = []
+  const list: DocsResult[] = []
   for (const hit of hits) {
     if (!hit?.page_id || !hit.url || seen.has(hit.page_id)) continue
     seen.add(hit.page_id)
     const pageUrl = hit.url.split('#')[0]
-    list.push({
+    const section = hit.url === pageUrl ? undefined : hit.heading
+    const page: DocsResult = {
       id: hit.page_id,
       type: 'page',
-      content: highlighter.highlightMarkdown(hit.title || pageUrl),
+      content: hit.title || pageUrl,
       breadcrumbs: hit.breadcrumbs,
       url: pageUrl,
-    })
-    if (hit.heading && hit.url !== pageUrl) {
+    }
+    list.push(page)
+    const snippet =
+      excerpt(hit._formatted?.content, query) ?? excerpt(hit._formatted?.description, query)
+    if (snippet) {
+      page.excerpt = snippet
+      page.section = section
+      if (section) page.url = hit.url
+    } else if (section) {
       list.push({
         id: hit.id,
         type: 'heading',
-        content: highlighter.highlightMarkdown(hit.heading),
-        breadcrumbs: hit.breadcrumbs,
+        content: section,
         url: hit.url,
+        breadcrumbs: hit.breadcrumbs,
       })
     }
   }

@@ -65,8 +65,7 @@ describe('mapHitsToResults', () => {
       ['page', 'local/docker', '/docs/local/docker'],
     ])
     expect(results[0].breadcrumbs).toEqual(['Configuration'])
-    // highlighted with the same markdown highlighter as the static search
-    expect(JSON.stringify(results[1].content)).toContain('Port')
+    expect(results[1].content).toBe('Port')
   })
 
   it('drops duplicate pages and malformed hits', () => {
