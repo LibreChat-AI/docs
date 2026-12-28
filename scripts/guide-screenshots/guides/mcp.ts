@@ -566,6 +566,24 @@ export default async function mcp(ctx: GuideContext) {
   await startModel(REPLIES)
   // `GUIDE_STEPS=connecting` repeats one section with the account of an earlier full run.
   const only = process.env.GUIDE_STEPS?.trim()
+  if (only === 'notices') {
+    const wanted = new Set(['credentials-refused', 'signed-in', 'server-unreachable'])
+    const filteredCtx: GuideContext = {
+      ...ctx,
+      shoot: async (name, options) => {
+        if (wanted.has(name)) {
+          await ctx.shoot(name, options)
+        }
+      },
+    }
+    await control({ down: 'inventory' })
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await connecting(filteredCtx)
+    await unreachable(filteredCtx)
+    return
+  }
   if (only === 'questions') {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
     await signUp(page, baseURL)
