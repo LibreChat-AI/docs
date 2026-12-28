@@ -14,7 +14,7 @@ the short query text at search time.
 
 - `lib/docs-search-index.json`: index uid, Meilisearch version, index settings
   (searchable attributes, `distinctAttribute`, stop words, the `bge` embedder) and the
-  search parameters the site sends (`hybrid.semanticRatio`). When the top hybrid hit
+  search parameters the site sends (`hybrid.semanticRatio`). When the top hit after ranking
   shares no word with the query, `lib/docs-search-api.ts` sends one more request with
   `semanticRatio` 0 and uses that order (typo tolerance), inside the same 800 ms timeout.
 - `lib/search-records.ts`: one record per docs section, built from the same structured
@@ -52,6 +52,30 @@ Environment:
 | `MEILI_PORT`                 | `7711`                        | Local port                               |
 | `SNAPSHOT_OUT`               | `scripts/meilisearch/out`     | Output folder                            |
 | `RECORDS`                    | `<SNAPSHOT_OUT>/records.json` | Records file                             |
+
+## Compare ranking locally
+
+Build the snapshot above. From the repository root, start an isolated development
+instance with an empty database directory and bind it only to loopback.
+
+```bash
+scripts/meilisearch/out/bin/meilisearch-v1.59.0 --no-analytics \
+  --http-addr 127.0.0.1:7719 --db-path scripts/meilisearch/out/eval.ms \
+  --import-snapshot scripts/meilisearch/out/docs.snapshot
+```
+
+In a second terminal, run `pnpm tsx scripts/search-eval.ts --local tune 7719`.
+Use the 44 tuning cases to choose the change. Freeze it before comparing
+`pnpm tsx scripts/search-eval.ts --local judge 7719` on both revisions with
+the same index. The two sets contain different public docs queries and equal
+counts per group. The judge reports counts at ranks one and three, mean
+reciprocal rank of the first accepted page (zero if missing), and median
+client time including any keyword retry. Stop the local instance afterward.
+
+The browser keeps hybrid results for full questions and boosts matching titles,
+headings and guides. For environment variable names it prefers a Configuration
+page already in the first three. If the top result still shares no meaningful word with the query, the
+client retries with keyword search. Each request still shares the same 800 ms deadline.
 
 ## Load it on the search server
 
