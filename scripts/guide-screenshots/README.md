@@ -221,7 +221,7 @@ endpoints:
 
 The guide takes servers down and ends sign-ins through the demo servers' `/control` address, so every state is one LibreChat really reached. A full run reconnects often enough that LibreChat's MCP circuit breaker can still be open for the failed call, whose line then shows that instead of the server's error: retake it on a freshly started server with `GUIDE_STEPS=trouble`. Two things differ on screen: links that would show this machine's address show an `example.com` host instead, and the sign-in result pages open on the client port, because a dev backend serves no client.
 
-Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, to repeat them with the account of an earlier full run. The names are the keys of `SECTIONS` in `guides/mcp.ts`.
+Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, to repeat them with the account of an earlier full run. The names are the keys of `SECTIONS` in `guides/mcp.ts`. `GUIDE_STEPS=questions` runs standalone with `fixtures/mcp/librechat-questions.yaml` (using the `2026-07-28` `/parcel/mcp` endpoint in `fixtures/mcp/servers.mjs`) to capture the form and link question cards (`tool-question-form` and `tool-question-link`).
 
 ## The `automations` target
 
