@@ -200,6 +200,32 @@ export default async function voice({ page, baseURL, mongoURI, shoot, startModel
       return
     }
 
+    if (process.env.GUIDE_STEPS?.trim() === 'no-speech') {
+      await page.context().grantPermissions(['microphone'], { origin: new URL(baseURL).origin })
+      await openSettings(page, 'Speech')
+      await choose(page, 'EngineSTTDropdown', 'External')
+      await page.locator('#AutoTranscribeAudio').click()
+      await closeSettings(page)
+      await page.getByTestId('text-input').fill(TRANSCRIPT)
+      await form.getByRole('button', { name: 'Send message', exact: true }).click()
+      await waitForReply(page)
+      await page.waitForTimeout(1000)
+      setMicrophone('silence')
+      const uploaded = speech.transcriptions
+      await microphone.click()
+      await page
+        .getByText('No speech was detected, so nothing was transcribed.', { exact: true })
+        .first()
+        .waitFor({ timeout: 30_000 })
+      await page.mouse.move(1, 1)
+      await page.waitForTimeout(400)
+      await shoot('no-speech')
+      if (speech.transcriptions !== uploaded) {
+        throw new Error('The silent recording was sent for transcription')
+      }
+      return
+    }
+
     // --- The microphone in the composer -------------------------------------
     await microphone.hover()
     await page.waitForTimeout(700)
