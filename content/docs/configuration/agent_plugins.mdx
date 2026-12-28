@@ -183,30 +183,45 @@ Declare hooks at `ai.librechat/hooks/hooks.json`:
 - The child environment contains only `PATH`, `HOME`, `LANG`, `LC_ALL`, and `TZ` when present, the three plugin path variables, and `allowedEnvVars`. In releases after v0.9.0-rc1, LibreChat also passes `PATHEXT` when present so PowerShell can run programs on Windows.
 - Exit code `0` succeeds. JSON on standard output returns event-appropriate decisions and bounded context. Plain output adds context only for `SessionStart` and `UserPromptSubmit`.
 - Exit code `2` blocks the action or continuation using standard error as the reason. Hooks for other events log and ignore other nonzero exits or invalid JSON.
-- In releases after v0.9.0-rc1, a `PreToolUse` guard must exit `0` with no output, exit `0` with one JSON object, or exit `2` to refuse. The JSON object must carry no decision or a valid `PreToolUse` decision.
-- Any other exit, plain text on standard output, invalid JSON, unknown decision, timeout, or condition error follows `agentPlugins.onGuardFailure`. Write diagnostic text such as `looks fine` to standard error instead. In v0.9.0-rc1, another nonzero exit, plain text, or invalid JSON was logged or ignored, and the tool call went on.
-- `timeout` is in seconds, an integer from 1 to 3600. LibreChat terminates the process on abort or timeout.
+- In releases after v0.9.0-rc1, a `PreToolUse` or `UserPromptSubmit` guard must exit `0` with no output, exit `0` with one JSON object carrying no decision or a valid decision for that event (or, for `UserPromptSubmit`, plain text on standard output to add context), or exit `2` to refuse.
+- Any other nonzero exit, invalid JSON, unknown decision, timeout, condition error, or (for `PreToolUse`) plain text on standard output follows `agentPlugins.onGuardFailure`. Write diagnostic text such as `looks fine` to standard error instead. In v0.9.0-rc1, another nonzero exit, plain text, or invalid JSON was logged or ignored, and the tool call went on.
+- `timeout` is in seconds, an integer from 1 to 3600 (default 30 seconds for `UserPromptSubmit`, 600 seconds for other events). LibreChat terminates the process on abort or timeout.
 - Commands run through `bash` on POSIX hosts and `powershell.exe` on Windows (provide `commandWindows` or select PowerShell). If the shell cannot start, LibreChat logs a warning and refuses or blocks events that can decide (`PreToolUse`, `UserPromptSubmit`, `SubagentStart`, and `Stop`). Events that cannot decide go on, and `agentPlugins.onGuardFailure` does not change this.
 - In releases after v0.9.0-rc1, PowerShell hooks pass on their last command's exit status like Bash. Before, a command such as `node guard.js` ending with status `2` was read as `0`.
 - On Windows, a handled `catch`, `-ErrorAction Ignore`, or final `exit 0` ends with `0`. Another failing last command ends with `1` (even with `-ErrorAction SilentlyContinue`), and a missing command ends with `127`.
 
-#### Failed `PreToolUse` Guards
+#### Reading Messages Before Sending (`UserPromptSubmit`)
 
-In releases after v0.9.0-rc1, configure how LibreChat handles a failed `PreToolUse` guard in base `librechat.yaml`:
+In releases after v0.9.0-rc1, plugins can read a message before it is stored or sent to a model. This runs only when `DEPLOYMENT_PLUGIN_HOOKS=true` and at least one loaded plugin declares a `UserPromptSubmit` hook; nothing changes otherwise.
+
+- **What the hook receives:** The message text with any quotes in front of it as the model reads them, after content rules, moderation, and redaction. It does not receive the names or contents of attached files, the data of an event, or the answer to a question an agent asked.
+- **What the hook can do:** Let the message through, refuse it with a reason, or add text for the model. Added text goes through content rules too, is stored beside the message in its own field (never inside the message text), and is left out of shared chats; if a newer content rule later matches stored added text, LibreChat omits that text when reading history instead of stopping the chat.
+- **When several plugins answer:** A refusal wins over other answers, followed by the strictest check failure. Among equal results, the plugin loaded first wins.
+- **Where it applies:** Web chat (new messages, messages into a running answer, queued messages, regenerate, continue, edit, and save), Chat Completions and Responses, Slack, schedules, event subscriptions, and A2A. A queued message is checked when it is queued. A hook with `once: true` counts as asked only after its program answered and the message was let through.
+- **What is not checked:** Server-started turns and non-message actions: reports of background tasks, another try of a schedule, the answer to an approval, compaction, and answer edits (which reuse the stored user message).
+- **Failed checks:** Crashes, timeouts, and unusable output follow `agentPlugins.onGuardFailure` (`ask`, `deny`, or `allow`). Where nobody can be asked (API calls, Slack, schedules, event subscriptions, and A2A), `ask` refuses the message. A plugin handler's `onFailure` (`ask` or `deny`) can tighten the rule, never loosen it.
+- **With a separate Agent Host:** Install the same plugins on the [Agent Host](/docs/configuration/agent_host) too, because plugin programs never start in the web process. A plugin expected by the web process that is missing on the agent host counts as a failed check. Runs carry the expected hooks in the handover, while queued messages, messages into a running answer, and saved edits check `POST /api/agents/checks` once per message. Update the web process and the agent host together when using `UserPromptSubmit` hooks.
+
+#### Failed `PreToolUse` and `UserPromptSubmit` Guards
+
+In releases after v0.9.0-rc1, configure how LibreChat handles a failed `PreToolUse` or `UserPromptSubmit` guard in base `librechat.yaml`:
 
 ```yaml filename="librechat.yaml"
 agentPlugins:
   onGuardFailure: ask # ask (default), deny, or allow
 ```
 
-- **`ask` (default):** Prompts the person before the tool runs. Where nobody can be asked (tool approval is not set up, or the run has no person), the call is refused.
-- **`deny` and `allow`:** `deny` refuses the call; `allow` lets the call run even though its guard failed.
-- **Plugin demand (`onFailure`):** A `PreToolUse` handler in `ai.librechat/hooks/hooks.json` can set `"onFailure": "ask"` or `"deny"`. The stricter of the operator's setting and the handler's `onFailure` wins, so a plugin can never loosen the rule.
+- **`ask` (default):** Prompts the person before the tool runs, or offers **Try again** and **Send anyway** (or **Save anyway** on a saved edit) for a message. Where nobody can be asked (tool approval is not set up, or the request has no person, such as API, Slack, schedules, event subscriptions, or A2A), the call or message is refused.
+- **`deny` and `allow`:** `deny` refuses the call or message; `allow` lets it go ahead even though its guard failed and logs the failure.
+- **Plugin demand (`onFailure`):** A `PreToolUse` or `UserPromptSubmit` handler in `ai.librechat/hooks/hooks.json` can set `"onFailure": "ask"` or `"deny"`. The stricter of the operator's setting and the handler's `onFailure` wins, so a plugin can never loosen the rule.
 - **Shell failures and logs:** A guard whose shell cannot start is refused under every setting. Logs name the plugin, event, and failure kind (such as `exited with status 1` or `took longer than 5000 ms`), never what the hook wrote.
 
-<Callout type="warning" title="Updating with PreToolUse hooks">
+<Callout type="warning" title="Updating with PreToolUse or UserPromptSubmit hooks">
   This change concerns only deployments with `DEPLOYMENT_PLUGIN_HOOKS=true` and a plugin that has a
-  `PreToolUse` hook. Move any plain text on standard output to standard error, or set
+  `PreToolUse` or `UserPromptSubmit` hook. Until now, `UserPromptSubmit` hooks were loaded and never
+  called; after updating, they run on every checked message, so review or remove any unused
+  `UserPromptSubmit` hooks first and update the web process and Agent Host together. For
+  `PreToolUse` hooks, move any plain text on standard output to standard error, or set
   `agentPlugins.onGuardFailure: allow` to let calls run on failure. A plugin with one unreadable
   hook ran no hooks before; its readable hooks run after upgrading.
 </Callout>

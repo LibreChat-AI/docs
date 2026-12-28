@@ -197,6 +197,102 @@ async function updateNotice({ page, baseURL, shoot }: GuideContext): Promise<voi
 }
 
 /**
+ * Captures the UserPromptSubmit plugin cards: an opened note added to a sent message and a refused
+ * message card with the text returned to the composer.
+ * Requires `DEPLOYMENT_PLUGINS_DIR=<path to fixtures/chatting/plugins>`, `DEPLOYMENT_PLUGIN_DATA_DIR`,
+ * `DEPLOYMENT_PLUGIN_HOOKS=true`, `OPENAI_API_KEY=sk-demo`, and `OPENAI_REVERSE_PROXY=http://127.0.0.1:4010/v1`.
+ */
+async function pluginHooks({
+  page,
+  baseURL,
+  mongoURI,
+  shoot,
+  startModel,
+}: GuideContext): Promise<void> {
+  const notePrompt = 'Draft a short release announcement for our spring update.'
+  const refusedPrompt = 'Draft a reply to customer ID #4821 about their billing question.'
+  await startModel([
+    ...REPLIES,
+    {
+      match: /release announcement/i,
+      title: 'Spring update announcement',
+      answers: [
+        'Our spring update is now available. You can organise chats into projects, share team skills, and check usage from Settings. Update when ready to use the new layout and faster search.',
+      ],
+    },
+  ])
+  mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+  await signUp(page, baseURL)
+  mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+
+  await page.goto(`${baseURL}/c/new`)
+  await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const closeSidebar = page.getByRole('button', { name: 'Close sidebar' })
+  if (await closeSidebar.isVisible().catch(() => false)) {
+    await closeSidebar.click()
+    await page.waitForTimeout(400)
+  }
+
+  // 1. Sent message where Style Guide adds a note for the model.
+  await send(page, notePrompt)
+  await page.getByText('Our spring update is now available.').waitFor({ timeout: 60_000 })
+  await waitForReply(page)
+
+  const notesWrap = page.getByTestId('plugin-notes').last()
+  await notesWrap.waitFor({ timeout: 15_000 })
+  const noteToggle = notesWrap.getByRole('button', { name: /Style Guide added a note/i })
+  await noteToggle.click()
+  await notesWrap.getByText('What the model was told', { exact: true }).waitFor({ timeout: 10_000 })
+  await notesWrap
+    .getByText('Use plain British English and keep announcements under 120 words.')
+    .waitFor({ timeout: 10_000 })
+
+  const userMsg = page.locator('main').getByText(notePrompt, { exact: true }).first()
+  const toolbar = replyToolbar(page)
+  await blurActive(page)
+  await settle(page, 500)
+  await snapshot(page, 'plugin-message-note')
+  await shoot('plugin-message-note', {
+    clip: [userMsg, notesWrap, toolbar],
+    padding: 24,
+  })
+
+  // 2. Refused message in a fresh chat: card appears above the composer with no earlier turn
+  // clipping into the top edge, and the draft returns to the input box.
+  await page.goto(`${baseURL}/c/new`)
+  await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(600)
+  await send(page, refusedPrompt)
+  const notice = page.getByTestId('plugin-notice').last()
+  await notice.waitFor({ timeout: 30_000 })
+  await notice
+    .getByText('Style Guide did not let this message through', { exact: true })
+    .waitFor({ timeout: 10_000 })
+  await notice
+    .getByText('Remove customer IDs before asking for a draft reply.', { exact: true })
+    .waitFor({ timeout: 10_000 })
+
+  const composer = page
+    .locator('form')
+    .filter({ has: page.getByTestId('text-input') })
+    .last()
+  const returnedText = await page.getByTestId('text-input').inputValue()
+  assertInvariant(
+    returnedText === refusedPrompt,
+    `expected refused text back in composer, got ${JSON.stringify(returnedText)}`,
+  )
+  await blurActive(page)
+  await settle(page, 500)
+  await snapshot(page, 'plugin-message-refused')
+  await shoot('plugin-message-refused', {
+    clip: [notice, composer],
+    padding: 24,
+  })
+}
+
+/**
  * Captures the message-limit error card with countdown, kept question, and Regenerate button.
  * Requires `LIMIT_MESSAGE_USER=true MESSAGE_USER_MAX=1 MESSAGE_USER_WINDOW=5 BAN_VIOLATIONS=false`
  * and `OPENAI_API_KEY=sk-demo OPENAI_REVERSE_PROXY=http://127.0.0.1:4010/v1`.
@@ -700,6 +796,7 @@ export default async function chatting(ctx: GuideContext) {
     'failed-answers-limit',
     'failed-answers-key',
     'failed-answers-files',
+    'plugin-hooks',
   ]
   const allSteps = [...defaultSteps, ...standaloneSteps]
   const requested = process.env.GUIDE_STEPS?.trim()
@@ -847,6 +944,10 @@ export default async function chatting(ctx: GuideContext) {
     await page.getByText('Docker Images vs Containers').first().waitFor({ timeout: 15_000 })
     await settle(page, 800)
     await shoot('search-results', { outputDir: 'public/images/features/search' })
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'plugin-hooks') {
+    await pluginHooks(ctx)
     return
   }
   if (steps.length === 1 && steps[0] === 'update-notice') {
