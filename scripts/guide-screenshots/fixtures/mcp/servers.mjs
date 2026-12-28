@@ -82,6 +82,129 @@ const SERVERS = {
   ],
 }
 
+const PARCEL_TOOLS = [
+  {
+    name: 'schedule_delivery',
+    description: 'Schedule a parcel delivery window',
+    inputSchema: {
+      type: 'object',
+      properties: { orderId: text('The order number') },
+      required: ['orderId'],
+    },
+  },
+  {
+    name: 'confirm_pickup',
+    description: 'Confirm a delivery address on the carrier site',
+    inputSchema: {
+      type: 'object',
+      properties: { orderId: text('The order number') },
+      required: ['orderId'],
+    },
+  },
+]
+
+function answerParcelRpc(message) {
+  const reply = (result) => ({ jsonrpc: '2.0', id: message.id, result })
+  const serverMeta = {
+    'io.modelcontextprotocol/serverInfo': { name: 'parcel-post', version: '1.0.0' },
+  }
+  switch (message.method) {
+    case 'server/discover':
+      return reply({
+        supportedVersions: ['2026-07-28'],
+        capabilities: { tools: {} },
+        resultType: 'complete',
+        ttlMs: 0,
+        cacheScope: 'private',
+        _meta: serverMeta,
+      })
+    case 'ping':
+      return reply({ resultType: 'complete', _meta: serverMeta })
+    case 'tools/list':
+      return reply({
+        tools: PARCEL_TOOLS,
+        resultType: 'complete',
+        ttlMs: 0,
+        cacheScope: 'private',
+        _meta: serverMeta,
+      })
+    case 'tools/call': {
+      const { name, arguments: args = {}, inputResponses } = message.params ?? {}
+      const orderId = String(args.orderId ?? '4821')
+      if (name === 'schedule_delivery') {
+        if (!inputResponses) {
+          return reply({
+            resultType: 'input_required',
+            requestState: `delivery-form-${orderId}`,
+            inputRequests: {
+              delivery: {
+                method: 'elicitation/create',
+                params: {
+                  mode: 'form',
+                  message: `Choose a delivery window for order #${orderId}.`,
+                  requestedSchema: {
+                    type: 'object',
+                    properties: {
+                      date: { type: 'string', title: 'Delivery date', format: 'date' },
+                      window: {
+                        type: 'string',
+                        title: 'Time window',
+                        enum: ['Morning (09:00-12:00)', 'Afternoon (13:00-17:00)'],
+                      },
+                      leaveAtDoor: {
+                        type: 'boolean',
+                        title: 'Leave at the door if nobody is home',
+                      },
+                    },
+                    required: ['date', 'window'],
+                  },
+                },
+              },
+            },
+          })
+        }
+        return reply({
+          resultType: 'complete',
+          content: [{ type: 'text', text: `Scheduled delivery for order #${orderId}.` }],
+        })
+      }
+      if (name === 'confirm_pickup') {
+        if (!inputResponses) {
+          return reply({
+            resultType: 'input_required',
+            requestState: `delivery-link-${orderId}`,
+            inputRequests: {
+              confirm: {
+                method: 'elicitation/create',
+                params: {
+                  mode: 'url',
+                  message: `Confirm your delivery address for order #${orderId} on Parcel Post.`,
+                  url: `https://delivery.example.com/orders/${orderId}/confirm`,
+                },
+              },
+            },
+          })
+        }
+        return reply({
+          resultType: 'complete',
+          content: [{ type: 'text', text: `Confirmed delivery address for order #${orderId}.` }],
+        })
+      }
+      return reply({
+        resultType: 'complete',
+        content: [{ type: 'text', text: '' }],
+        isError: true,
+      })
+    }
+    default:
+      return {
+        jsonrpc: '2.0',
+        id: message.id,
+        error: { code: -32601, message: 'Method not found' },
+      }
+  }
+}
+
 const down = new Set(['inventory'])
 const codes = new Map()
 const accessTokens = new Set()
@@ -223,6 +346,15 @@ async function handle(req, res) {
   }
 
   const name = url.pathname.match(/^\/([a-z]+)\/mcp$/)?.[1]
+  if (name === 'parcel') {
+    if (req.method !== 'POST') return json(res, 405, {}, { allow: 'POST' })
+    const message = JSON.parse(raw)
+    if (message.id == null) {
+      res.writeHead(202)
+      return res.end()
+    }
+    return json(res, 200, answerParcelRpc(message))
+  }
   if (!name || !SERVERS[name]) return json(res, 404, {})
   const refused = refusal(name, req.headers)
   if (refused) {
