@@ -21,9 +21,10 @@ permissions:
   issues: write
 
 # Serialize runs so overlapping triggers (frequent main pushes + schedule)
-# can't each open a separate issue before the other's exists.
+# can't each open a separate issue before the other's exists. Per ref, so a
+# manual run on a branch and a run on main never cancel each other.
 concurrency:
-  group: link-checker
+  group: link-checker-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -48,6 +49,7 @@ jobs:
           WS: ${{ github.workspace }}
         run: |
           esc=$(printf '%s' "$WS" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')
+          echo "root=$esc" >> "$GITHUB_OUTPUT"
           echo "pattern=^file://${esc}/(docs|blog|changelog|images|videos|assets|toolkit|v[0-9]+\.[0-9]+(\.[0-9]+|\.x)?(-rc[0-9]*)?/docs)(/|\$)" >> "$GITHUB_OUTPUT"
 
       # scripts/translate.ts generates content/docs/**/*.<xx>.mdx from the English
@@ -57,29 +59,70 @@ jobs:
       # English source. Checking the 800+ copies therefore adds only noise, not
       # coverage, so scan the English source of truth only. The locale match handles
       # both two-letter and regional tags, matching translate_docs.yml.
+      # The pages go to lychee in a file list: as arguments they exceeded the
+      # length limit of one environment variable and lychee never started.
+      # Not checked, because they stay as published and have dead links: the
+      # archived docs and five old changelog pages.
       - name: Collect English docs (skip generated translations)
-        id: inputs
+        shell: bash
         run: |
-          files=$(find content -type f \( -name '*.mdx' -o -name '*.md' \) \
-            | grep -vE '\.[a-z]{2}(-[A-Z]{2})?\.(mdx|md)$' | sort | tr '\n' ' ')
-          echo "files=$files README.md" >> "$GITHUB_OUTPUT"
+          list="$RUNNER_TEMP/link-inputs.txt"
+          if ! find content -path content/docs-archive -prune -o \
+            -type f \( -name '*.mdx' -o -name '*.md' \) -print \
+            | grep -vE '\.[a-z]{2}(-[A-Z]{2})?\.(mdx|md)$' \
+            | grep -vE '^content/changelog/(config_v1\.2\.2|v0\.6\.6|v0\.6\.9|v0\.7\.6|v0\.8\.0)\.mdx$' \
+            | sort > "$list"; then
+            echo '::error::Found no English pages to check'
+            exit 1
+          fi
+          echo README.md >> "$list"
+          echo "Checking $(wc -l < "$list") files"
+
+      # lychee reads heading ids written as {#id}, not the [#id] form this site
+      # uses, so it reports every link to such a heading. Skip exactly the ids
+      # that exist: a mistyped anchor is still reported.
+      - name: Allow links to custom heading ids
+        shell: bash
+        env:
+          ROOT: ${{ steps.routes.outputs.root }}
+        run: |
+          heading='^#{1,6} .*\[#([A-Za-z0-9_-]+)\][[:space:]]*$'
+          while IFS= read -r file; do
+            sed -nE "s/$heading/\1/p" "$file" | while IFS= read -r id; do
+              printf '^file://%s/%s#%s$\n' "$ROOT" "${file//./\\.}" "$id"
+            done
+          done < "$RUNNER_TEMP/link-inputs.txt" >> .lycheeignore
 
       - name: Check links
         id: lychee
         uses: lycheeverse/lychee-action@v2
         with:
+          lycheeVersion: v0.24.2
           args: >-
             --no-progress
             --include-fragments
             --root-dir ${{ github.workspace }}
             --exclude '${{ steps.routes.outputs.pattern }}'
             --accept 200,403,429
-            ${{ steps.inputs.outputs.files }}
+            --files-from ${{ runner.temp }}/link-inputs.txt
           fail: false
+
+      # `fail: false` also hides a lychee that did not run. It exits 2 both for
+      # broken links and for a bad flag, so require a report that counts links.
+      - name: Fail if lychee did not check anything
+        shell: bash
+        env:
+          EXIT_CODE: ${{ steps.lychee.outputs.exit_code }}
+        run: |
+          if [[ "$EXIT_CODE" != 0 && "$EXIT_CODE" != 2 ]] || ! grep -qE 'Total +\| +[1-9]' lychee/out.md; then
+            echo "::error::lychee did not check any links (exit code $EXIT_CODE)"
+            exit 1
+          fi
 
       - name: Find existing broken links issue
         id: existing-issue
-        if: steps.lychee.outputs.exit_code != 0
+        # Only main reports, so a manual run on a branch never touches the issue.
+        if: steps.lychee.outputs.exit_code != 0 && github.ref == 'refs/heads/main'
         uses: actions/github-script@v7
         with:
           script: |
@@ -100,7 +143,7 @@ jobs:
             }
 
       - name: Open or update issue on broken links
-        if: steps.lychee.outputs.exit_code != 0
+        if: steps.lychee.outputs.exit_code != 0 && github.ref == 'refs/heads/main'
         uses: peter-evans/create-issue-from-file@v5
         with:
           issue-number: ${{ steps.existing-issue.outputs.issue-number }}
