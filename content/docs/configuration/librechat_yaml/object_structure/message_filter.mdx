@@ -122,7 +122,7 @@ Actions are configured independently per source, so one source can audit while a
 
 `action: redact` replaces each match with a marker before the model sees it. A marker names the kind of value, numbers it, and ends with an ID, such as `[EMAIL_1_…]`.
 
-In v0.9.0-rc1, `redact` replaces matches only in the text of a new web chat message without files or quotes, and blocks everywhere else. In releases after v0.9.0-rc1, it also covers Agents API user messages, Agent Events `input`, and A2A messages. It also covers prompts of schedules, event subscriptions, and Discord `/ask` questions.
+In v0.9.0-rc1, `redact` replaces matches only in a new text-only web chat message and blocks everywhere else. In releases after v0.9.0-rc1, it also covers Agents API user messages, Agent Events `input`, and A2A messages. It also covers schedule and subscription prompts, subscription event data, Slack messages and their threads, and Discord `/ask` questions.
 
 For web chats, redaction covers every endpoint, not only saved agents. The sender still sees the original, with a note that private details were hidden from the model. A custom client posting to the web chat route must send `clientRequestId`, or a message with a match is refused.
 
@@ -132,13 +132,14 @@ Where `redact` replaces matches and where it blocks:
 | --- | --- | --- |
 | New web chat message without files or quotes | Message text (v0.9.0-rc1 and later) | Edited or resumed messages, files, quotes |
 | Scheduled run (manual or due, new or existing chat) | Prompt text (releases after v0.9.0-rc1) | Prompts with files, queued messages during a run (v0.9.0-rc1 blocks all) |
-| Event subscription | Subscription prompt text (releases after v0.9.0-rc1) | Event payload, prompts with files, queued messages during a run (v0.9.0-rc1 blocks all) |
+| Event subscription | Subscription prompt text and event data given to the model (releases after v0.9.0-rc1) | Event data over `maxCharacters` or `maxMatches`, prompts with files, queued messages during a run (v0.9.0-rc1 blocks all) |
+| Slack message and channel thread | Message text and channel thread context (releases after v0.9.0-rc1) | Attached text files, messages over `maxCharacters` or `maxMatches` (v0.9.0-rc1 blocks all) |
 | Discord `/ask` | Question text (releases after v0.9.0-rc1) | v0.9.0-rc1 blocks all |
 | `POST /api/agents/v1/chat/completions` | Text of `user` messages (releases after v0.9.0-rc1) | `system` messages, tool arguments and results, files (v0.9.0-rc1 blocks all) |
 | `POST /api/agents/v1/responses` (foreground or background) | String `input` and text of `user` messages (releases after v0.9.0-rc1) | `instructions`, tool arguments and results, files (v0.9.0-rc1 blocks all) |
 | `POST /api/agents/v1/events` | `input` (releases after v0.9.0-rc1) | `event.payload` (v0.9.0-rc1 blocks all) |
 | A2A `SendMessage` and `SendStreamingMessage` | Message text, including answers to questions (releases after v0.9.0-rc1) | v0.9.0-rc1 blocks all |
-| `POST /api/agents/v1/responses` with a Slack connection key | Nothing | All matches; the request must match the stored Slack run record |
+| `POST /api/agents/v1/responses` with a Slack connection key | Nothing (Slack text is already redacted before this step) | Remaining matches such as attached text files; the request must match the stored Slack run record |
 | Other trigger kinds, other `messages` fields, and all other sources | Nothing | All matches |
 
 In releases after v0.9.0-rc1, the server log notes at startup where `redact` replaces text and warns about each source where it can only block.
@@ -148,7 +149,17 @@ In releases after v0.9.0-rc1, the server log notes at startup where `redact` rep
 - **Owner view and saved prompts:** The model receives markers, while the owner sees the original text in the chat with the hidden-details note. Schedules and subscriptions keep their saved prompt as written so the owner can edit it.
 - **Queue storage:** Schedules and subscriptions store marker text in `agenttriggerdeliveries` (kept 90 days after the run) with the original encrypted under the owner's key. Each attempt opens the original; run history, admin failed-deliveries lists, and logs keep neither. Rows queued before `redact` was enabled keep their text for up to 90 days.
 - **Failure codes:** If the owner's key was deleted, the delivery ends immediately with `PRIVATE_TEXT_GONE` instead of retrying. If a match cannot be replaced (over `maxCharacters`, `maxMatches`, or blocked by `messageFilter.pii`), nothing is stored and it ends with `PRIVATE_TEXT_REFUSED`. Prompts without matches run at any length.
-- **Rolling updates:** If an older server runs a sealed queue row, the model still receives only markers. However, the owner's chat shows markers too, and an unprotectable prompt runs as `[withheld]`.
+- **Subscription event data:** Matches in the JSON event data given to the model become deterministic markers (`[TYPE_N_<16 letters>]`). The letters come from a digest of the event data without its private details. Every turn and server writes the same block for prompt caching, while two events get different markers.
+- **Event storage and limits:** The event itself stays stored as received (up to 90 days) with no original kept for the model. LibreChat's preamble labels stay untouched. Event data over `maxCharacters` or `maxMatches` is not replaced and is refused on a match. The `payload` of an event sent to `POST /api/agents/v1/events` still blocks.
+- **Rolling updates:** On an older server, a sealed queue row still sends markers to the model. However, the owner's chat shows markers too, and an unprotectable prompt runs as `[withheld]`. For subscription event data, an older server leaves it unchanged and its model-input check refuses the run on a match.
+
+**Slack behavior (in releases after v0.9.0-rc1):**
+
+- **Markers and storage:** Message text and channel thread text use markers made with the asking user's key. Retries, duplicate deliveries, and repeated values across the message and thread get the same marker. `channelruns` stores only the marker text.
+- **No original kept:** The message stays readable in Slack. In the LibreChat web chat for that conversation, and in answers repeating the value, people see the marker.
+- **Attached files and limits:** Matches in attached text files are still refused. When a value cannot be replaced (such as past `maxCharacters` or `maxMatches`), nothing is stored and Slack reports a content filter block.
+- **Pending links and older runs:** A message waiting for an account link stays as written until confirmed (up to `ticketLifetimeMs`). It is redacted when it becomes a run. Runs stored before `redact` was enabled keep their text.
+- **Rolling updates:** The gateway needs no update. An older server taking a run whose text could not be stored sends `[withheld]`.
 
 **API, event, and A2A behavior (in releases after v0.9.0-rc1):**
 
@@ -158,7 +169,7 @@ In releases after v0.9.0-rc1, the server log notes at startup where `redact` rep
 - **Limits and refusal:** If a match cannot be replaced, LibreChat refuses the request in that route's error format before storing or forwarding it. This happens above `maxCharacters` (default `65536`, max `262144`, across all user messages) or `maxMatches` (default `256`). It also happens when the user's stored key fails to open, or when `messageFilter.pii` blocks the text.
 - **Unavailable keys:** If the user's key cannot be read or stored, or `CREDS_KEY` is invalid, a matching request fails with a retryable server error. Chat Completions, Responses, and events return `503` (`service_unavailable`), and A2A returns `UNAVAILABLE`, instead of a filter block. Nothing is stored or sent to a model.
 - **No matches:** A request or long history with no matches passes at any length without database reads.
-- **Slack connection keys:** Redaction leaves requests using a Slack connection key unchanged because LibreChat compares them to the stored run record. Matches in them are still refused.
+- **Slack connection keys:** API-level redaction leaves Slack connection-key requests unchanged because Slack messages and threads are already redacted before the run is stored. Any remaining match, such as an attached text file, is refused.
 
 Redaction requires a valid `CREDS_KEY`. For web chats, the original text is stored as an encrypted, unindexed field that is deleted or expires with the message. The message text remains canonical and filtered in ordinary exports.
 
