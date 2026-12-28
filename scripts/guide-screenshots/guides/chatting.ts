@@ -628,9 +628,8 @@ async function failedAnswersFiles({
 
 export default async function chatting(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot, startModel } = ctx
-  const allSteps = [
-    'main',
-    'update-notice',
+  const defaultSteps = ['main', 'update-notice']
+  const standaloneSteps = [
     'send-message',
     'compare-models',
     'mcp-url-preselect',
@@ -639,11 +638,18 @@ export default async function chatting(ctx: GuideContext) {
     'failed-answers-key',
     'failed-answers-files',
   ]
+  const allSteps = [...defaultSteps, ...standaloneSteps]
   const requested = process.env.GUIDE_STEPS?.trim()
-  const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
+  const steps = requested ? requested.split(',').map((s) => s.trim()) : defaultSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
   if (unknown.length > 0) {
     throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
+  }
+  const standaloneSelected = steps.filter((s) => standaloneSteps.includes(s))
+  if (standaloneSelected.length > 0 && steps.length > 1) {
+    throw new Error(
+      `GUIDE_STEPS step(s) ${standaloneSelected.join(', ')} must be run alone (one step at a time).`,
+    )
   }
   if (steps.length === 1 && steps[0] === 'failed-answers-limit') {
     await failedAnswersLimit(ctx)
