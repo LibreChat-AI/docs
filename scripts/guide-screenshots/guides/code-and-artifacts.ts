@@ -773,12 +773,18 @@ async function connectYourComputer({ page, baseURL, shoot }: GuideContext): Prom
 /**
  * Artifact Library public links: the Share dialog with Anyone with the link and the When the link
  * ends menu open (`maxDays: 90`, `defaultDays: 30`), the Share dialog after creating the link
- * (with the public address rewritten to a demo host), and the visitor page without sign-in.
- * Requires `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.publicLinks`
- * (`enabled: true`, `defaultDays: 30`, `maxDays: 90`), `ALLOW_SHARED_LINKS=true`, and
- * `interface.artifacts` (`use`, `create`, `share`, `public`).
+ * (with the public address rewritten to a demo host and the live-data notice visible), the
+ * Public link button and Artifact Library Public link tag, and the visitor page without sign-in.
+ * Requires `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.live.enabled: true`,
+ * `exhibits.publicLinks` (`enabled: true`, `defaultDays: 30`, `maxDays: 90`),
+ * `ALLOW_SHARED_LINKS=true`, and `interface.artifacts` (`use`, `create`, `share`, `public`).
  */
-async function artifactPublicLinks({ page, baseURL, shoot }: GuideContext): Promise<void> {
+async function artifactPublicLinks({
+  page,
+  baseURL,
+  mongoURI,
+  shoot,
+}: GuideContext): Promise<void> {
   await newChat(page, baseURL)
   const created = await apiPost<{ artifact: { artifactId: string; title: string } }>(
     page,
@@ -791,6 +797,18 @@ async function artifactPublicLinks({ page, baseURL, shoot }: GuideContext): Prom
     },
   )
   const { artifactId } = created.artifact
+  await apiPost<{ artifact: { artifactId: string; title: string } }>(page, '/api/artifacts', {
+    title: 'Release Checklist',
+    kind: 'document',
+    entry: 'index.md',
+    files: [
+      {
+        path: 'index.md',
+        content: '# Release Checklist\n\n- Confirm changelog notes\n- Verify demo screenshots\n',
+        encoding: 'utf8',
+      },
+    ],
+  })
 
   await page.goto(`${baseURL}/a/${artifactId}`)
   const previewFrame = page.frameLocator('iframe').frameLocator('iframe')
@@ -837,22 +855,58 @@ async function artifactPublicLinks({ page, baseURL, shoot }: GuideContext): Prom
     throw new Error(`Unexpected public artifact URL: ${realPublicUrl}`)
   }
 
+  // Close the Share dialog to capture the clean Public link button on the artifact page
+  // (before marking the artifact as live-data).
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden', timeout: 10_000 })
+  const publicLinkBtn = page.locator('button', { hasText: 'Public link' }).first()
+  await publicLinkBtn.waitFor({ timeout: 15_000 })
+  await page.waitForTimeout(300)
+  await blurActive(page)
+  await page.mouse.move(1, 1)
+  await page.mouse.click(400, 120)
+  await settle(page, 600)
+  await snapshot(page, 'artifact-public-link-page')
+  await shoot('artifact-public-link-page')
+
+  // Mark the artifact as reading live data so the reopened Share dialog shows the live-data note
+  // under Anyone with the link alongside the active public link.
+  mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'mark-artifact-live',
+    ARTIFACT_ID: artifactId,
+  })
+  await page.setViewportSize({ width: 1280, height: 920 })
+  await page.goto(`${baseURL}/a/${artifactId}`)
+  const livePreview = page.frameLocator('iframe').frameLocator('iframe')
+  await livePreview.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(500)
+  await page.locator('button', { hasText: 'Public link' }).first().click()
+  const activeDialog = page.locator('[role="dialog"][data-state="open"]').last()
+  const activeAddress = activeDialog.getByRole('textbox', { name: 'Public address' })
+  await activeAddress.waitFor({ timeout: 15_000 })
+  await activeDialog.getByText(/Shows version 1/).waitFor({ timeout: 10_000 })
+  await activeDialog.getByText(/Visitors do not get its live data\./).waitFor({ timeout: 10_000 })
+  await activeDialog.getByRole('button', { name: 'Withdraw link', exact: true }).waitFor()
+  await activeDialog
+    .getByRole('button', { name: 'Withdraw link', exact: true })
+    .scrollIntoViewIfNeeded()
+  await page.waitForTimeout(400)
   // Replace the local host and real link ID in the input so no real host name appears in the shot.
-  await addressInput.evaluate((node, demoUrl) => {
+  await activeAddress.evaluate((node, demoUrl) => {
     const input = node as HTMLInputElement
     input.value = demoUrl
     input.setAttribute('value', demoUrl)
     input.setSelectionRange(0, 0)
     input.blur()
-    window.getSelection()?.removeAllRanges()
   }, DEMO_PUBLIC_ARTIFACT_URL)
-  await dialog.getByText(/Shows version 1/).waitFor({ timeout: 10_000 })
-  await dialog.getByRole('button', { name: 'Withdraw link', exact: true }).waitFor()
-  await dialog.getByRole('button', { name: 'Withdraw link', exact: true }).scrollIntoViewIfNeeded()
+  await activeDialog.getByRole('heading', { name: /Share Pricing Page/ }).click()
   await blurActive(page)
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
   await settle(page, 500)
   await snapshot(page, 'artifact-public-link-active')
-  await shoot('artifact-public-link-active', { clip: dialog, padding: 24 })
+  await shoot('artifact-public-link-active', { clip: activeDialog, padding: 24 })
+  await page.setViewportSize(DESKTOP)
 
   // Open the real public link in a clean unauthenticated browser context to capture the visitor page.
   const browser = page.context().browser()
