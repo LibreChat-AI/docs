@@ -50,12 +50,12 @@ test.describe('Security feature pages', () => {
     }
   })
 
-  test('@scenario:security-setup-lives-in-configuration each security feature page ends with a Setup section that links to configuration and carries no config blocks', async ({
+  test('@scenario:security-setup-lives-in-configuration each security feature page has a Setup or What it needs section that links to configuration and carries no config blocks', async ({
     page,
   }) => {
     for (const path of FEATURE_PAGES) {
       await page.goto(path)
-      const setup = page.locator('#nd-page h2').filter({ hasText: /^Setup$/ })
+      const setup = page.locator('#nd-page h2').filter({ hasText: /^(Setup|What it needs)$/ })
       await expect(setup, path).toHaveCount(1)
       const setupLinks = await setup.evaluate((heading) => {
         const hrefs: string[] = []
@@ -67,7 +67,7 @@ test.describe('Security feature pages', () => {
       })
       expect(
         setupLinks.some((href) => href.startsWith('/docs/configuration')),
-        `${path} Setup links to configuration`,
+        `${path} setup section links to configuration`,
       ).toBe(true)
 
       for (const block of await page.locator('#nd-page pre').allInnerTexts()) {
