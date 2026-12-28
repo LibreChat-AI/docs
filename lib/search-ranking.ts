@@ -1,5 +1,5 @@
 import { getByID, search, type AnyOrama } from '@orama/orama'
-import { createContentHighlighter, type SortedResult } from 'fumadocs-core/search'
+import type { SortedResult } from 'fumadocs-core/search'
 
 /**
  * Page-level ranking for the static (advanced) Orama index.
@@ -150,13 +150,12 @@ export async function searchRanked(
     options,
   )
 
-  const highlighter = createContentHighlighter(query)
   const list: SortedResult[] = []
   for (const { page, fragments } of pages) {
     list.push({
       id: page.id,
       type: 'page',
-      content: highlighter.highlightMarkdown(page.content),
+      content: page.content,
       breadcrumbs: page.breadcrumbs,
       url: page.url,
     })
@@ -164,7 +163,7 @@ export async function searchRanked(
       list.push({
         id: doc.id.toString(),
         type: doc.type,
-        content: highlighter.highlightMarkdown(doc.content),
+        content: doc.content,
         breadcrumbs: doc.breadcrumbs,
         url: doc.url,
       })
