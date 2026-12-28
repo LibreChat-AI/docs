@@ -66,6 +66,20 @@ const REPLIES: ScriptedReply[] = [
     ],
   },
   {
+    match: /pull request 42/i,
+    title: 'Pull request 42',
+    toolCall: {
+      name: 'subscribe',
+      args: {
+        item: 'example-org/widgets#42',
+        instructions: 'Tell me what the reviewers want.',
+      },
+    },
+    answers: [
+      'I am now following **example-org/widgets#42** in this chat and will tell you what the reviewers want.',
+    ],
+  },
+  {
     match: /release checklist/i,
     title: 'Release checklist',
     toolCall: {
@@ -867,6 +881,22 @@ async function followed({ page, baseURL, shoot }: GuideContext): Promise<void> {
     { tool_options: { subscribe: { defer_loading: false } } },
   )
 
+  // Capture the chat follow approval card before approving (shows All event types, From, and effective For).
+  await page.setViewportSize(DESKTOP)
+  await page.goto(`${baseURL}/c/new?endpoint=agents&agent_id=${encodeURIComponent(follower)}`)
+  await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+  await page
+    .getByTestId('text-input')
+    .fill('Follow pull request 42 in example-org/widgets and tell me what the reviewers want.')
+  await page.getByTestId('text-input').press('Enter')
+  await page.getByTestId('approval-subscribe').waitFor({ timeout: 30_000 })
+  await settle(page, 1000)
+  await snapshot(page, 'chat-follow-approval')
+  await shoot('chat-follow-approval')
+  if (process.env.GUIDE_STEPS?.trim() === 'followApproval') {
+    return
+  }
+
   const followFromChat = async (prompt: string) => {
     await page.goto(`${baseURL}/c/new?endpoint=agents&agent_id=${encodeURIComponent(follower)}`)
     const input = page.getByTestId('text-input')
@@ -1071,6 +1101,13 @@ export default async function automations(ctx: GuideContext): Promise<void> {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
     await prepare(page)
     await menuAndRunStarted(ctx)
+    return
+  }
+  if (steps === 'followApproval') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await followed(ctx)
     return
   }
   const chosen = steps ? steps.split(',').map((name) => name.trim()) : names
