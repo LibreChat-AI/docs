@@ -470,6 +470,46 @@ export default async function files({ page, baseURL, mongoURI, shoot, startModel
       await captureEditArea(page, baseURL, shoot, fixtures.cove)
       return
     }
+    if (step === 'notices') {
+      await attach(page, 'From local computer', [fixtures.big])
+      const toast = page.getByText(/^File\(s\) over the 5 MB size limit/)
+      await toast.waitFor({ timeout: 15_000 })
+      await settle(page, 400)
+      await shoot('size-limit', { clip: toast.locator('xpath=ancestor::li[1]'), padding: 24 })
+      // Reload so the persistent size-limit notice is cleared before shooting the File library.
+      await page.reload()
+      await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+      await page.waitForTimeout(800)
+
+      await attach(page, 'Upload for file search', [fixtures.pdf])
+      await waitForUploads(page)
+      const library = await openLibrary(page)
+      await library.getByText('garden-handbook.pdf').first().waitFor({ timeout: 15_000 })
+      await library.getByRole('button', { name: 'Actions: garden-handbook.pdf' }).click()
+      const actionsMenu = page.getByRole('menu').last()
+      await actionsMenu.waitFor()
+      await actionsMenu.getByRole('menuitem', { name: 'Delete' }).click()
+      const confirm = page.getByRole('alertdialog')
+      await confirm.waitFor()
+      await confirm.getByRole('button', { name: 'Move to Trash' }).click()
+      await confirm.waitFor({ state: 'hidden' })
+      await page.waitForTimeout(800)
+
+      await library.getByRole('radio', { name: 'Trash' }).click()
+      await page.waitForTimeout(1200)
+      await library
+        .getByRole('button', { name: /^Actions: / })
+        .first()
+        .click()
+      const trashMenu = page.getByRole('menu').last()
+      await trashMenu.getByRole('menuitem', { name: 'Restore' }).waitFor()
+      await page.waitForTimeout(400)
+      await shoot('trash', { clip: [library, trashMenu], padding: 0 })
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+      await library.waitFor({ state: 'hidden' })
+      return
+    }
 
     // --- Empty library --------------------------------------------------------
     let library = await openLibrary(page)

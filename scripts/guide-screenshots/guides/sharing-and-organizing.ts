@@ -122,6 +122,32 @@ export default async function sharingAndOrganizing({
     SHARE_PERMS: '1',
   })
 
+  if (process.env.GUIDE_STEPS?.trim() === 'archive-undo') {
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    const row = page.getByRole('link', { name: /Plan a team offsite/ }).first()
+    await row.waitFor({ timeout: 15_000 })
+    await row.hover()
+    await page.waitForTimeout(250)
+    await row
+      .locator('xpath=..')
+      .getByRole('button', { name: 'Conversation menu options' })
+      .first()
+      .click()
+    await page.getByRole('menuitem', { name: 'Archive', exact: true }).click()
+    const notice = page
+      .locator('[data-toast=message]', { hasText: 'Conversation archived' })
+      .first()
+    await notice.waitFor({ timeout: 15_000 })
+    await page
+      .getByRole('button', { name: 'Undo', exact: true })
+      .first()
+      .waitFor({ timeout: 10_000 })
+    await settle(page, 400)
+    await shoot('archive-undo')
+    return
+  }
+
   if (process.env.GUIDE_STEPS?.trim() === 'content-filter') {
     const cfSeed = mongosh(mongoURI, SEED_SCRIPT, {
       GUIDE_EMAIL: DEMO_USER.email,

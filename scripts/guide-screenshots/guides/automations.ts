@@ -1150,6 +1150,27 @@ export default async function automations(ctx: GuideContext): Promise<void> {
   // because they create what it needs and `backgroundSignIn` leaves no account to reuse.
   const names = Object.keys(SECTIONS)
   const steps = process.env.GUIDE_STEPS?.trim()
+  if (steps === 'run-started-toast') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await prepare(page)
+    await createSchedule(page, {
+      name: 'Morning briefing',
+      agent_id: await createAgent(page, 'Briefing Assistant', 'Prepares concise briefings.'),
+      prompt: BRIEFING_PROMPT,
+      cadence: { frequency: 'weekdays', hour: 9, minute: 0 },
+    })
+    await openPanel(page, baseURL)
+    const menu = await openRowMenu(page, 'Morning briefing')
+    await menu.getByRole('menuitem', { name: 'Run now' }).click()
+    await page.getByText('Run started').first().waitFor()
+    await page.waitForTimeout(400)
+    await snapshot(page, 'run-started-toast')
+    await ctx.shoot('run-started-toast')
+    await waitForRun(page, 'Morning briefing', ['success'])
+    return
+  }
   if (steps === 'menu-and-run-started') {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
     await signUp(page, baseURL)
