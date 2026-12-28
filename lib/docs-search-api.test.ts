@@ -117,6 +117,39 @@ describe('searchDocsApi', () => {
     expect(matching).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a direct answer to a full question ahead of incidental references', async () => {
+    const answer = {
+      id: 'files',
+      page_id: 'features/files',
+      url: '/docs/features/files',
+      title: 'Uploaded Files',
+    }
+    const results = await searchDocsApi('where can I find uploaded files?', config, {
+      fetchImpl: async (_, init) =>
+        okResponse({
+          hits: JSON.parse(String(init?.body)).hybrid.semanticRatio ? [...hits, answer] : hits,
+        }),
+    })
+    expect(results[0].url).toBe(answer.url)
+  })
+
+  it('recovers a misspelled name absent from the hybrid answers to a question', async () => {
+    const results = await searchDocsApi('how do I install dockre?', config, {
+      fetchImpl: async (_, init) =>
+        okResponse({
+          hits: JSON.parse(String(init?.body)).hybrid.semanticRatio ? [hits[0]] : [hits[1]],
+        }),
+    })
+    expect(results[0].url).toBe('/docs/local/docker')
+  })
+
+  it('prefers a top configuration match for an environment key', async () => {
+    const results = await searchDocsApi('CREDS_KEY', config, {
+      fetchImpl: async () => okResponse({ hits: [hits[1], hits[0]] }),
+    })
+    expect(results[0].url).toBe('/docs/configuration/dotenv')
+  })
+
   it('rejects on HTTP errors and bodies without hits', async () => {
     await expect(
       searchDocsApi('x', config, { fetchImpl: async () => new Response('no', { status: 403 }) }),
