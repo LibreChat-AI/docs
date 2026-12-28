@@ -225,7 +225,7 @@ Set `GUIDE_STEPS` to one or more sections, such as `GUIDE_STEPS=chat,trouble`, t
 
 ## The `automations` target
 
-`pnpm guide-shots automations` shoots the [Automations](/docs/user_guides/automations) guide and the [Scheduled Chats](/docs/features/scheduled_chats) screens: creating, running, editing and deleting a schedule, a run's chat, the **Activity** page, a run that waits for an approval, one that went without an MCP server, a schedule that turned itself off, an event trigger on a webhook source with its **Tool access** and test dialogs, and **Background sign-in**. It uses the same server and model stand-in as the `chatting` guide, plus local stand-ins for everything else:
+`pnpm guide-shots automations` shoots the [Automations](/docs/user_guides/automations) guide, the [Event Triggers and Subscriptions](/docs/user_guides/event_triggers) guide, and the [Scheduled Chats](/docs/features/scheduled_chats) screens: creating, running, editing and deleting a schedule, a run's chat, the **Activity** page, a run that waits for an approval, one that went without an MCP server, a schedule that turned itself off, an event trigger on a webhook source with its **Tool access** and test dialogs, and **Background sign-in**. It uses the same server and model stand-in as the `chatting` guide, plus local stand-ins for everything else:
 
 1. Run `node scripts/guide-screenshots/fixtures/mcp/servers.mjs`, as for the `mcp` target.
 2. Run `node scripts/guide-screenshots/fixtures/automations/identity.mjs`, a local OpenID provider that signs in the demo person. Its header has the command that makes its certificate.
