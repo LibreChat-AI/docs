@@ -69,6 +69,38 @@ async function closeTopDialog(page: Page): Promise<void> {
 
 export default async function settings(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot } = ctx
+  if (process.env.GUIDE_STEPS?.trim() === 'delete-account-files') {
+    try {
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+      await signUp(page, baseURL)
+      mongosh(mongoURI, SEED_SCRIPT, {
+        GUIDE_EMAIL: DEMO_USER.email,
+        ACTION: 'seed',
+        ROLE: 'USER',
+      })
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'lock-demo-files' })
+      await page.reload()
+      await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+      await openSettings(page, 'Account')
+      const panel = settingsPanel(page)
+      await panel.getByRole('button', { name: 'Delete account' }).click()
+      const dialog = topDialog(page)
+      const emailInput = dialog.locator('#email-confirm-input')
+      await emailInput.waitFor({ timeout: 15_000 })
+      await emailInput.fill(DEMO_USER.email)
+      await dialog.getByRole('button', { name: /Permanently delete my account/i }).click()
+      const alert = dialog.getByRole('alert')
+      await alert.waitFor({ timeout: 15_000 })
+      await alert.getByText(/quarterly-report\.pdf/).waitFor({ timeout: 10_000 })
+      await alert.getByText(/budget-2026\.csv/).waitFor({ timeout: 10_000 })
+      await settle(page)
+      await shoot('account-delete-files', { clip: dialog, padding: 0 })
+    } finally {
+      // Always clean up the throwaway demo account and its seeded file records.
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    }
+    return
+  }
   if (process.env.GUIDE_STEPS?.trim() === 'two-factor') {
     try {
       mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
