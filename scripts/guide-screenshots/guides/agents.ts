@@ -16,14 +16,72 @@ import sharp from 'sharp'
 import { DEMO_USER, mongosh } from '../lib'
 import type { ScriptedReply } from '../lib'
 import type { GuideContext } from './types'
-import { SEED_SCRIPT, blurActive } from './account'
+import { SEED_SCRIPT, blurActive, openSettings } from './account'
 import { signUp, waitForReply } from './chatting'
 import { simplePdf, startRagStandIn } from './files'
 
 const TRIP_PROMPT = 'Plan a 3-day trip to Lisbon and save it to my trip notes.'
 const TOOL_NOTES_PROMPT = 'Check my Lisbon trip weather, saved bookings, and calendar.'
+const ASK_SINGLE_PROMPT = 'Deploy the updated pricing page.'
+const ASK_MULTI_PROMPT = 'Prepare the next release rollout.'
 
 const REPLIES: ScriptedReply[] = [
+  {
+    match: /updated pricing page/i,
+    title: 'Deploy pricing page',
+    toolCall: {
+      name: 'ask_user_question',
+      args: {
+        questions: [
+          {
+            id: 'environment',
+            question: 'Which environment should I deploy to?',
+            description: 'Staging uses demo data.\nProduction is live for all customers.',
+            options: [
+              { label: 'Staging', value: 'staging' },
+              { label: 'Preview', value: 'preview' },
+              { label: 'Production', value: 'production' },
+            ],
+          },
+        ],
+      },
+    },
+    answers: ['Deploying the updated pricing page now.'],
+  },
+  {
+    match: /next release rollout/i,
+    title: 'Release rollout plan',
+    toolCall: {
+      name: 'ask_user_question',
+      args: {
+        questions: [
+          {
+            id: 'notes',
+            question: 'What should I include in the release notes?',
+            description:
+              'List the highlights or paste a short summary.\nPress Shift+Enter for a new line.',
+          },
+          {
+            id: 'region',
+            question: 'Which region should roll out first?',
+            options: [
+              { label: 'Europe', value: 'europe' },
+              { label: 'Americas', value: 'americas' },
+            ],
+          },
+          {
+            id: 'window',
+            question: 'When should I notify the team?',
+            options: [
+              { label: 'Before rollout', value: 'before' },
+              { label: 'After checks pass', value: 'after' },
+            ],
+          },
+        ],
+      },
+    },
+    answers: ['Rollout checklist prepared.'],
+  },
   {
     match: /Lisbon trip weather/i,
     title: 'Lisbon trip check',
@@ -268,6 +326,211 @@ async function toolCallNoResult({ page, baseURL, shoot }: GuideContext): Promise
   await shoot('tool-call-no-result')
 }
 
+async function askUserQuestions({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  const token = await apiToken(page)
+  const agentId = await page.evaluate(async (authToken) => {
+    const res = await fetch('/api/agents', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Release Assistant',
+        description: 'Asks clarifying questions before running a release',
+        provider: 'openAI',
+        model: 'gpt-4o',
+        instructions: 'Ask the user for details before deploying.',
+        tools: ['ask_user_question'],
+      }),
+    })
+    if (!res.ok) {
+      throw new Error(`Creating Release Assistant failed: ${res.status} ${await res.text()}`)
+    }
+    return ((await res.json()) as { id: string }).id
+  }, token)
+
+  // Single question with several choices (and line breaks in the description).
+  await page.goto(`${baseURL}/c/new?endpoint=agents&agent_id=${encodeURIComponent(agentId)}`)
+  const input = page.getByTestId('text-input')
+  await input.waitFor({ timeout: 30_000 })
+  await input.fill(ASK_SINGLE_PROMPT)
+  await input.press('Enter')
+  await page.getByText('Which environment should I deploy to?').waitFor({ timeout: 30_000 })
+  await page.getByRole('button', { name: /Staging/ }).waitFor({ timeout: 15_000 })
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'ask-user-single')
+  await shoot('ask-user-single')
+
+  // Multiple questions with navigation and the two-line text box.
+  await page.goto(`${baseURL}/c/new?endpoint=agents&agent_id=${encodeURIComponent(agentId)}`)
+  await input.waitFor({ timeout: 30_000 })
+  await input.fill(ASK_MULTI_PROMPT)
+  await input.press('Enter')
+  await page.getByText('What should I include in the release notes?').waitFor({ timeout: 30_000 })
+  const answerBox = page.getByRole('textbox', {
+    name: /^What should I include in the release notes\?/,
+  })
+  await answerBox.waitFor({ timeout: 15_000 })
+  await answerBox.click()
+  await page.keyboard.type('Add dark mode toggle for reports')
+  await page.keyboard.press('Shift+Enter')
+  await page.keyboard.type('Fix CSV export column headers')
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'ask-user-multi')
+  await shoot('ask-user-multi')
+}
+
+async function agentSecrets({ page, baseURL, mongoURI, shoot }: GuideContext): Promise<void> {
+  const outputDir = 'public/images/features/agent_secrets'
+  const token = await apiToken(page)
+  const agentId = await page.evaluate(async (authToken) => {
+    const res = await fetch('/api/agents', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Release Helper',
+        description: 'Checks package registries and gathers release notes',
+        provider: 'openAI',
+        model: 'gpt-4o',
+        instructions: 'Check package status and search release docs when asked.',
+        tools: ['execute_code', 'tavily_search_results_json', 'sys__all__sys_mcp_city_weather'],
+      }),
+    })
+    if (!res.ok) {
+      throw new Error(`Creating Release Helper failed: ${res.status} ${await res.text()}`)
+    }
+    return ((await res.json()) as { id: string }).id
+  }, token)
+
+  // Save a second secret for Tavily Search through the API so the Secrets page shows two secrets.
+  await page.evaluate(
+    async ({ authToken, id }) => {
+      const res = await fetch(`/api/agents/${encodeURIComponent(id)}/secrets`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'TAVILY_API_KEY',
+          value: 'demo-value-not-real-tavily',
+          hosts: [],
+          uses: {
+            coding: false,
+            fields: [{ tool: 'tavily_search_results_json', field: 'TAVILY_API_KEY' }],
+          },
+        }),
+      })
+      if (!res.ok) {
+        throw new Error(`Creating TAVILY_API_KEY failed: ${res.status} ${await res.text()}`)
+      }
+    },
+    { authToken: token, id: agentId },
+  )
+
+  // Open the agent on its full workspace page and navigate into Secrets.
+  await page.evaluate(() =>
+    localStorage.setItem('sidebarPresentation', JSON.stringify('workspace')),
+  )
+  await page.goto(`${baseURL}/workspace/agents?agent=${encodeURIComponent(agentId)}`)
+  const secretsBtn = page.getByRole('button', { name: /^Secrets/ })
+  await secretsBtn.waitFor({ timeout: 30_000 })
+  await secretsBtn.scrollIntoViewIfNeeded()
+  await secretsBtn.click()
+  await page.getByRole('heading', { name: 'Secrets', exact: true }).waitFor({ timeout: 20_000 })
+  await page.getByText('TAVILY_API_KEY').first().waitFor({ timeout: 15_000 })
+
+  // Shoot the Add secret dialog filled with demo data before saving REGISTRY_TOKEN.
+  // Use a taller viewport so the dialog renders without internal clipping.
+  await page.setViewportSize({ width: 1280, height: 1100 })
+  await page.getByRole('button', { name: 'Add secret', exact: true }).click()
+  const addDialog = page.locator('[role="dialog"][data-state="open"]').last()
+  await addDialog.waitFor()
+  await addDialog.getByLabel('Name').fill('REGISTRY_TOKEN')
+  await addDialog.getByLabel('Value').fill('demo-value-not-real')
+  const hostInput = addDialog.getByPlaceholder('api.example.com')
+  await hostInput.fill('registry.example.com')
+  await hostInput.press('Enter')
+  await addDialog.getByText('registry.example.com', { exact: true }).first().waitFor()
+  await addDialog
+    .getByLabel('Note (optional)')
+    .fill('Read-only token for packages in registry.example.com.')
+  await blurActive(page)
+  await settle(page, 500)
+  await snapshot(page, 'add-secret-dialog')
+  await shoot('add-secret-dialog', { clip: addDialog, padding: 0, outputDir })
+
+  // Save REGISTRY_TOKEN, expand it to show Who may use it alongside TAVILY_API_KEY, and shoot.
+  await addDialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await addDialog.waitFor({ state: 'hidden', timeout: 15_000 })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.getByText('REGISTRY_TOKEN').first().waitFor({ timeout: 15_000 })
+  await page.getByRole('button', { name: 'Who may use REGISTRY_TOKEN' }).click()
+  await page.getByRole('heading', { name: 'Who may use it', exact: true }).waitFor()
+  await page.getByText('City Weather').first().waitFor({ timeout: 10_000 })
+  await page.getByText('Tavily Search').first().waitFor({ timeout: 10_000 })
+  // Wait for the save toast to clear before capturing.
+  await page.waitForTimeout(5000)
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'secrets-page')
+  await shoot('secrets-page', { outputDir })
+
+  // Reset workspace presentation back to default panel mode for chat shots.
+  await page.evaluate(() => localStorage.removeItem('sidebarPresentation'))
+
+  // Hand Release Helper to Sam Rivera and seed one attached-workspace command output so the chat
+  // shows the real Your own value is needed card from GET /api/agents/secrets/mine/:id.
+  const seeded = mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'own-secret-needed',
+    AGENT_ID: agentId,
+    AGENT_NAME: 'Release Helper',
+  })
+  const conversationId = /OWN_SECRET_CONVERSATION=(\S+)/.exec(seeded)?.[1]
+  if (!conversationId) {
+    throw new Error(`Expected OWN_SECRET_CONVERSATION in seed output, got: ${seeded}`)
+  }
+  await page.goto(`${baseURL}/c/${conversationId}`)
+  const neededCard = page.getByRole('group', { name: 'Your own value is needed' })
+  await neededCard.waitFor({ timeout: 30_000 })
+  await neededCard.getByRole('button', { name: 'Add my value', exact: true }).waitFor()
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'own-value-needed')
+  await shoot('own-value-needed', { outputDir })
+
+  // Save Alex Demo's own value through the real dialog, then open Settings > Data controls >
+  // Code execution > My values for agents and shoot the list dialog.
+  await neededCard.getByRole('button', { name: 'Add my value', exact: true }).click()
+  const ownDialog = page.locator('[role="dialog"][data-state="open"]').last()
+  await ownDialog.waitFor()
+  await ownDialog.locator('input').first().fill('demo-value-not-real')
+  await ownDialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await ownDialog.waitFor({ state: 'hidden', timeout: 15_000 })
+  await page.waitForTimeout(5000)
+
+  await openSettings(page, 'Data controls')
+  const manageOwn = page.getByRole('button', { name: 'My values for agents', exact: true })
+  await manageOwn.waitFor({ timeout: 15_000 })
+  await manageOwn.click()
+  const ownListDialog = page.locator('[role="dialog"][data-state="open"]').last()
+  await ownListDialog.getByText('REGISTRY_TOKEN').waitFor({ timeout: 15_000 })
+  await blurActive(page)
+  await settle(page, 600)
+  await snapshot(page, 'my-values-settings')
+  await shoot('my-values-settings', { clip: ownListDialog, padding: 0, outputDir })
+}
+
 async function agentChatStart({ page, shoot }: GuideContext): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'guide-agents-start-'))
   const avatar = join(dir, 'trip-planner.png')
@@ -328,12 +591,36 @@ async function agentChatStart({ page, shoot }: GuideContext): Promise<void> {
 export default async function agents(ctx: GuideContext) {
   const { page, baseURL, mongoURI, shoot, startModel } = ctx
   const defaultSteps = ['builder', 'tool-rating']
-  const allSteps = [...defaultSteps, 'tool-notes', 'agent-chat']
+  const allSteps = [...defaultSteps, 'tool-notes', 'agent-chat', 'ask-user', 'agent-secrets']
   const requested = process.env.GUIDE_STEPS?.trim()
   const steps = requested ? requested.split(',').map((s) => s.trim()) : defaultSteps
   const unknown = steps.filter((s) => !allSteps.includes(s))
   if (unknown.length > 0) {
     throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
+  }
+  if (steps.length === 1 && steps[0] === 'ask-user') {
+    await startModel(REPLIES)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await askUserQuestions(ctx)
+    return
+  }
+  if (steps.length === 1 && steps[0] === 'agent-secrets') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, {
+      GUIDE_EMAIL: DEMO_USER.email,
+      ACTION: 'seed',
+      ROLE: 'USER',
+      SHARE_PERMS: '1',
+    })
+    await page.reload()
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await agentSecrets(ctx)
+    return
   }
   if (steps.length === 1 && steps[0] === 'tool-rating') {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
