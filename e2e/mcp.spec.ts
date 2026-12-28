@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext } from '@playwright/test'
+import { expect, test, type APIRequestContext } from './fixtures'
 
 const MCP_PROTOCOL_VERSION = '2026-07-28'
 const baseHeaders = {

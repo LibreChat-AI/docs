@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
 const GUIDE = '/docs/features/pull_requests'
 const AGENTS = '/docs/configuration/librechat_yaml/object_structure/agents'

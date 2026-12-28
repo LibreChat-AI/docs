@@ -25,8 +25,22 @@ const EVENT_PROMPT = 'Add a design review to my calendar for Friday at 13:00.'
 const AGENDA_PROMPT = 'What is on my calendar on Friday?'
 
 const TRAVEL_PROMPT = 'What does the handbook say about travel costs?'
+const DELIVERY_FORM_PROMPT = 'Schedule delivery for order #4821.'
+const DELIVERY_LINK_PROMPT = 'Confirm my delivery address for order #4821.'
 
 const REPLIES: ScriptedReply[] = [
+  {
+    match: /schedule delivery/i,
+    title: 'Delivery window for order #4821',
+    toolCall: { name: 'schedule_delivery', args: { orderId: '4821' } },
+    answers: ['Done. Your delivery window for order #4821 is booked.'],
+  },
+  {
+    match: /confirm my delivery address/i,
+    title: 'Confirm address for order #4821',
+    toolCall: { name: 'confirm_pickup', args: { orderId: '4821' } },
+    answers: ['Your delivery address for order #4821 is confirmed.'],
+  },
   {
     match: /travel costs/i,
     title: 'Travel costs',
@@ -483,6 +497,58 @@ async function signInPages({ page, baseURL, shoot }: GuideContext) {
   }
 }
 
+/** Form and link question cards asked by a protocol: auto MCP server during a tool call. */
+async function questions({ page, baseURL, shoot }: GuideContext) {
+  await page.setViewportSize(DESKTOP)
+  const closeSidebar = page.getByRole('button', { name: 'Close sidebar' })
+
+  // 1. Form card under the tool call, with demo values filled in before sending.
+  await newChat(page, baseURL, 'parcel_post')
+  if (await closeSidebar.isVisible().catch(() => false)) {
+    await closeSidebar.click()
+    await page.waitForTimeout(400)
+  }
+  await send(page, DELIVERY_FORM_PROMPT)
+  const formCard = page.getByTestId('tool-input').last()
+  await formCard.waitFor({ timeout: 60_000 })
+  await formCard.getByText('Parcel Post is asking', { exact: true }).waitFor({ timeout: 10_000 })
+  await formCard.locator('input[type="date"]').fill('2026-04-16')
+  const combo = formCard.getByRole('combobox').first()
+  await combo.click()
+  await page.getByRole('option', { name: 'Morning (09:00-12:00)' }).click()
+  await settle(page, 400)
+  await snapshot(page, 'tool-question-form')
+  await shoot('tool-question-form', {
+    clip: [page.locator('main').getByText(DELIVERY_FORM_PROMPT, { exact: true }).first(), formCard],
+    padding: 24,
+  })
+  // Decline cleanly so no run stays paused before the next chat.
+  await formCard.getByRole('button', { name: 'Decline' }).click()
+  await waitForReply(page)
+
+  // 2. Link card under the tool call showing the full example.com address and Open page button.
+  await newChat(page, baseURL, 'parcel_post')
+  if (await closeSidebar.isVisible().catch(() => false)) {
+    await closeSidebar.click()
+    await page.waitForTimeout(400)
+  }
+  await send(page, DELIVERY_LINK_PROMPT)
+  const linkCard = page.getByTestId('tool-input').last()
+  await linkCard.waitFor({ timeout: 60_000 })
+  await linkCard.getByText('Parcel Post is asking', { exact: true }).waitFor({ timeout: 10_000 })
+  await linkCard
+    .getByText('https://delivery.example.com/orders/4821/confirm', { exact: true })
+    .waitFor({ timeout: 10_000 })
+  await settle(page, 400)
+  await snapshot(page, 'tool-question-link')
+  await shoot('tool-question-link', {
+    clip: [page.locator('main').getByText(DELIVERY_LINK_PROMPT, { exact: true }).first(), linkCard],
+    padding: 24,
+  })
+  await linkCard.getByRole('button', { name: 'Decline' }).click()
+  await waitForReply(page)
+}
+
 const SECTIONS: Record<string, (ctx: GuideContext) => Promise<void>> = {
   finding,
   connecting,
@@ -492,14 +558,40 @@ const SECTIONS: Record<string, (ctx: GuideContext) => Promise<void>> = {
   managing,
   changing,
   signInPages,
+  questions,
 }
 
 export default async function mcp(ctx: GuideContext) {
   const { page, baseURL, mongoURI, startModel } = ctx
-  await control({ down: 'inventory' })
   await startModel(REPLIES)
   // `GUIDE_STEPS=connecting` repeats one section with the account of an earlier full run.
   const only = process.env.GUIDE_STEPS?.trim()
+  if (only === 'notices') {
+    const wanted = new Set(['credentials-refused', 'signed-in', 'server-unreachable'])
+    const filteredCtx: GuideContext = {
+      ...ctx,
+      shoot: async (name, options) => {
+        if (wanted.has(name)) {
+          await ctx.shoot(name, options)
+        }
+      },
+    }
+    await control({ down: 'inventory' })
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await connecting(filteredCtx)
+    await unreachable(filteredCtx)
+    return
+  }
+  if (only === 'questions') {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
+    await questions(ctx)
+    return
+  }
+  await control({ down: 'inventory' })
   if (only) {
     await signIn(page, baseURL)
     await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
@@ -510,6 +602,7 @@ export default async function mcp(ctx: GuideContext) {
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
   }
   for (const [name, section] of Object.entries(SECTIONS)) {
+    if (name === 'questions' && !only) continue
     if (!only || only.split(',').includes(name)) await section(ctx)
   }
 }

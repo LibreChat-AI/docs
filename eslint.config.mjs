@@ -153,6 +153,23 @@ export default tseslint.config(
       '@typescript-eslint/no-unused-vars': 'warn',
     },
   },
+  {
+    files: ['e2e/**/*.spec.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@playwright/test',
+              message:
+                "Import test, expect, and Playwright types from './fixtures' so external hosts stay blocked.",
+            },
+          ],
+        },
+      ],
+    },
+  },
 
   // ── 10. Declaration files ──────────────────────────────────────────
   {

@@ -11,8 +11,10 @@
  * connection, in the shapes LibreChat's own tests use.
  */
 import type { Page, Route } from 'playwright'
+import { DEMO_USER, mongosh } from '../lib'
 import type { GuideContext } from './types'
 import {
+  SEED_SCRIPT,
   blurActive,
   freshDemoAccount,
   openSettings,
@@ -237,6 +239,17 @@ const backedConnection = {
   hooks: [{ target: 'example-org/website', events: ['pull_request', 'push'], status: 'active' }],
 }
 
+/** An organization GitHub App installation so the dialog shows Organizations and chat follow status. */
+const demoOrgConnection = {
+  id: 'demo-connection-org-1',
+  provider: 'github',
+  kind: 'github_app',
+  installation: '4400',
+  account: { id: '9001', name: 'acme-robotics', type: 'Organization' },
+  status: 'active',
+  createdBy: 'demo-user',
+}
+
 async function settle(page: Page): Promise<void> {
   await blurActive(page)
   await page.mouse.move(1, 1)
@@ -262,30 +275,59 @@ async function publicOrigin(page: Page): Promise<void> {
 /** Demo answers for the reads that need a real Slack app; `links` turns personal links on. */
 async function routeDemoData(
   page: Page,
-  state: { links: boolean; pulls: boolean; github: boolean; agentId?: string },
+  state: {
+    links: boolean
+    pulls: boolean
+    github: false | 'single' | 'multi'
+    githubOrg?: boolean
+    githubEnabled?: boolean
+    githubCleanupFailed?: boolean
+    agentId?: string
+  },
 ) {
   await page.route(/\/api\/integrations(\?.*)?$/, (route: Route) => {
     if (route.request().method() !== 'GET') return route.fallback()
+    const accounts =
+      state.github === 'single'
+        ? [githubAccounts[0]]
+        : state.github === 'multi'
+          ? githubAccounts
+          : []
+    const providers =
+      state.githubEnabled === false
+        ? []
+        : [
+            {
+              ...githubProvider,
+              features: state.pulls ? githubProvider.features : ['events'],
+            },
+          ]
     return route.fulfill({
       json: {
-        providers: [
-          {
-            ...githubProvider,
-            features: state.pulls ? githubProvider.features : ['events'],
-          },
-        ],
-        accounts: state.github ? githubAccounts : [],
+        providers,
+        accounts,
+        ...(state.githubCleanupFailed ? { cleanupFailed: true } : {}),
       },
     })
   })
 
   await page.route(/\/api\/agents\/events\/setup\/connections(\?.*)?$/, async (route: Route) => {
-    if (route.request().method() !== 'GET' || !state.github) return route.fallback()
+    if (route.request().method() !== 'GET') return route.fallback()
+    if (state.githubEnabled === false) {
+      return route.fulfill({ json: { connections: [], tokens: false, setups: [] } })
+    }
+    if (!state.github && !state.githubOrg) {
+      return route.fallback()
+    }
     const response = await route.fetch()
     const json = (await response.json()) as { connections?: unknown[] }
+    const added = [
+      ...(state.github === 'multi' ? [backedConnection] : []),
+      ...(state.githubOrg ? [demoOrgConnection] : []),
+    ]
     return route.fulfill({
       response,
-      json: { ...json, connections: [...(json.connections ?? []), backedConnection] },
+      json: { ...json, connections: [...(json.connections ?? []), ...added] },
     })
   })
   await page.route(`**/api/agents/events/setup/connections/${backedConnection.id}/usage`, (route) =>
@@ -477,26 +519,121 @@ async function closeDialog(page: Page) {
 
 export default async function integrations(ctx: GuideContext) {
   const { page, shoot } = ctx
-  const onlyStep = process.env.GUIDE_STEPS?.trim()
-  const state = { links: false, pulls: false, github: false }
+  const rawSteps = (process.env.GUIDE_STEPS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const wantStep = (name: string) => rawSteps.length === 0 || rawSteps.includes(name)
+  const state: {
+    links: boolean
+    pulls: boolean
+    github: false | 'single' | 'multi'
+    githubOrg: boolean
+    githubEnabled: boolean
+    githubCleanupFailed: boolean
+  } = {
+    links: false,
+    pulls: false,
+    github: false,
+    githubOrg: false,
+    githubEnabled: true,
+    githubCleanupFailed: false,
+  }
   await routeDemoData(page, state)
   await freshDemoAccount(ctx)
+  mongosh(ctx.mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'set-role',
+    ROLE: 'ADMIN',
+  })
   await page.setViewportSize({ width: 1280, height: 1100 })
 
-  if (onlyStep === 'linked-slack') {
-    state.links = true
+  const shootGithubWindow = async () => {
+    // Cleanup warning after a disconnect whose GitHub cleanup could not be confirmed.
+    state.githubEnabled = true
+    state.pulls = true
+    state.github = false
+    state.githubOrg = true
+    state.githubCleanupFailed = true
     await page.reload()
     await openSettings(page, 'Integrations')
-    await page.waitForTimeout(2500)
-    await settingsPanel(page)
-      .getByRole('button', { name: /Slack/ })
-      .filter({ hasText: /Manage|View/ })
-      .first()
-      .click()
-    await topDialog(page).getByRole('heading', { name: 'Slack connections' }).waitFor()
-    await page.waitForTimeout(1000)
+    await page.waitForTimeout(2000)
+    await openRow(page, 'integration-github')
+    await topDialog(page)
+      .getByText(/Cleanup after a disconnect could not be confirmed/)
+      .waitFor()
+    await topDialog(page).getByText('acme-robotics').waitFor()
     await settle(page)
-    await shoot('integrations-slack-connections', { clip: topDialog(page), padding: 0 })
+    await shoot('integrations-github-cleanup-notice', { clip: topDialog(page), padding: 0 })
+    await closeDialog(page)
+
+    // Stored GitHub sign-in when this server no longer uses it.
+    state.githubEnabled = false
+    state.pulls = false
+    state.github = 'single'
+    state.githubOrg = false
+    state.githubCleanupFailed = false
+    await page.reload()
+    await openSettings(page, 'Integrations')
+    await page.waitForTimeout(2000)
+    await openRow(page, 'integration-github')
+    await topDialog(page).getByText('Not in use on this server', { exact: true }).waitFor()
+    await topDialog(page).getByText('alex-demo', { exact: true }).waitFor()
+    await settle(page)
+    await shoot('integrations-github-not-in-use', { clip: topDialog(page), padding: 0 })
+    await closeDialog(page)
+
+    state.githubEnabled = true
+  }
+
+  if (rawSteps.length > 0) {
+    if (wantStep('github')) {
+      state.githubEnabled = true
+      state.pulls = true
+      state.github = 'single'
+      state.githubOrg = true
+      state.githubCleanupFailed = false
+      await page.reload()
+      await openSettings(page, 'Integrations')
+      await page.waitForTimeout(2000)
+      await openRow(page, 'integration-github')
+      await topDialog(page).getByText('acme-robotics').waitFor()
+      await settle(page)
+      await shoot('integrations-github', { clip: topDialog(page), padding: 0 })
+      await closeDialog(page)
+
+      state.github = 'multi'
+      await page.reload()
+      await openSettings(page, 'Integrations')
+      await page.waitForTimeout(2000)
+      await openRow(page, 'integration-github')
+      await topDialog(page)
+        .getByText(/example-org-bot/)
+        .waitFor()
+      await settle(page)
+      await shoot('integrations-github-accounts', { clip: topDialog(page), padding: 0 })
+      await closeDialog(page)
+    }
+
+    if (wantStep('github-window')) {
+      await shootGithubWindow()
+    }
+
+    if (wantStep('linked-slack')) {
+      state.links = true
+      await page.reload()
+      await openSettings(page, 'Integrations')
+      await page.waitForTimeout(2500)
+      await settingsPanel(page)
+        .getByRole('button', { name: /Slack/ })
+        .filter({ hasText: /Manage|View/ })
+        .first()
+        .click()
+      await topDialog(page).getByRole('heading', { name: 'Slack connections' }).waitFor()
+      await page.waitForTimeout(1000)
+      await settle(page)
+      await shoot('integrations-slack-connections', { clip: topDialog(page), padding: 0 })
+    }
     return
   }
 
@@ -516,26 +653,33 @@ export default async function integrations(ctx: GuideContext) {
   await shoot('integrations-gitlab', { clip: topDialog(page), padding: 0 })
   await closeDialog(page)
 
-  // GitHub sign-in for pull requests and events, before any account is added.
+  // GitHub sign-in for pull requests and events, with one connected account and one organization.
   state.pulls = true
+  state.github = 'single'
+  state.githubOrg = true
   await page.reload()
   await openSettings(page, 'Integrations')
   await page.waitForTimeout(2500)
   await openRow(page, 'integration-github')
+  await topDialog(page).getByText('acme-robotics').waitFor()
   await settle(page)
   await shoot('integrations-github', { clip: topDialog(page), padding: 0 })
   await closeDialog(page)
 
   // GitHub accounts: one backing an event connection, one to choose, one to reconnect.
-  state.github = true
+  state.github = 'multi'
   await page.reload()
   await openSettings(page, 'Integrations')
   await page.waitForTimeout(2500)
   await openRow(page, 'integration-github')
-  await topDialog(page).getByText('@example-org-bot').waitFor()
+  await topDialog(page)
+    .getByText(/example-org-bot/)
+    .waitFor()
   await settle(page)
   await shoot('integrations-github-accounts', { clip: topDialog(page), padding: 0 })
-  await topDialog(page).getByRole('button', { name: 'Disconnect @alex-demo', exact: true }).click()
+  await topDialog(page)
+    .getByRole('button', { name: /Disconnect.*alex-demo/ })
+    .click()
   const confirm = page.getByRole('alertdialog')
   await confirm.getByText('Event subscriptions that stop').waitFor()
   await settle(page)
@@ -543,6 +687,15 @@ export default async function integrations(ctx: GuideContext) {
   await confirm.getByRole('button', { name: 'Cancel', exact: true }).click()
   await page.waitForTimeout(600)
   await closeDialog(page)
+
+  await shootGithubWindow()
+  // Restore GitHub state before continuing to the remaining sections.
+  state.github = 'multi'
+  state.pulls = true
+  state.githubOrg = true
+  await page.reload()
+  await openSettings(page, 'Integrations')
+  await page.waitForTimeout(2000)
 
   // Slack workspaces: unified Manage Slack dialog (list, workspace, channel picker, edit app, add).
   const panel = settingsPanel(page)

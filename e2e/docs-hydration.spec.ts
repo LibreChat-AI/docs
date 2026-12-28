@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
 const hydrationError =
   /(?:Minified React error #418|Hydration failed|hydration mismatch|server rendered HTML didn't match|text content does not match server-rendered HTML)/i

@@ -5,11 +5,20 @@
  *   pnpm tsx scripts/search-eval.ts https://www.librechat.ai/api/search/en
  *   pnpm tsx scripts/search-eval.ts .next/server/app/api/search/en.body
  *
- * Each case lists the pages that must appear in the top 3 results (any one of
+ *   pnpm tsx scripts/search-eval.ts --local tune 7700
+ *   pnpm tsx scripts/search-eval.ts --local judge 7700
+ *
+ * Local Meilisearch mode measures the hosted client with an unauthenticated
+ * loopback snapshot. Tune reports individual ranks. Judge prints aggregates
+ * only and should be run after deciding on the candidate.
+ *
+ * In static mode, each case lists the pages that must appear in the top 3 results (any one of
  * them passes). Exits 1 when a case fails, so it can gate ranking changes.
  */
 import { readFile } from 'node:fs/promises'
 import { create, load } from '@orama/orama'
+import { unpackSearchIndex, type PackedSearchIndex } from '../lib/search-index'
+import { searchDocsApi } from '../lib/docs-search-api'
 import { searchRanked } from '../lib/search-ranking'
 
 const TOP_N = 3
@@ -54,17 +63,66 @@ async function readIndex(source: string): Promise<unknown> {
   return JSON.parse(await readFile(source, 'utf8'))
 }
 
+type QueryCase = { group: string; query: string; expect: string[] }
+
+async function evaluateHosted(split: string, port = '7700') {
+  if (!['tune', 'judge'].includes(split) || !/^\d{1,5}$/.test(port)) {
+    throw new Error('usage: tsx scripts/search-eval.ts --local <tune|judge> [port]')
+  }
+  const cases: QueryCase[] = JSON.parse(
+    await readFile(new URL(`./search-${split}.json`, import.meta.url), 'utf8'),
+  )
+  const config = { url: `http://127.0.0.1:${port}`, key: '' }
+  const scores = new Map<string, { rank: number; ms: number }[]>()
+  for (const { group, query, expect } of cases) {
+    const start = performance.now()
+    const results = await searchDocsApi(query, config, {
+      fetchImpl: async (url, init) => {
+        const response = await fetch(url, {
+          ...init,
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+        })
+        if (!response.ok) throw new Error(`local search failed: ${response.status}`)
+        return response
+      },
+    })
+    const ms = performance.now() - start
+    const pages = results.filter((r) => r.type === 'page').map((r) => r.url.split('#')[0])
+    const rank = pages.findIndex((url) => expect.includes(url)) + 1
+    if (split === 'tune') console.log(rank, query, pages.slice(0, 3).join(' '))
+    for (const key of [group, 'all']) {
+      const rows = scores.get(key) ?? []
+      rows.push({ rank, ms })
+      scores.set(key, rows)
+    }
+  }
+
+  console.log('| Group | n | First | Top 3 | MRR | Median ms |')
+  console.log('| --- | ---: | ---: | ---: | ---: | ---: |')
+  for (const [group, rows] of scores) {
+    const n = rows.length
+    const times = rows.map((r) => r.ms).sort((a, b) => a - b)
+    const median = (times[Math.floor((n - 1) / 2)] + times[Math.floor(n / 2)]) / 2
+    const hits = (k: number) => rows.filter(({ rank }) => rank > 0 && rank <= k).length
+    const mrr = rows.reduce((sum, { rank }) => sum + (rank ? 1 / rank : 0), 0) / n
+    console.log(
+      `| ${group} | ${n} | ${hits(1)} | ${hits(3)} | ${mrr.toFixed(3)} | ${median.toFixed(1)} |`,
+    )
+  }
+}
+
 async function main() {
+  if (process.argv[2] === '--local') return evaluateHosted(process.argv[3], process.argv[4])
   const source = process.argv[2]
   if (!source) {
     console.error('usage: tsx scripts/search-eval.ts <index url or file>')
     process.exit(2)
   }
 
-  const exported = (await readIndex(source)) as { type: string; data: Record<string, unknown> }
-  const raw = exported.type === 'i18n' ? exported.data.en : exported
+  const exported = (await readIndex(source)) as { data: { en: PackedSearchIndex } }
   const db = create({ schema: { _: 'string' }, language: 'english' })
-  load(db, raw as Parameters<typeof load>[1])
+  load(db, unpackSearchIndex(exported.data.en) as Parameters<typeof load>[1])
 
   let failed = 0
   for (const { query, expect } of CASES) {

@@ -127,6 +127,7 @@ async function main() {
     viewport: DESKTOP,
     deviceScaleFactor: DEVICE_SCALE_FACTOR,
     colorScheme: 'light',
+    reducedMotion: 'reduce',
     locale: 'en-US',
     timezoneId: 'UTC',
     acceptDownloads: true,

@@ -7,7 +7,9 @@ description: 'Reference for the marketplace block in librechat.yaml: turn on Mar
 
 ## Overview
 
-The top-level `marketplace` object enables and configures [Marketplace v2](/docs/features/marketplace) for Prompts, Skills, MCP servers, and Agents. It is off by default (`enabled: false`): while it is off, every `/api/marketplace/*` route answers `404`, background marketplace sweeps do not run, and `/workspace/marketplace` serves the legacy Agent Marketplace.
+The top-level `marketplace` object enables and configures [Marketplace v2](/docs/features/marketplace) for Prompts, Skills, MCP servers, and Agents. It is off by default (`enabled: false`): while it is off, every `/api/marketplace/*` route answers `404`, background marketplace sweeps do not run, and `/workspace/marketplace` serves the legacy [Agent Marketplace](/docs/user_guides/marketplace#agent-marketplace).
+
+Every published version is projected through a strict field allowlist, checked against tenant content filters, and scanned for secrets before anything is stored. Installed copies are built from an approved immutable snapshot rather than pointing at the author's live resource.
 
 <Callout type="info" title="Scope and validation">
   `marketplace` is a tenant base-configuration section. Role, group, and user configuration profiles in the [Admin Panel](/docs/features/admin_panel) cannot override or tombstone it. `marketplace.enabled` is YAML-only: no database config profile, including the Base profile, can change or remove it. Every object under `marketplace` is strict, so unknown keys fail validation at startup.
@@ -185,16 +187,58 @@ Controls review queue behavior, automatic approval, self-approval, and user repo
   ]}
 />
 
-Even when a kind is listed in `moderation.autoApprove`, a version is still sent to the moderation queue if any of these hold:
+### Auto-approval vs. review
+
+By default (`moderation.autoApprove: ['prompt']`), simple prompt listings are approved immediately on submission, while skills, MCP servers, and agents enter the moderation queue in `pending` state. Even when a kind is listed in `moderation.autoApprove`, a version is still sent to the moderation queue if any of these hold:
 
 - It is a first version that requests a high-risk capability (`executableFiles`, `needsCredentials`, `actions:*`, `network:*`, or `oauth*`).
 - It is a later version that adds any capability not present on the currently approved version, or introduces a new off-domain OAuth endpoint (`oauthMismatch:*`).
 - The listing is currently promoted.
 - Its content hash matches a version from a previously taken-down listing.
 
+When `moderation.allowSelfApproval` is `false`, a moderator cannot approve their own listing. For MCP servers, approval inspects the live server first, records and pins the approved tool list, and blocks approval if inspection reveals unreviewed capabilities or the server cannot be reached.
+
+### When the audience is applied
+
+The author's audience choice (**Only me**, **Selected people**, or **All users**) is saved with the version and applied by the server when that version is approved, either on submission or by a moderator. **All users** requires that kind's `SHARE_PUBLIC` role permission. Before granting **All users**, LibreChat checks again that the author may do it: their account is active and not banned, the Marketplace is on for them, their role still holds `MARKETPLACE` `USE` and `PUBLISH` and the kind's `SHARE_PUBLIC`, and they still hold `SHARE` on the listing. If a collaborator on the listing made the latest choice, both are checked. If a check or the grant fails, the approval stands, the listing stays private, a moderator who approved it gets a warning, and the listing's page tells its owner that it was not shared.
+
+- The latest choice on a listing counts for all of its waiting versions. Submitting again with another audience replaces the earlier choice.
+- If someone changes who the listing is shared with after the choice was made, that change stands and the choice is not applied.
+- A rejection or takedown shares nothing, and neither does an approval after the source resource was deleted.
+- A version submitted on an earlier release of LibreChat has no saved choice, so it stays private when approved. Share that listing from its detail page.
+
+### Listing lifecycle actions
+
+From a listing's detail page, owners and moderators can manage its visibility and state:
+
+| Action | Who can run it | What it does |
+| ------ | -------------- | ------------ |
+| **Unlist** | Owner (with edit access on the listing) or moderator | Hides a published listing from browse. Installed copies keep working. |
+| **Relist** | Owner (needs `MARKETPLACE` `PUBLISH`) or moderator | Publishes an unlisted listing again. If a moderator unlisted it, only a moderator can relist it. |
+| **Promote** / **Remove promotion** | Moderator | Pins a published, tenant-wide (`All users`) listing into the **Promoted** rail (the API also accepts an optional `rank` from `0` to `1000`). Future versions of promoted listings always require moderator review. |
+| **Dismiss reports** | Moderator | Marks open reports resolved and resets the listing's report count without changing its state. |
+| **Take down** | Moderator | Permanently removes the listing from the marketplace with a required reason (visible to the owner and moderators). For Prompts, Skills, and Agents, optionally check **Disable installed copies** to run a resumable background job that disables every installed copy (including copies kept after uninstall). For MCP servers, takedown removes the shared server and disconnects all users permanently. |
+| **Restore** | Moderator | For taken-down Prompts, Skills, and Agents (once the takedown job finishes), re-enables disabled copies and installs and moves the listing to `unlisted` so a moderator can relist it. MCP server takedowns cannot be restored. |
+
 ## publish
 
-Caps how many listings and versions a user can submit, plus slug and version allocation retries.
+Caps how many listings and versions a user can submit, plus slug and version allocation retries. Publishing requires `marketplace.enabled: true`, `MARKETPLACE` `USE` and `PUBLISH` on the user's role, and ownership (with `SHARE` permission) of the source resource. Copies installed from the Marketplace cannot be republished as new listings. Listing cards accept up to 10 tags (32 characters each); untouched card fields keep their stored values on later versions.
+
+Before storing a version, LibreChat runs a dry-run preview and secret scan:
+
+- **Hard blocks** stop publishing and list the matching paths and rule names: API keys, GitHub/Slack/GitLab/Hugging Face/AWS/Stripe/Google tokens, JWTs, private keys, credentials in URLs, and hidden Unicode bidi or tag characters.
+- **Warnings** (such as high-entropy strings, long hex runs, or non-joiner format characters) must be acknowledged against the preview before submitting. If the source changes after the preview, run the preview again.
+
+### What can be published
+
+Each kind enforces its own safety boundaries in addition to tenant content filters and the secret scanner:
+
+| Kind | Publishable content | Refused or excluded |
+| ---- | ------------------- | ------------------- |
+| **Prompt** | Native prompt groups (name, command, category, type, and production prompt text within `marketplace.prompts.maxLength`). | Synced prompts (such as Langfuse) and disabled marketplace copies. |
+| **Skill** | `SKILL.md` name, description, body, `allowedTools`, `alwaysApply`, `disableModelInvocation`, and bundled text files within `marketplace.skills` limits. | Binary files, oversized files, and storage/sync metadata. |
+| **MCP server** | Remote `streamable-http` (including `http` alias) or `sse` servers with no auth, user-provided API keys (`apiKey.source: "user"`), or public OAuth. For authenticated servers (`apiKey` or OAuth), connect to the server first so LibreChat can include its tool catalog in the preview and review. | Local `stdio` (`command`), admin-supplied keys, OAuth `client_secret`, literal custom headers, `requestHeaders`, `obo`, `{{VAR}}` placeholders, and credentials or random tokens in URLs. |
+| **Agent** | Name, description, inline instructions, provider, model, allowed model parameters, tools, conversation starters, category, artifacts mode, recursion limit, OpenAPI actions (without credentials), and references to published MCP server or skill listings (plus deployment-configured MCP servers). | Multi-agent graphs (`edges`, `agent_ids`, subagents), linked prompts (`instructionsPrompt`), `All` skill scope, actions with missing specs or disallowed domains, unpublished MCP server or skill dependencies, and personal attachments/code environments/SDK bindings. |
 
 <OptionTable
   options={[
@@ -245,7 +289,7 @@ Caps how many listings and versions a user can submit, plus slug and version all
 
 ## browse
 
-Bounds browse pagination, shared-listing scans, in-memory search scoring, promoted listings, and popular-sort cursor catch-up. Raise `maxSharedIds` or `maxSearchCandidates` for tenants with very large numbers of shared listings.
+Bounds browse pagination, shared-listing scans, in-memory search scoring, promoted listings, and popular-sort cursor catch-up. Older `/agents` and `/workspace/marketplace/<category>` URLs redirect to `/workspace/marketplace` with the matching filter applied, and listing detail pages live at `/workspace/marketplace/l/:slug`. Raise `maxSharedIds` or `maxSearchCandidates` for tenants with very large numbers of shared listings.
 
 <OptionTable
   options={[
@@ -308,7 +352,9 @@ Bounds browse pagination, shared-listing scans, in-memory search scoring, promot
 
 ## install
 
-Controls per-user install serialization, rate limiting, and dependency concurrency.
+Controls per-user install serialization, rate limiting, and dependency concurrency. Installing a listing requires `MARKETPLACE` `USE` plus the kind's own `USE` and `CREATE` role permissions (`PROMPTS`, `SKILLS`, `MCP_SERVERS`, or `AGENTS`). If a newer version is approved while the install dialog is open, LibreChat refuses the stale install until the user reviews the new version.
+
+In releases after v0.9.0-rc1, installing or updating an agent checks `USE` and `CREATE` permissions for every required Skill or MCP server dependency the user does not already have installed, and refuses the request with HTTP `403` before creating any resource if a dependency permission is missing. Installed Skills start switched off (**Available to agent** off) until enabled.
 
 <OptionTable
   options={[
@@ -341,7 +387,7 @@ Controls per-user install serialization, rate limiting, and dependency concurren
 
 ## mcp
 
-Tunes marketplace-owned MCP server materialization, credential resets, and connection invalidation.
+Tunes marketplace-owned MCP server materialization, credential resets, and connection invalidation. Approved MCP listings run as marketplace-owned servers materialized at approval time and pinned to the tools reviewed at approval. Installing grants `VIEW` access (revoked on uninstall), updating a server's URL or authentication binding resets stored user credentials so installers reconnect, and takedown removes the shared server and disconnects all users permanently.
 
 <OptionTable
   options={[
@@ -380,7 +426,7 @@ Tunes marketplace-owned MCP server materialization, credential resets, and conne
 
 ## takedown
 
-Configures the resumable background job runner that executes takedowns (removing materialized MCP servers, disabling copies when requested, and updating install records) and retries failed MCP server activations. Starts automatically when `marketplace.enabled` is `true`.
+Configures the resumable background job runner that executes takedowns (removing materialized MCP servers, disabling copies when requested, and updating install records) and retries failed MCP server activations. Starts automatically when `marketplace.enabled` is `true`. Moderators see running or failed jobs under **Unfinished takedowns** in the Review queue with a **Retry takedown** action if a job stalls.
 
 <OptionTable
   options={[
@@ -621,6 +667,6 @@ Payload and dependency lookup limits for Agent listings.
 ## References
 
 - [Marketplace user guide](/docs/user_guides/marketplace): step-by-step instructions for users, authors, and moderators.
-- [Marketplace](/docs/features/marketplace): reference for what can be published, review rules, permissions, and listing states.
+- [Marketplace](/docs/features/marketplace): overview of Marketplace v2 and setup links.
 - [`interface.marketplace`](/docs/configuration/librechat_yaml/object_structure/interface#marketplace): seeds `MARKETPLACE` `USE` and `PUBLISH` role permissions and configures client retry backoff (`retryDelaysMs`, which in releases after v0.9.0-rc1 applies to the Agents page, the Marketplace, a listing, the review queue, and the reported listings; an empty list turns automatic retries off there, including on window focus and reconnect).
 - [Access Control](/docs/configuration/access_control): `MARKETPLACE` role permissions and the `manage:marketplace` capability.

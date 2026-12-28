@@ -232,6 +232,17 @@ export interface ScriptedReply {
   }[]
   /** Refuses the request instead of answering, as a provider that rejects it does. */
   refuse?: boolean
+  /** Returns a scripted HTTP error response (status + JSON body), optionally conditional on the request. */
+  httpError?:
+    | { status: number; body: Record<string, unknown> }
+    | ((context: {
+        all: string
+        messages: ChatMessage[]
+        authorization?: string
+        attempt: number
+      }) => { status: number; body: Record<string, unknown> } | null | undefined)
+  /** Drops the streaming connection after sending this many words (to test partial-text retention). */
+  dropAfterWords?: number | ((attempt: number) => number | undefined)
 }
 
 const FALLBACK_REPLY: ScriptedReply = {
@@ -360,6 +371,24 @@ export class ModelStandIn {
 
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
     const reply = this.find(messageText(lastUser))
+    const attempt = this.served.get(reply) ?? 0
+    if (reply.httpError) {
+      const err =
+        typeof reply.httpError === 'function'
+          ? reply.httpError({
+              all,
+              messages,
+              authorization: req.headers.authorization,
+              attempt,
+            })
+          : reply.httpError
+      if (err) {
+        this.served.set(reply, attempt + 1)
+        res.writeHead(err.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(err.body))
+        return
+      }
+    }
     if (reply.refuse) {
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: 'The model refused the request.' } }))
@@ -373,7 +402,9 @@ export class ModelStandIn {
       )
       const matched = requestedTools
         .map((requested) => {
-          const name = offered.find((one) => one.includes(requested.name))
+          const name =
+            offered.find((one) => one === requested.name) ??
+            offered.find((one) => one.includes(requested.name))
           const resolvedArgs =
             typeof requested.args === 'function' ? requested.args(all) : requested.args
           return name ? { name, args: JSON.stringify(resolvedArgs) } : undefined
@@ -383,10 +414,13 @@ export class ModelStandIn {
         return this.complete(res, body.stream, model, reply.toolCall?.preface ?? '', matched)
       }
     }
-    const count = this.served.get(reply) ?? 0
-    this.served.set(reply, count + 1)
-    const answer = reply.answers[count % reply.answers.length]
-    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs)
+    this.served.set(reply, attempt + 1)
+    const answer = reply.answers[attempt % reply.answers.length]
+    const dropAfter =
+      typeof reply.dropAfterWords === 'function'
+        ? reply.dropAfterWords(attempt)
+        : reply.dropAfterWords
+    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs, dropAfter)
   }
 
   private async complete(
@@ -396,6 +430,7 @@ export class ModelStandIn {
     content: string,
     tools?: { name: string; args: string }[],
     wordDelayMs = 25,
+    dropAfterWords?: number,
   ): Promise<void> {
     const id = `chatcmpl-guide-${Date.now()}`
     const created = Math.floor(Date.now() / 1000)
@@ -430,16 +465,24 @@ export class ModelStandIn {
       return
     }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+    res.flushHeaders()
     const send = (delta: object, finish_reason: string | null = null) =>
       res.write(
         `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`,
       )
     send({ role: 'assistant', content: '' })
+    let sentWords = 0
     for (const word of content.match(/\S+\s*/g) ?? []) {
       if (res.destroyed) {
         return
       }
       send({ content: word })
+      sentWords += 1
+      if (dropAfterWords != null && sentWords >= dropAfterWords) {
+        await new Promise((r) => setTimeout(r, 800))
+        res.destroy()
+        return
+      }
       await new Promise((r) => setTimeout(r, wordDelayMs))
     }
     if (toolCalls) {
@@ -531,6 +574,20 @@ export function createShooter(page: Page, guide: string) {
   const written: string[] = []
 
   async function shoot(name: string, options: ShotOptions = {}): Promise<void> {
+    // SplitText animates letter opacity with react-spring regardless of prefers-reduced-motion.
+    await page
+      .waitForFunction(
+        () => {
+          const letters = document.querySelectorAll<HTMLElement>('.split-parent span[style]')
+          return (
+            letters.length === 0 ||
+            Array.from(letters).every((el) => Number(getComputedStyle(el).opacity) >= 0.99)
+          )
+        },
+        undefined,
+        { timeout: 3_500 },
+      )
+      .catch(() => {})
     const padding = options.padding ?? 40
     for (const theme of THEMES) {
       await applyTheme(page, theme)

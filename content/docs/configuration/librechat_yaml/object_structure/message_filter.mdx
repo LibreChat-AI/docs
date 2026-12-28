@@ -11,7 +11,7 @@ LibreChat provides three server-side content protection configurations:
 
 - `filters` applies source-aware policy to selected fields across messages, prompts, agents, files, skills, memories, tools, and other reusable content.
 - `messageFilter` is the legacy message-text filter. Existing deployments can keep using it while migrating to `filters.messages`.
-- `outputProtection` inspects streamed assistant prose or calculator tool text during interactive runs and blocks matching output.
+- `outputProtection` is experimental. It checks the answers of one narrow kind of chat and refuses every chat it cannot check. See [Output Protection](#output-protection) before you turn it on.
 
 All three are opt-in. When both `filters` and `messageFilter` are configured, both policies apply.
 
@@ -21,6 +21,63 @@ All three are opt-in. When both `filters` and `messageFilter` are configured, bo
   every replica together and verify that each loaded the same base configuration before treating
   the policy as active.
 </Callout>
+
+## Try a Policy, Then Enforce It
+
+Start with `action: audit`. It reports what a policy would find and changes nothing for the people who use LibreChat.
+
+<Callout type="info" title="Newer than v0.9.0-rc1">
+  The [ready-made patterns](#ready-made-patterns), and reports for chat messages and agent runs, are
+  available in releases after v0.9.0-rc1.
+</Callout>
+
+<Steps>
+<Step>
+
+### Audit
+
+Name the patterns you care about, set `action: audit`, and restart LibreChat:
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    pii:
+      action: audit
+      starterPatterns: [email_address, payment_card, iban]
+  files:
+    pii:
+      action: audit
+      starterPatterns: [payment_card, iban]
+```
+
+</Step>
+<Step>
+
+### Read the reports
+
+Send a message with a test card number, such as `4242 4242 4242 4242`. The server log then has a line at level `info`:
+
+```text
+[content-filter] Audit-only finding {"action":"audit","detectorId":"pii-pattern","ruleId":"payment_card","label":"payment card number","source":"message","field":"text","provenance":"user","occurrences":1}
+```
+
+A report names the rule, where the match was, and how often it occurred. It never contains the matched text. With `CONSOLE_JSON=true` the same values are separate fields, along with `request_id`.
+
+Count reports with care:
+
+- One message can be checked more than once on its way to the model. Lines with the same `request_id` belong to one request.
+- Earlier messages of a chat are part of every later request, so a match in one of them is reported again.
+- A rule that reports far more than you expected is probably matching harmless text. Narrow it or drop it before you enforce.
+
+</Step>
+<Step>
+
+### Enforce
+
+When the reports show what you want to stop, change `action` to `block`, or to `redact` for messages (see [Redaction](#redaction)). Sources are independent, so you can enforce one and keep auditing another.
+
+</Step>
+</Steps>
 
 ## Source-Aware Filters
 
@@ -53,19 +110,81 @@ For each enabled source:
 
 - Omit `action` or set it to `block` to reject matches. Set `action: audit` for a shadow rollout that records findings without rejecting, changing, or redacting content. Set `action: redact` to opt into redaction (see [Redaction](#redaction)).
 - Omit `fields` to inspect every supported field for that source. An explicit list must contain between 1 and 256 supported field names.
-- Omit `starterPatterns` to enable the full starter catalog. Set it to `[]` to disable starter patterns while retaining any `customPatterns`.
-- Configure `customPatterns` with an `id`, user-facing `label`, and `regex`. Optionally set `category` to one of `email`, `phone`, `name`, `credential`, or `custom`.
+- Omit `starterPatterns` to enable the three starter patterns. Set it to `[]` to disable them while retaining any `customPatterns`. [Ready-made patterns](#ready-made-patterns) run only when you name them.
+- Configure `customPatterns` with an `id`, user-facing `label`, and `regex`. Optionally set `category` to one of `email`, `phone`, `name`, `credential`, or `custom`; it names the marker that `redact` writes. Releases after v0.9.0-rc1 also accept `payment_card`, `bank_account`, and `government_id`.
 - `maxCharacters` (1 to 262144, default 65536) bounds the total text inspected per transformation session, and `maxMatches` (1 to 4096, default 256) bounds the matches per session. Both apply to `redact`.
 
-Audit mode evaluates all configured fragments and rules so operators can measure findings before enforcement. Each info-level audit record identifies the action, detector, rule, label, source, field, and provenance, but never includes the matched text or source content. In `audit` mode nothing is changed or redacted. Action values other than `block`, `audit`, and `redact` are rejected when the configuration loads.
+Audit mode evaluates all configured fragments and rules, and changes nothing. See [Read the reports](#read-the-reports) for what it writes. Action values other than `block`, `audit`, and `redact` are rejected when the configuration loads.
 
 Actions are configured independently per source, so one source can audit while another blocks. `filters.files.pii.uninspectable: block` remains an independent fail-closed rule for opaque or oversized selected file content, even when that source's pattern action is `audit`.
 
 ### Redaction
 
-`action: redact` transforms matches in fresh, text-only interactive Agent chat submissions that carry a `clientRequestId`. Edits, resumes, files, quotes, other endpoints, and other fields still use blocking checks.
+`action: redact` replaces each match with a marker before the model sees it. A marker names the kind of value, numbers it, and ends with an ID, such as `[EMAIL_1_…]`.
 
-Redaction requires a valid `CREDS_KEY`. The original text is stored as an encrypted, unindexed field that is deleted or expires with the message, so keep the same `CREDS_KEY` to preserve owner recovery of originals; changing it makes existing originals unavailable. The message text remains canonical and filtered in ordinary exports.
+In v0.9.0-rc1, `redact` replaces matches only in a new text-only web chat message and blocks everywhere else. In releases after v0.9.0-rc1, it also covers Agents API user messages, Agent Events `input`, and A2A messages. It also covers schedule and subscription prompts, subscription event data, Slack messages and their threads, and Discord `/ask` questions.
+
+For web chats, redaction covers every endpoint, not only saved agents. The sender still sees the original, with a note that private details were hidden from the model. A custom client posting to the web chat route must send `clientRequestId`, or a message with a match is refused.
+
+Where `redact` replaces matches and where it blocks:
+
+| Entry point | Replaced | Still blocked on a match |
+| --- | --- | --- |
+| New web chat message without files or quotes | Message text (v0.9.0-rc1 and later) | Edited or resumed messages, files, quotes |
+| Scheduled run (manual or due, new or existing chat) | Prompt text (releases after v0.9.0-rc1) | Prompts with files, queued messages during a run (v0.9.0-rc1 blocks all) |
+| Event subscription | Subscription prompt text and event data given to the model (releases after v0.9.0-rc1) | Event data over `maxCharacters` or `maxMatches`, names of fields in event data, prompts with files, queued messages during a run (v0.9.0-rc1 blocks all) |
+| Slack message and channel thread | Message text and channel thread context (releases after v0.9.0-rc1) | Attached text files, messages over `maxCharacters` or `maxMatches` (v0.9.0-rc1 blocks all) |
+| Discord `/ask` | Question text (releases after v0.9.0-rc1) | Questions over `maxCharacters` or `maxMatches` (v0.9.0-rc1 blocks all) |
+| `POST /api/agents/v1/chat/completions` | Text of `user` messages (releases after v0.9.0-rc1) | `system` messages, tool arguments and results, files (v0.9.0-rc1 blocks all) |
+| `POST /api/agents/v1/responses` (foreground or background) | String `input` and text of `user` messages (releases after v0.9.0-rc1) | `instructions`, tool arguments and results, files (v0.9.0-rc1 blocks all) |
+| `POST /api/agents/v1/events` | `input` (releases after v0.9.0-rc1) | `event.payload` (v0.9.0-rc1 blocks all) |
+| A2A `SendMessage` and `SendStreamingMessage` | Message text, including answers to questions (releases after v0.9.0-rc1) | Messages over `maxCharacters` or `maxMatches` (v0.9.0-rc1 blocks all) |
+| `POST /api/agents/v1/responses` with a Slack connection key | Nothing (Slack text is already redacted before this step) | Remaining matches such as attached text files; the request must match the stored Slack run record |
+| Other trigger kinds, other `messages` fields, and all other sources | Nothing | All matches |
+
+**What agents, tools, and answers see:**
+
+- **Agents and tools get the marker, not the value.** An agent cannot, for example, send an email to an address that was replaced. If your agents need such values, use `audit` or leave that pattern out.
+- **Answers can contain the marker.** Slack users, API callers, and other agents then read the marker, because the model never had the original.
+- **Exports, shared links, and search** use the text with the markers.
+
+In releases after v0.9.0-rc1, the server log notes at startup where `redact` replaces text and warns about each source where it can only block.
+
+**Schedules, subscriptions, and Discord behavior (in releases after v0.9.0-rc1):**
+
+- **Owner view and saved prompts:** The model receives markers, while the owner sees the original text in the chat with the hidden-details note. Schedules and subscriptions keep their saved prompt as written so the owner can edit it.
+- **Queue storage:** Schedules and subscriptions store marker text in `agenttriggerdeliveries` (kept 90 days after the run) with the original encrypted under the owner's key. Each attempt opens the original; run history, admin failed-deliveries lists, and logs keep neither. Rows queued before `redact` was enabled keep their text for up to 90 days.
+- **Failure codes:** If the owner's key was deleted, the delivery ends immediately with `PRIVATE_TEXT_GONE` instead of retrying. If a match cannot be replaced (over `maxCharacters`, `maxMatches`, or blocked by `messageFilter.pii`), nothing is stored and it ends with `PRIVATE_TEXT_REFUSED`. Prompts without matches run at any length.
+- **Subscription event data:** Matches in the JSON event data given to the model become deterministic markers (`[TYPE_N_<16 letters>]`). The letters come from a digest of the event data without its private details. Every turn and server writes the same block for prompt caching, while two events get different markers.
+- **Event storage and limits:** The event itself stays stored as received (up to 90 days) with no original kept for the model. LibreChat's preamble labels stay untouched. Only values are replaced: a match in the name of a field refuses the run. Event data over `maxCharacters` or `maxMatches` is not replaced and is refused on a match. The `payload` of an event sent to `POST /api/agents/v1/events` still blocks.
+- **Rolling updates:** On an older server, a sealed queue row still sends markers to the model. However, the owner's chat shows markers too, and an unprotectable prompt runs as `[withheld]`. For subscription event data, an older server leaves it unchanged and its model-input check refuses the run on a match.
+
+**Slack behavior (in releases after v0.9.0-rc1):**
+
+- **Markers and storage:** Message text and channel thread text use markers made with the asking user's key. Retries, duplicate deliveries, and repeated values across the message and thread get the same marker. `channelruns` stores only the marker text.
+- **No original kept:** The message stays readable in Slack. In the LibreChat web chat for that conversation, and in answers repeating the value, people see the marker.
+- **Attached files and limits:** Matches in attached text files are still refused. When a value cannot be replaced (such as past `maxCharacters` or `maxMatches`), nothing is stored and Slack reports a content filter block.
+- **Pending links and older runs:** A message waiting for an account link stays as written until confirmed (up to `ticketLifetimeMs`). It is redacted when it becomes a run. Runs stored before `redact` was enabled keep their text.
+- **Rolling updates:** The gateway needs no update. An older server taking a run whose text could not be stored sends `[withheld]`.
+
+**API, event, and A2A behavior (in releases after v0.9.0-rc1):**
+
+- **Response header:** Chat Completions, Open Responses, and Agent Events return `X-LibreChat-Redactions` with the count of replaced values when at least one match was replaced.
+- **No stored originals:** Originals of API, event, and A2A requests are not stored because the caller already holds them.
+- **Stable markers per user:** Marker IDs use 16 letters (no digits) derived from the value and the API key owner's key. Replayed histories keep the same markers so prompt caching and `Idempotency-Key` replays still match, while another user gets different markers. Whoever can read several requests of one user can see that they hold the same value, but not which one.
+- **Limits and refusal:** If a match cannot be replaced, LibreChat refuses the request in that route's error format before storing or forwarding it. This happens above `maxCharacters` (default `65536`, max `262144`, across all user messages) or `maxMatches` (default `256`). It also happens when the user's stored key fails to open, or when `messageFilter.pii` blocks the text.
+- **Unavailable keys:** If the user's key cannot be read or stored, or `CREDS_KEY` is invalid, a matching request fails with a retryable server error. Chat Completions, Responses, and events return `503` (`service_unavailable`), and A2A returns `UNAVAILABLE`, instead of a filter block. Nothing is stored or sent to a model.
+- **No matches:** A request or long history with no matches passes at any length without database reads.
+- **Slack connection keys:** API-level redaction leaves Slack connection-key requests unchanged because Slack messages and threads are already redacted before the run is stored. Any remaining match, such as an attached text file, is refused.
+
+Redaction requires a valid `CREDS_KEY`. For web chats, the original text is stored as an encrypted, unindexed field that is deleted or expires with the message. The message text remains canonical and filtered in ordinary exports.
+
+In releases after v0.9.0-rc1, each user gets a random key of their own for redacted originals and marker IDs. LibreChat creates it on their first message with a match and stores it in `usertextkeys`, encrypted under a key derived from `CREDS_KEY`. Originals stored in earlier releases still open as before.
+
+- **Changing `CREDS_KEY`:** Users get a new key record and can keep sending. Earlier originals show "Original unavailable" until the previous `CREDS_KEY` returns.
+- **Backups:** Back up `usertextkeys` together with `messages`, and restore both before any server starts. See [backups with redaction](/docs/configuration/upgrade#changes-after-v090-rc1).
+- **Damaged key record:** If a record under the current `CREDS_KEY` fails to open, LibreChat refuses the message and never overwrites the record. Delete that user's row in `usertextkeys` so they can send again; their earlier originals stay unreadable.
+- **Account deletion:** Deleting an account removes the user first and then their `usertextkeys` rows. If key deletion fails, the account still counts as deleted and the server logs the user ID so the row can be deleted manually.
 
 ```yaml filename="librechat.yaml"
 filters:
@@ -86,6 +205,32 @@ The built-in starter pattern IDs are:
 - `sk_prefix`: `sk-`-style token prefixes.
 - `bearer_header`: bearer tokens in text.
 - `api_key_header`: `api-key` header-shaped text.
+
+### Ready-Made Patterns
+
+In releases after v0.9.0-rc1, more patterns can be named in `starterPatterns` of any source. None of them runs unless you name it. Naming some patterns replaces the default set, so list the starter patterns too if you want both.
+
+| ID | Finds | Kind in the marker | Keep in mind |
+| --- | --- | --- | --- |
+| `email_address` | Email addresses | `EMAIL` | A package version such as `name@git.main` can look like one |
+| `phone_international` | Phone numbers that start with `+` and a country code | `PHONE` | Numbers without `+` are not found |
+| `phone_north_america` | US and Canadian numbers in groups, such as `212-555-0123` | `PHONE` | `2125550123` and `212 555 0123` are not found; your own numbers written the same way can match, so try it with `audit` first |
+| `payment_card` | Card numbers of the large card networks with a valid check digit | `PAYMENT_CARD` | Some 16-digit order or customer numbers pass the check digit, so try it with `audit` first |
+| `iban` | International bank account numbers with valid check digits | `BANK_ACCOUNT` | |
+| `us_ssn` | US Social Security numbers written `000-00-0000` | `GOVERNMENT_ID` | Has no check digit, so your own numbers written the same way can match: try it with `audit` first |
+| `private_key` | Private key blocks (`-----BEGIN … PRIVATE KEY-----`) | `CREDENTIAL` | |
+| `aws_access_key` | AWS access key IDs | `CREDENTIAL` | Finds the ID, not the secret key |
+| `github_token` | GitHub tokens | `CREDENTIAL` | |
+| `slack_token` | Slack tokens | `CREDENTIAL` | |
+| `json_web_token` | JSON Web Tokens | `CREDENTIAL` | |
+
+<Callout type="warning" title="Upgrade every server first, then change the configuration">
+  v0.9.0-rc1 and earlier refuse to start when `filters` names a ready-made pattern, and with
+  `CONFIG_BYPASS_VALIDATION=true` they start with the default configuration, without any filter. In
+  `messageFilter` they ignore a name they do not know, so that pattern finds nothing.
+</Callout>
+
+A pattern recognizes a format. It does not find names, street addresses, or values written in words, and it cannot tell whether an address is private. The legacy `messageFilter` accepts these names too, and always blocks. `outputProtection` accepts only the starter patterns.
 
 Custom patterns use RE2JS's bounded, linear-time regular-expression syntax. Backreferences and lookaround are unsupported, and some escapes differ from JavaScript regular expressions. LibreChat rejects invalid or unsupported patterns while loading the configuration.
 
@@ -130,7 +275,7 @@ Enabling or changing a policy does not rewrite or delete stored records. LibreCh
 
 Safe metadata edits can still succeed so blocked records remain repairable. In management views, blocked prompt or preset fields can be blank with `contentFilterBlocked: true`; blocked prompt groups return an error on direct retrieval and are omitted from collection and reuse responses. A rejected background memory update can be skipped while the main chat response continues.
 
-Blocking source-aware text matches return HTTP `400` with `content_filter_block`. Uninspectable file rejections use `content_filter_uninspectable`.
+Blocking source-aware text matches return HTTP `400` with `content_filter_block`. Uninspectable file rejections use `content_filter_uninspectable`. In releases after v0.9.0-rc1, `content_filter_block` responses also include `rule` (the built-in pattern ID or `private-text` when `redact` could not protect private details) or `label` (for custom patterns), so the web interface shows the reason in the reader's language under **Content protection details**. Runs stopped by a content filter after starting (for example, when a saved memory matches a rule) store the same `rule` or `label` with `started: true`, displaying **"This response was stopped by a content filter."** and localized **Content protection details**; earlier stored errors and Agents API responses keep their previous text.
 
 ### Limits
 
@@ -158,7 +303,23 @@ messageFilter:
 
 The legacy filter checks chat-route user text and caller-supplied text across all roles in OpenAI-compatible Chat Completions and Responses requests. It uses the same built-in IDs and linear-time custom-regex rules described above.
 
+In releases after v0.9.0-rc1, unknown names in `messageFilter.pii.starterPatterns` stay ignored and find nothing. LibreChat logs a start-up warning naming them and the valid IDs. By contrast, `filters` refuses unknown names when loading the configuration.
+
 ## Output Protection
+
+<Callout type="warning" title="Experimental, and it refuses most chats">
+  This is a narrow pilot, not a filter for a normal deployment. While it is set, LibreChat refuses
+  every chat it cannot check. To protect what people send, use `filters` instead.
+</Callout>
+
+What still works while it is set:
+
+| Setting | Works only for |
+| --- | --- |
+| `assistantText` | A new text message to a single agent without tools, files, or subagents, on OpenAI Chat Completions with GPT-4o, GPT-4o mini, or GPT-4.1 (including mini and nano). The answer must be plain prose. |
+| `toolText` | The first message of a conversation with a single OpenAI Chat Completions agent whose only tool is the calculator. |
+
+Regenerating, editing, resuming, scheduled runs, and the Agents API are refused with either setting.
 
 `outputProtection` inspects model-generated prose or tool output during interactive streaming runs and blocks replies that match configured patterns. It is deployment-owned YAML only (base configuration; role, group, user, and database overrides cannot change it).
 

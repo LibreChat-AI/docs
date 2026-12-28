@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 const PAGE = '/docs/configuration/librechat_yaml/object_structure/mcp_servers'
 
@@ -32,9 +32,12 @@ test.describe('MCP OAuth sign-in timing docs', () => {
     await expect(catalogLink).toHaveAttribute('href', /#oauthtoolcatalog$/)
 
     const deferred = section.getByRole('link', { name: 'deferred', exact: true }).first()
-    await expect(deferred).toHaveAttribute('href', /\/docs\/features\/agents#deferred-tools$/)
+    await expect(deferred).toHaveAttribute(
+      'href',
+      /\/docs\/configuration\/librechat_yaml\/object_structure\/agents#defaultdeferloading$/,
+    )
     await deferred.click()
-    await expect(page.locator('[id="deferred-tools"]')).toHaveCount(1)
+    await expect(page.locator('[id="defaultdeferloading"]')).toHaveCount(1)
 
     await page.goto(PAGE)
     const capability = page
