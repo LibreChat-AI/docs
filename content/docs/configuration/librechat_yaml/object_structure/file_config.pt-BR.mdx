@@ -29,6 +29,9 @@ Os principais campos em `fileConfig` abordados aqui:
 - `codeEnvLivenessSafeWindowMs`
 - `legacySearchProbeTimeoutMs`
 - `vectorUploadSettleHours`
+- `retainedFileCleanup`
+- `vectorOwnershipTrackingStart`
+- `vectorDeletionConcurrency`
 - `remoteDocumentOrigins`
 - `ocr`
 - `text`
@@ -891,18 +894,44 @@ fileConfig:
 - **Entrada própria não desabilitada obrigatória:** listas herdadas em `default`, `custom` ou `agents` nunca habilitam imagens de ferramentas MCP para um endpoint personalizado, e entradas com `disabled: true` são ignoradas.
 - **Correspondência tudo ou nada:** toda imagem em um resultado de ferramenta (blocos `image` independentes e blobs de imagem `resource` incorporados) deve corresponder a um tipo MIME de imagem aceito. Se qualquer imagem não corresponder, todo o resultado recorre ao texto serializado.
 
-## Limpeza de Arquivos e Vetores Retidos [#retained-file-and-vector-cleanup]
+## Quando um arquivo não puder ser excluído [#retained-file-and-vector-cleanup]
 
-A exclusão de arquivos mantém o arquivo principal legível até que a limpeza do armazenamento secundário seja confirmada. `fileConfig.retainedFileCleanup` tem como padrão `false`, portanto os arquivos incorporados e os destinos retidos do Code Interpreter não são limpos até que você opte por isso. Habilite essa opção somente depois que todas as réplicas e alvos de rollback lerem os destinos de arquivos retidos.
+Um arquivo no [File Search](/docs/features/rag_api) ou no [Code Interpreter](/docs/features/code_interpreter) possui uma segunda cópia no vector store ou no serviço de código. O LibreChat só exclui esse arquivo depois que um administrador configura estas definições. Até lá, excluir o arquivo ou removê-lo de um agente falha, ele permanece na Lixeira (inclusive durante a limpeza agendada), e a conta que o possui não pode ser excluída. Outros arquivos e registros somente de texto armazenados apenas no banco de dados não são afetados.
+
+```yaml filename="fileConfig / file deletion setup"
+fileConfig:
+  retainedFileCleanup: true
+  # Replace with the past UTC time the last pre-v0.8.9 server stopped
+  vectorOwnershipTrackingStart: '2027-01-15T00:00:00Z'
+```
 
 | Campo | Padrão | Significado |
 | --- | --- | --- |
-| `retainedFileCleanup` | `false` | Opte por ativar a limpeza usando os metadados de destino retidos após a implantação do leitor. |
-| `vectorOwnershipTrackingStart` | Não definido | Data e hora UTC de corte escolhida após a desativação de todos os gravadores legados de vetores e alvos de rollback. |
-| `vectorDeletionConcurrency` | `4` | Inteiro de `1` a `16`; número máximo de exclusões de namespace em andamento por arquivo. |
+| `retainedFileCleanup` | `false` | Permite excluir arquivos do File Search e do Code Interpreter quando todos os servidores em execução e os alvos de rollback forem v0.8.9 ou mais recentes. |
+| `vectorOwnershipTrackingStart` | Não definido | Data e hora UTC passada a partir da qual somente servidores v0.8.9 ou mais recentes gravaram arquivos do File Search. |
+| `vectorDeletionConcurrency` | `4` | Inteiro de `1` a `16`; número máximo de namespaces de vetores excluídos simultaneamente por arquivo. |
 
-A exclusão de vetores também exige propriedade completa registrada e comprovação de inserção realizada no momento do corte ou após ele. Comprovação ausente, inválida, com data futura ou anterior ao corte faz com que a operação falhe de forma segura, deixando o arquivo e os vetores intactos. Definir o corte nunca corrige metadados antigos e não deve ser retroativo para arquivos legados ambíguos.
+- **`retainedFileCleanup`:** abrange tanto os arquivos do File Search quanto os do Code Interpreter. Defina-o como `true` somente quando todos os servidores em execução, e todas as versões para as quais você possa voltar, forem a v0.8.9 ou mais recente. Versões mais antigas não entendem os registros que uma exclusão parcialmente concluída deixa para trás.
+- **`vectorOwnershipTrackingStart`:** também é necessário para arquivos do File Search. É o horário UTC a partir do qual apenas servidores v0.8.9 ou mais recentes gravaram arquivos, de modo que cada upload desde então registrou quem é o dono do arquivo no vector store. Use o horário em que o último servidor antigo foi desligado, quando você não planejar mais reverter para uma versão anterior à v0.8.9. Se você reverter para uma versão anterior à v0.8.9, mova o horário novamente para o momento em que o último servidor antigo foi desligado. Um horário muito antigo pode deixar vetores de arquivos para trás; um horário no futuro é recusado.
+- **Apenas configuração de implantação inteira:** defina as duas chaves em `librechat.yaml`, não em substituições por função ou por tenant. Elas descrevem a implantação inteira, e a limpeza agendada não lê substituições.
+- **`RAG_API_URL` obrigatório para o File Search:** Os arquivos do File Search (incluindo uploads sem resposta que foram liquidados após [`vectorUploadSettleHours`](#vectoruploadsettlehours)) também precisam que [`RAG_API_URL`](/docs/configuration/rag_api#environment-variables) esteja definido para que o LibreChat possa solicitar à RAG API a exclusão de seus vetores.
 
-A limpeza tem como alvo cada namespace de entidade registrado, além do namespace sem escopo. Um namespace é considerado limpo após uma resposta DELETE bem-sucedida, ou após um `404` confirmado por uma verificação de inventário no mesmo namespace que exclui o arquivo.
+A limpeza tem como alvo cada namespace de entidade registrado, além do namespace sem escopo, e mantém o arquivo primário disponível para nova tentativa até que a limpeza secundária seja confirmada. Ambas as configurações existem desde antes da v0.9.0-rc1. Nas versões posteriores à v0.9.0-rc1, os usuários veem uma mensagem mais clara direcionando-os a um administrador, e o log do servidor identifica cada `_id` de arquivo bloqueado e explica o que está faltando.
 
-Se qualquer namespace secundário ou de reserva não puder ser confirmado como ausente, o primário permanece disponível para nova tentativa. Essas configurações não preenchem retroativamente registros legados; planeje uma reconciliação verificada separada para arquivos históricos ambíguos.
+### Arquivos registrados antes de `vectorOwnershipTrackingStart` [#files-recorded-before-vectorownershiptrackingstart]
+
+Arquivos no File Search cujos proprietários foram registrados antes de `vectorOwnershipTrackingStart`, ou que não foram registrados, continuam recusados mesmo depois que ambas as chaves são definidas. O log do servidor indica o `_id` do File de cada um deles.
+
+<Callout type="warn" title="Siga a ordem exata">
+A exclusão de vetores enquanto os servidores estão em execução, ou a exclusão apenas por `file_id` entre registros, pode remover vetores que outro arquivo ainda necessita. Siga estas etapas em ordem para cada arquivo afetado.
+</Callout>
+
+1. Interrompa todos os processos do LibreChat e da API RAG.
+2. No vetor store, exclua os vetores pertencentes àquele registro de arquivo exato em todos os namespaces e verifique se nenhum permanece. Não exclua os vetores de outros arquivos que compartilhem o mesmo `file_id`, e não confie apenas em uma resposta com escopo do endpoint `/ids` do RAG.
+3. Execute o comando de recuperação para limpar o estado de embedding do registro do arquivo:
+
+```bash
+npm run recover-file-embeddings -- <File _id> <user id> <tenant id or --no-tenant> --confirm-offline-vectors-absent
+```
+
+4. Para excluir a conta, mantenha o LibreChat parado, inicie a RAG API e execute `npm run delete-user <email>`. Para excluir somente o arquivo, inicie o LibreChat e exclua-o antes que ele seja usado em um chat novamente, pois uma nova pesquisa o indexaria novamente.
