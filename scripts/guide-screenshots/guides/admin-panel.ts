@@ -196,7 +196,7 @@ export default async function adminPanel({ page, baseURL, mongoURI, shoot }: Gui
   await page.waitForURL((url) => !url.pathname.includes('/login'), { timeout: 30_000 })
   await page.waitForTimeout(1000)
 
-  // --- Access page (Edit role -> Permissions) -------------------------------
+  // --- Access page (Edit role -> Permissions with Share with groups and roles expanded) ---
   if (steps.has('access')) {
     await page.goto(`${adminURL}/access`)
     await hideDevtools(page)
@@ -205,11 +205,18 @@ export default async function adminPanel({ page, baseURL, mongoURI, shoot }: Gui
     await page.getByText('USER', { exact: true }).first().click()
     await page.getByRole('tab', { name: 'Permissions' }).waitFor({ timeout: 10_000 })
     await page.getByRole('tab', { name: 'Permissions' }).click()
+    const agentsToggle = page.getByRole('button', { name: /Agents/i }).first()
+    await agentsToggle.waitFor({ timeout: 10_000 })
+    await agentsToggle.click()
+    await page
+      .getByText('Share with groups and roles', { exact: true })
+      .first()
+      .waitFor({ timeout: 10_000 })
     await page.waitForTimeout(800)
     await blurActive(page)
     await page.mouse.move(1, 1)
     await page.waitForTimeout(600)
-    await shoot('admin-panel-access')
+    await shoot('admin-panel-access-share-groups')
   }
 
   // --- Configuration page (Base profile & overrides) ------------------------
