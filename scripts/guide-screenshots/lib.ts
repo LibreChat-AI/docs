@@ -574,6 +574,20 @@ export function createShooter(page: Page, guide: string) {
   const written: string[] = []
 
   async function shoot(name: string, options: ShotOptions = {}): Promise<void> {
+    // SplitText animates letter opacity with react-spring regardless of prefers-reduced-motion.
+    await page
+      .waitForFunction(
+        () => {
+          const letters = document.querySelectorAll<HTMLElement>('.split-parent span[style]')
+          return (
+            letters.length === 0 ||
+            Array.from(letters).every((el) => Number(getComputedStyle(el).opacity) >= 0.99)
+          )
+        },
+        undefined,
+        { timeout: 3_500 },
+      )
+      .catch(() => {})
     const padding = options.padding ?? 40
     for (const theme of THEMES) {
       await applyTheme(page, theme)
