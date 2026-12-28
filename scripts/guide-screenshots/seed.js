@@ -20,6 +20,10 @@
  *                           leave the account as its Viewer, to show a skill shared with someone
  *   artifact-chat           add a conversation referencing an Artifact Library artifact
  *                           (pass ARTIFACT_ID, ARTIFACT_TITLE, optional ARTIFACT_KIND)
+ *   mark-artifact-live      mark ARTIFACT_ID as reading live data, so the Share dialog shows
+ *                           the live-data notice under Anyone with the link
+ *   lock-demo-files         add two demo files with an unfinished file-search upload claim so
+ *                           Delete account stops before erasing anything and names the files
  *   tool-rating-doubt       add an agent conversation whose activity group has a doubtful tool
  *                           call rating (1 to look at)
  *   insights-demo           seed multi-day demo conversations, messages, transactions and
@@ -58,16 +62,10 @@ function deleteUserData(target) {
   }
   const id = target._id
   const userId = String(id)
-  for (const name of [
-    'conversations',
-    'messages',
-    'presets',
-    'files',
-    'sharedlinks',
-    'conversationtags',
-  ]) {
+  for (const name of ['conversations', 'messages', 'presets', 'sharedlinks', 'conversationtags']) {
     db.getCollection(name).deleteMany({ user: userId })
   }
+  db.files.deleteMany({ $or: [{ user: userId }, { user: id }] })
   for (const name of [
     'sessions',
     'tokens',
@@ -198,6 +196,73 @@ if (ACTION === 'reset') {
   }
   deleteUserData(user)
   print(`reset ${GUIDE_EMAIL}`)
+  quit(0)
+}
+
+if (ACTION === 'mark-artifact-live') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  if (typeof ARTIFACT_ID === 'undefined' || !ARTIFACT_ID) {
+    print('ERROR: pass ARTIFACT_ID')
+    quit(1)
+  }
+  db.artifacts.updateOne({ artifactId: ARTIFACT_ID }, { $set: { isLive: true } })
+  db.artifactversions.updateOne(
+    { artifactId: ARTIFACT_ID, number: 1 },
+    {
+      $set: {
+        live: {
+          calls: JSON.stringify({ pricing: { server: 'catalog', tool: 'list_plans' } }),
+          links: [],
+        },
+      },
+    },
+  )
+  print(`marked live ${ARTIFACT_ID}`)
+  quit(0)
+}
+
+if (ACTION === 'lock-demo-files') {
+  if (!user) {
+    print(`ERROR: no user ${GUIDE_EMAIL}`)
+    quit(1)
+  }
+  const now = new Date()
+  const files = [
+    { name: 'quarterly-report.pdf', type: 'application/pdf', bytes: 48200 },
+    { name: 'budget-2026.csv', type: 'text/csv', bytes: 12400 },
+  ]
+  db.files.insertMany(
+    files.map((item, idx) => {
+      const token = `demo-upload-lock-${idx + 1}`
+      return {
+        user: user._id,
+        file_id: crypto.randomUUID(),
+        filename: item.name,
+        filepath: `/uploads/${item.name}`,
+        type: item.type,
+        bytes: item.bytes,
+        source: 'local',
+        embedded: false,
+        storageOperations: {
+          provisioning: [token],
+          searchUploads: [
+            {
+              token,
+              namespace: 'default',
+              startedAt: now,
+              answered: false,
+            },
+          ],
+        },
+        createdAt: now,
+        updatedAt: now,
+      }
+    }),
+  )
+  print(`locked ${files.length} demo files`)
   quit(0)
 }
 
