@@ -62,6 +62,12 @@ async function snapshot(page: Page, name: string): Promise<void> {
   writeFileSync(resolve(DIAGNOSTICS, `chatting-${name}.yml`), tree)
 }
 
+function assertInvariant(condition: boolean, message: string): void {
+  if (!condition) {
+    throw new Error(`Verification invariant failed: ${message}`)
+  }
+}
+
 async function settle(page: Page, ms = 500): Promise<void> {
   await page.mouse.move(1, 1)
   await page.waitForTimeout(ms)
@@ -237,6 +243,10 @@ async function failedAnswersLimit({
   await keptQuestion.waitFor({ timeout: 10_000 })
   await regenBtn.waitFor({ timeout: 10_000 })
   const continueCount = await page.getByTestId('continue-generation-button').count()
+  assertInvariant(
+    continueCount === 0,
+    `expected Continue absent after limit error, got ${continueCount}`,
+  )
   console.log(
     '[verify:limit]',
     JSON.stringify({
@@ -270,12 +280,22 @@ async function failedAnswersLimit({
     .filter({ hasText: /reached your limit/i })
     .last()
   await afterRegenAlert.waitFor({ timeout: 15_000 })
+  const keptAfterRegen = await page.getByText(secondPrompt, { exact: true }).last().isVisible()
+  const afterRegenContinueCount = await page.getByTestId('continue-generation-button').count()
+  assertInvariant(
+    keptAfterRegen,
+    'expected question to stay visible after Regenerate while limited',
+  )
+  assertInvariant(
+    afterRegenContinueCount === 0,
+    `expected Continue absent after Regenerate while limited, got ${afterRegenContinueCount}`,
+  )
   console.log(
     '[verify:limit-regenerate-while-limited]',
     JSON.stringify({
       stillLimited: await afterRegenAlert.isVisible(),
-      keptQuestion: await page.getByText(secondPrompt, { exact: true }).last().isVisible(),
-      continueCount: await page.getByTestId('continue-generation-button').count(),
+      keptQuestion: keptAfterRegen,
+      continueCount: afterRegenContinueCount,
     }),
   )
 }
@@ -337,6 +357,10 @@ async function failedAnswersKey({
   await keptQuestion.waitFor({ timeout: 10_000 })
   await regenBtn.waitFor({ timeout: 10_000 })
   const continueCount = await page.getByTestId('continue-generation-button').count()
+  assertInvariant(
+    continueCount === 0,
+    `expected Continue absent after missing-key error, got ${continueCount}`,
+  )
   console.log(
     '[verify:no-key-card]',
     JSON.stringify({
@@ -487,8 +511,13 @@ async function failedAnswersFiles({
 
     const keptQuestion = page.getByText(prompt2, { exact: true }).last()
     const regenBtn = page.getByTestId('regenerate-generation-button').last()
+    await keptQuestion.waitFor({ timeout: 10_000 })
     await regenBtn.waitFor({ timeout: 10_000 })
     const continueCount = await page.getByTestId('continue-generation-button').count()
+    assertInvariant(
+      continueCount === 0,
+      `expected Continue absent after files 400 error, got ${continueCount}`,
+    )
     console.log(
       '[verify:files-400]',
       JSON.stringify({
@@ -521,12 +550,22 @@ async function failedAnswersFiles({
     await page.waitForTimeout(1500)
     const regenAlert = page.locator('[role="alert"]').last()
     await regenAlert.waitFor({ timeout: 20_000 })
+    const keptAfterFilesRegen = await page.getByText(prompt2, { exact: true }).last().isVisible()
+    const regenContinueCount = await page.getByTestId('continue-generation-button').count()
+    assertInvariant(
+      keptAfterFilesRegen,
+      'expected question to stay visible after Regenerate on 400',
+    )
+    assertInvariant(
+      regenContinueCount === 0,
+      `expected Continue absent after Regenerate on 400, got ${regenContinueCount}`,
+    )
     console.log(
       '[verify:files-regenerate]',
       JSON.stringify({
         stillShowsError: await regenAlert.isVisible(),
-        keptQuestion: await page.getByText(prompt2, { exact: true }).last().isVisible(),
-        continueCount: await page.getByTestId('continue-generation-button').count(),
+        keptQuestion: keptAfterFilesRegen,
+        continueCount: regenContinueCount,
       }),
     )
 
@@ -537,13 +576,22 @@ async function failedAnswersFiles({
     await afterRetryWithout.waitFor({ timeout: 20_000 })
     const retryWithoutGone =
       (await afterRetryWithout.getByRole('button', { name: 'Retry without files' }).count()) === 0
+    const olderStillOffered = await afterRetryWithout
+      .getByRole('button', { name: 'Retry without older files' })
+      .isVisible()
+    assertInvariant(
+      retryWithoutGone,
+      'expected Retry without files to disappear once turn 2 file is omitted',
+    )
+    assertInvariant(
+      olderStillOffered,
+      'expected Retry without older files to stay offered for turn 1 file',
+    )
     console.log(
       '[verify:retry-without-files]',
       JSON.stringify({
         sentWithoutCurrentFile: retryWithoutGone,
-        olderStillOffered: await afterRetryWithout
-          .getByRole('button', { name: 'Retry without older files' })
-          .isVisible(),
+        olderStillOffered,
       }),
     )
 
@@ -558,6 +606,10 @@ async function failedAnswersFiles({
       .getByTestId('text-input')
       .inputValue()
       .catch(async () => (await page.getByTestId('text-input').textContent()) ?? '')
+    assertInvariant(
+      stagedDraft.trim() === prompt2,
+      `expected Branch without files to stage "${prompt2}", got "${stagedDraft.trim()}"`,
+    )
     console.log(
       '[verify:branch-without-files]',
       JSON.stringify({ newUrl: page.url(), stagedDraft }),
@@ -588,6 +640,7 @@ async function failedAnswersFiles({
     const dropAlert = page.locator('[role="alert"]').last()
     await dropAlert.waitFor({ timeout: 30_000 })
     await page.waitForTimeout(1000)
+    const keptDropQuestion = await page.getByText(dropPrompt, { exact: true }).last().isVisible()
     const partialKept = await page
       .getByText(/Start by collecting metrics/i)
       .first()
@@ -595,14 +648,23 @@ async function failedAnswersFiles({
       .catch(() => false)
     const dropContinueCount = await page.getByTestId('continue-generation-button').count()
     const dropRegen = page.getByTestId('regenerate-generation-button').last()
+    const dropRegenVisible = await dropRegen.isVisible()
+    assertInvariant(sawPartialLive, 'expected streamed partial text before connection drop')
+    assertInvariant(keptDropQuestion, 'expected question to stay visible after mid-stream drop')
+    assertInvariant(partialKept, 'expected partial text to remain visible above error card')
+    assertInvariant(dropRegenVisible, 'expected Regenerate button after mid-stream drop')
+    assertInvariant(
+      dropContinueCount === 0,
+      `expected Continue absent after mid-stream drop, got ${dropContinueCount}`,
+    )
     console.log(
       '[verify:mid-stream-drop]',
       JSON.stringify({
         sawPartialLive,
-        keptQuestion: await page.getByText(dropPrompt, { exact: true }).last().isVisible(),
+        keptQuestion: keptDropQuestion,
         partialKept,
         alertText: await dropAlert.innerText(),
-        regenerateVisible: await dropRegen.isVisible(),
+        regenerateVisible: dropRegenVisible,
         continueCount: dropContinueCount,
       }),
     )
@@ -613,6 +675,7 @@ async function failedAnswersFiles({
       .first()
       .isVisible()
       .catch(() => false)
+    assertInvariant(partialKeptAfterReload, 'expected partial text to remain visible after reload')
     console.log('[verify:mid-stream-drop-reload]', JSON.stringify({ partialKeptAfterReload }))
     await page.getByTestId('regenerate-generation-button').last().click()
     await page
