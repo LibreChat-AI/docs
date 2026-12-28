@@ -237,6 +237,17 @@ const backedConnection = {
   hooks: [{ target: 'example-org/website', events: ['pull_request', 'push'], status: 'active' }],
 }
 
+/** An organization GitHub App installation so the dialog shows Organizations and chat follow status. */
+const demoOrgConnection = {
+  id: 'demo-connection-org-1',
+  provider: 'github',
+  kind: 'github_app',
+  installation: '4400',
+  account: { id: '9001', name: 'acme-robotics', type: 'Organization' },
+  status: 'active',
+  createdBy: 'demo-user',
+}
+
 async function settle(page: Page): Promise<void> {
   await blurActive(page)
   await page.mouse.move(1, 1)
@@ -262,10 +273,22 @@ async function publicOrigin(page: Page): Promise<void> {
 /** Demo answers for the reads that need a real Slack app; `links` turns personal links on. */
 async function routeDemoData(
   page: Page,
-  state: { links: boolean; pulls: boolean; github: boolean; agentId?: string },
+  state: {
+    links: boolean
+    pulls: boolean
+    github: false | 'single' | 'multi'
+    githubOrg?: boolean
+    agentId?: string
+  },
 ) {
   await page.route(/\/api\/integrations(\?.*)?$/, (route: Route) => {
     if (route.request().method() !== 'GET') return route.fallback()
+    const accounts =
+      state.github === 'single'
+        ? [githubAccounts[0]]
+        : state.github === 'multi'
+          ? githubAccounts
+          : []
     return route.fulfill({
       json: {
         providers: [
@@ -274,18 +297,24 @@ async function routeDemoData(
             features: state.pulls ? githubProvider.features : ['events'],
           },
         ],
-        accounts: state.github ? githubAccounts : [],
+        accounts,
       },
     })
   })
 
   await page.route(/\/api\/agents\/events\/setup\/connections(\?.*)?$/, async (route: Route) => {
-    if (route.request().method() !== 'GET' || !state.github) return route.fallback()
+    if (route.request().method() !== 'GET' || (!state.github && !state.githubOrg)) {
+      return route.fallback()
+    }
     const response = await route.fetch()
     const json = (await response.json()) as { connections?: unknown[] }
+    const added = [
+      ...(state.github === 'multi' ? [backedConnection] : []),
+      ...(state.githubOrg ? [demoOrgConnection] : []),
+    ]
     return route.fulfill({
       response,
-      json: { ...json, connections: [...(json.connections ?? []), backedConnection] },
+      json: { ...json, connections: [...(json.connections ?? []), ...added] },
     })
   })
   await page.route(`**/api/agents/events/setup/connections/${backedConnection.id}/usage`, (route) =>
@@ -478,10 +507,42 @@ async function closeDialog(page: Page) {
 export default async function integrations(ctx: GuideContext) {
   const { page, shoot } = ctx
   const onlyStep = process.env.GUIDE_STEPS?.trim()
-  const state = { links: false, pulls: false, github: false }
+  const state: {
+    links: boolean
+    pulls: boolean
+    github: false | 'single' | 'multi'
+    githubOrg: boolean
+  } = { links: false, pulls: false, github: false, githubOrg: false }
   await routeDemoData(page, state)
   await freshDemoAccount(ctx)
   await page.setViewportSize({ width: 1280, height: 1100 })
+
+  if (onlyStep === 'github') {
+    state.pulls = true
+    state.github = 'single'
+    state.githubOrg = true
+    await page.reload()
+    await openSettings(page, 'Integrations')
+    await page.waitForTimeout(2000)
+    await openRow(page, 'integration-github')
+    await topDialog(page).getByText('acme-robotics').waitFor()
+    await settle(page)
+    await shoot('integrations-github', { clip: topDialog(page), padding: 0 })
+    await closeDialog(page)
+
+    state.github = 'multi'
+    await page.reload()
+    await openSettings(page, 'Integrations')
+    await page.waitForTimeout(2000)
+    await openRow(page, 'integration-github')
+    await topDialog(page)
+      .getByText(/example-org-bot/)
+      .waitFor()
+    await settle(page)
+    await shoot('integrations-github-accounts', { clip: topDialog(page), padding: 0 })
+    await closeDialog(page)
+    return
+  }
 
   if (onlyStep === 'linked-slack') {
     state.links = true
@@ -516,26 +577,33 @@ export default async function integrations(ctx: GuideContext) {
   await shoot('integrations-gitlab', { clip: topDialog(page), padding: 0 })
   await closeDialog(page)
 
-  // GitHub sign-in for pull requests and events, before any account is added.
+  // GitHub sign-in for pull requests and events, with one connected account and one organization.
   state.pulls = true
+  state.github = 'single'
+  state.githubOrg = true
   await page.reload()
   await openSettings(page, 'Integrations')
   await page.waitForTimeout(2500)
   await openRow(page, 'integration-github')
+  await topDialog(page).getByText('acme-robotics').waitFor()
   await settle(page)
   await shoot('integrations-github', { clip: topDialog(page), padding: 0 })
   await closeDialog(page)
 
   // GitHub accounts: one backing an event connection, one to choose, one to reconnect.
-  state.github = true
+  state.github = 'multi'
   await page.reload()
   await openSettings(page, 'Integrations')
   await page.waitForTimeout(2500)
   await openRow(page, 'integration-github')
-  await topDialog(page).getByText('@example-org-bot').waitFor()
+  await topDialog(page)
+    .getByText(/example-org-bot/)
+    .waitFor()
   await settle(page)
   await shoot('integrations-github-accounts', { clip: topDialog(page), padding: 0 })
-  await topDialog(page).getByRole('button', { name: 'Disconnect @alex-demo', exact: true }).click()
+  await topDialog(page)
+    .getByRole('button', { name: /Disconnect.*alex-demo/ })
+    .click()
   const confirm = page.getByRole('alertdialog')
   await confirm.getByText('Event subscriptions that stop').waitFor()
   await settle(page)
