@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const es: UIStrings = {
   nav: {
@@ -70,7 +71,10 @@ export const es: UIStrings = {
       contribute: 'Contribuir',
     },
     items: {
-      quickStart: { title: 'Inicio rápido', description: 'Configuración con Docker en 5 minutos' },
+      quickStart: {
+        title: 'Inicio rápido',
+        description: 'Configura LibreChat con Docker, npm o Railway',
+      },
       local: { title: 'Instalación local', description: 'Docker, npm y Helm Chart' },
       remote: { title: 'Alojamiento remoto', description: 'DigitalOcean, Railway y más' },
       configuration: {
@@ -100,7 +104,6 @@ export const es: UIStrings = {
     methods: {
       docker: {
         tag: 'Recomendado',
-        time: '~5 min',
         description: 'Todo incluido — MongoDB, MeiliSearch y RAG API se ejecutan automáticamente.',
         steps: [
           'Clonar el repositorio',
@@ -112,7 +115,6 @@ export const es: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 min',
         description:
           'Configuración manual con Node.js. Requiere instancias separadas de MongoDB y MeiliSearch.',
         steps: [
@@ -121,11 +123,10 @@ export const es: UIStrings = {
           'Ejecutar npm run backend',
           'Abre localhost:3080 y regístrate',
         ],
-        prereqs: ['Node.js v24.22.1', 'Instancia de MongoDB'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'Instancia de MongoDB'],
       },
       railway: {
         tag: 'Un clic',
-        time: '~3 min',
         description:
           'Despliega en la nube al instante. Sin configuración local, sin Docker, sin servidores que gestionar.',
         steps: [
@@ -360,7 +361,7 @@ export const es: UIStrings = {
     githubAria: 'LibreChat en GitHub',
     discordAria: 'LibreChat en Discord',
     ctaHeading: 'Empieza a construir con LibreChat',
-    ctaSubtitle: 'Ponte en marcha en minutos con nuestra guía de inicio rápido',
+    ctaSubtitle: 'Ponte en marcha con nuestra guía de inicio rápido',
     quickstartGuide: 'Guía de inicio rápido',
     quickstartAria: 'Lee la guía de inicio rápido',
   },

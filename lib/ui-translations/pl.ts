@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const pl: UIStrings = {
   nav: {
@@ -69,7 +70,10 @@ export const pl: UIStrings = {
       contribute: 'Współtwórz',
     },
     items: {
-      quickStart: { title: 'Szybki start', description: 'Konfiguracja Docker w 5 minut' },
+      quickStart: {
+        title: 'Szybki start',
+        description: 'Skonfiguruj LibreChat z Docker, npm lub Railway',
+      },
       local: { title: 'Instalacja lokalna', description: 'Docker, npm i Helm Chart' },
       remote: { title: 'Hosting zdalny', description: 'DigitalOcean, Railway i więcej' },
       configuration: {
@@ -96,7 +100,6 @@ export const pl: UIStrings = {
     methods: {
       docker: {
         tag: 'Zalecane',
-        time: '~5 min',
         description:
           'Wszystko w zestawie — MongoDB, MeiliSearch i RAG API uruchamiają się automatycznie.',
         steps: [
@@ -109,7 +112,6 @@ export const pl: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 min',
         description:
           'Ręczna konfiguracja z Node.js. Wymaga osobnych instancji MongoDB i MeiliSearch.',
         steps: [
@@ -118,11 +120,10 @@ export const pl: UIStrings = {
           'Uruchom npm run backend',
           'Otwórz localhost:3080 i zarejestruj się',
         ],
-        prereqs: ['Node.js v24.22.1', 'Instancja MongoDB'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'Instancja MongoDB'],
       },
       railway: {
         tag: 'Jedno kliknięcie',
-        time: '~3 min',
         description:
           'Wdróż natychmiast w chmurze. Bez konfiguracji lokalnej, bez Docker, bez serwerów do zarządzania.',
         steps: ['Kliknij przycisk wdrożenia', 'Połącz GitHub', 'Ustaw zmienne środowiskowe'],
@@ -348,7 +349,7 @@ export const pl: UIStrings = {
     githubAria: 'LibreChat na GitHub',
     discordAria: 'LibreChat na Discord',
     ctaHeading: 'Zacznij budować z LibreChat',
-    ctaSubtitle: 'Uruchom wszystko w kilka minut dzięki naszemu przewodnikowi szybkiego startu',
+    ctaSubtitle: 'Uruchom LibreChat dzięki naszemu przewodnikowi szybkiego startu',
     quickstartGuide: 'Przewodnik szybkiego startu',
     quickstartAria: 'Przeczytaj przewodnik szybkiego startu',
   },

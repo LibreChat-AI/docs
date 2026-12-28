@@ -9,6 +9,15 @@
  */
 export const CURRENT_VERSION = 'latest'
 
+/**
+ * Recommended Node.js version for running LibreChat from source, matching
+ * LibreChat's `.nvmrc` and Dockerfiles.
+ */
+export const RECOMMENDED_NODE_VERSION = '24.24.0'
+
+/** Display label used in install pickers across all locales. */
+export const RECOMMENDED_NODE_LABEL = `Node.js v${RECOMMENDED_NODE_VERSION}`
+
 export interface DocsVersionOption {
   /** `current` for the live docs, otherwise the archived version id. */
   id: string

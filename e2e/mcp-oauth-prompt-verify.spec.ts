@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 const PAGE = '/docs/configuration/librechat_yaml/object_structure/mcp_servers'
 

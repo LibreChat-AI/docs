@@ -56,6 +56,114 @@ export default async function gettingStarted({
   shoot,
 }: GuideContext) {
   const card = authCard(page)
+  const steps = new Set(
+    (process.env.GUIDE_STEPS ?? '')
+      .split(',')
+      .map((one) => one.trim())
+      .filter(Boolean),
+  )
+
+  if (steps.has('auth-screens')) {
+    await page.goto(`${baseURL}/login`)
+    await waitForAuthHeading(page, /welcome|sign in/i)
+    await page.getByRole('link', { name: /Continue with Google/i }).waitFor({ timeout: 15_000 })
+    await blurActive(page)
+    await page.mouse.move(1, 1)
+    await page.waitForTimeout(400)
+    await shoot('sign-in-providers', {
+      clip: card,
+      outputDir: 'public/images/features/authentication',
+    })
+
+    await page.goto(`${baseURL}/forgot-password`)
+    await waitForAuthHeading(page, 'Reset your password')
+    await page.locator('#email').waitFor({ timeout: 15_000 })
+    await blurActive(page)
+    await page.mouse.move(1, 1)
+    await page.waitForTimeout(400)
+    await shoot('password-reset-request', {
+      clip: card,
+      outputDir: 'public/images/features/password_reset',
+    })
+    return
+  }
+
+  if (steps.has('sign-ups-closed')) {
+    await page.goto(`${baseURL}/register`)
+    await waitForAuthHeading(page, 'Sign-ups are closed')
+    await blurActive(page)
+    await shoot('sign-ups-closed', { clip: card })
+    return
+  }
+
+  if (steps.has('interface-new-chat')) {
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    await page.goto(`${baseURL}/register`)
+    await waitForAuthHeading(page, 'Create your account')
+    await page.getByTestId('name').fill(DEMO_USER.name)
+    await page.getByTestId('username').fill(DEMO_USER.username)
+    await page.getByTestId('email').fill(DEMO_USER.email)
+    await page.getByTestId('password').fill(DEMO_USER.password)
+    await page.getByTestId('confirm_password').fill(DEMO_USER.password)
+    const seen = mail.count
+    await page.locator('button[type="submit"]').click()
+
+    // Support both the documented getting-started server (email verification + enforced 2FA)
+    // and servers with email/2FA disabled.
+    const checkEmail = page.getByRole('heading', { name: 'Check your email' }).first()
+    const chatComposer = page.getByTestId('text-input')
+    const signInHeading = page.getByRole('heading', { name: /welcome|sign in/i }).first()
+    const twoFactorHeading = page.getByRole('heading', { name: 'Set up two-factor' }).first()
+    await checkEmail.or(chatComposer).or(signInHeading).or(twoFactorHeading).waitFor({
+      timeout: 30_000,
+    })
+
+    if (await checkEmail.isVisible().catch(() => false)) {
+      const verifyMail = await mail.waitFor(DEMO_USER.email, seen)
+      await page.goto(extractLink(verifyMail.data, '/verify', baseURL))
+      await waitForAuthHeading(page, 'Confirm your email')
+      await page.getByRole('button', { name: 'Confirm email' }).click()
+      await waitForAuthHeading(page, 'Email verified')
+      await signIn(page, baseURL, DEMO_USER.password)
+      await chatComposer.or(twoFactorHeading).waitFor({ timeout: 30_000 })
+    } else if (await signInHeading.isVisible().catch(() => false)) {
+      await signIn(page, baseURL, DEMO_USER.password)
+      await chatComposer.or(twoFactorHeading).waitFor({ timeout: 30_000 })
+    }
+
+    if (await twoFactorHeading.isVisible().catch(() => false)) {
+      await page.getByRole('button', { name: 'Generate QR code' }).click()
+      await page.locator('[data-testid="two-factor-setup-phase"] svg').first().waitFor()
+      const secretText = (
+        await page.getByTestId('two-factor-setup-phase').locator('.font-mono').first().innerText()
+      ).replaceAll(/\s+/g, '')
+      if (!secretText) {
+        throw new Error('Could not read the two-factor secret from the setup screen')
+      }
+      const secret = base32Decode(secretText)
+      await page.getByRole('button', { name: 'Next' }).click()
+      await waitForAuthHeading(page, 'Enter the 6-digit code')
+      await typeCode(page, await freshCode(page, secret))
+      await page.getByRole('button', { name: 'Verify' }).click()
+      await waitForAuthHeading(page, 'Save your backup codes')
+      const download = page.waitForEvent('download')
+      await page.getByRole('button', { name: 'Download' }).click()
+      await download
+      await page.getByRole('button', { name: 'Continue' }).click()
+    }
+
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed' })
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await page.waitForTimeout(1500)
+    await blurActive(page)
+    await page.mouse.move(1, 1)
+    await page.waitForTimeout(400)
+    await shoot('interface-new-chat-screen')
+    return
+  }
+
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
 
   // --- Sign in screen -------------------------------------------------------
@@ -156,7 +264,7 @@ export default async function gettingStarted({
   await page.waitForURL(/\/c\//, { timeout: 30_000 })
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
   await page.waitForTimeout(1500)
-  await shoot('interface-new-chat')
+  await shoot('interface-new-chat-screen')
 
   if (conversationId) {
     await page.goto(`${baseURL}/c/${conversationId}`)

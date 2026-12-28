@@ -7,9 +7,10 @@
  * The demo account is made a regular user, so no admin-only controls show.
  */
 import type { Page } from 'playwright'
-import { DEMO_USER, base32Decode, totp } from '../lib'
+import { DEMO_USER, base32Decode, mongosh, totp } from '../lib'
 import type { GuideContext } from './types'
 import {
+  SEED_SCRIPT,
   blurActive,
   freshDemoAccount,
   openSettings,
@@ -17,6 +18,7 @@ import {
   settingsContentHeight,
   settingsPanel,
 } from './account'
+import { signUp } from './chatting'
 
 /** Tall enough that every tab fits in the panel without scrolling. */
 const TALL = { width: 1280, height: 2000 }
@@ -66,7 +68,89 @@ async function closeTopDialog(page: Page): Promise<void> {
 }
 
 export default async function settings(ctx: GuideContext) {
-  const { page, shoot } = ctx
+  const { page, baseURL, mongoURI, shoot } = ctx
+  if (process.env.GUIDE_STEPS?.trim() === 'delete-account-files') {
+    try {
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+      await signUp(page, baseURL)
+      mongosh(mongoURI, SEED_SCRIPT, {
+        GUIDE_EMAIL: DEMO_USER.email,
+        ACTION: 'seed',
+        ROLE: 'USER',
+      })
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'lock-demo-files' })
+      await page.reload()
+      await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+      await openSettings(page, 'Account')
+      const panel = settingsPanel(page)
+      await panel.getByRole('button', { name: 'Delete account' }).click()
+      const dialog = topDialog(page)
+      const emailInput = dialog.locator('#email-confirm-input')
+      await emailInput.waitFor({ timeout: 15_000 })
+      await emailInput.fill(DEMO_USER.email)
+      await dialog.getByRole('button', { name: /Permanently delete my account/i }).click()
+      const alert = dialog.getByRole('alert')
+      await alert.waitFor({ timeout: 15_000 })
+      await alert.getByText(/quarterly-report\.pdf/).waitFor({ timeout: 10_000 })
+      await alert.getByText(/budget-2026\.csv/).waitFor({ timeout: 10_000 })
+      await settle(page)
+      await shoot('account-delete-files', { clip: dialog, padding: 0 })
+    } finally {
+      // Always clean up the throwaway demo account and its seeded file records.
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    }
+    return
+  }
+  if (process.env.GUIDE_STEPS?.trim() === 'two-factor') {
+    try {
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+      await signUp(page, baseURL)
+      mongosh(mongoURI, SEED_SCRIPT, {
+        GUIDE_EMAIL: DEMO_USER.email,
+        ACTION: 'seed',
+        ROLE: 'USER',
+        EXTRAS: '1',
+      })
+      await page.reload()
+      await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+      await page.setViewportSize(TALL)
+      await openSettings(page, 'Account')
+      const panel = settingsPanel(page)
+      await panel.getByRole('button', { name: 'Enable 2FA' }).click()
+      await topDialog(page).getByRole('button', { name: 'Generate QR code' }).waitFor()
+      await settle(page)
+      await shoot('account-2fa-setup-start', { clip: topDialog(page), padding: 0 })
+      await topDialog(page).getByRole('button', { name: 'Generate QR code' }).click()
+      const secretInput = topDialog(page).getByRole('textbox', { name: 'Secret key' })
+      await secretInput.waitFor()
+      await settle(page)
+      await shoot('account-2fa-setup-qr', { clip: topDialog(page), padding: 0 })
+      const secret = base32Decode((await secretInput.inputValue()).replaceAll(/\s+/g, ''))
+      await topDialog(page).getByRole('button', { name: 'Continue' }).click()
+      const otp = topDialog(page).locator('input[data-input-otp]').first()
+      await otp.waitFor()
+      const remaining = 30 - (Math.floor(Date.now() / 1000) % 30)
+      if (remaining < 8) {
+        await page.waitForTimeout((remaining + 1) * 1000)
+      }
+      await otp.click()
+      await page.keyboard.type(totp(secret))
+      await settle(page)
+      await shoot('account-2fa-setup-verify', { clip: topDialog(page), padding: 0 })
+      await topDialog(page).getByRole('button', { name: 'Verify' }).click()
+      await topDialog(page)
+        .getByRole('button', { name: /Download/ })
+        .waitFor()
+      await page.waitForTimeout(6000)
+      await settle(page)
+      await shoot('account-2fa-setup-backup', { clip: topDialog(page), padding: 0 })
+    } finally {
+      // Delete the throwaway demo account so its 2FA secret and backup codes do not linger.
+      mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
+    }
+    return
+  }
+
   await freshDemoAccount(ctx, { ROLE: 'USER', EXTRAS: '1' })
 
   // --- Overview and search --------------------------------------------------

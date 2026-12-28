@@ -10,10 +10,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Locator, Page } from 'playwright'
-import { DEMO_USER, mongosh } from '../lib'
+import {
+  DEMO_USER,
+  DESKTOP,
+  DEVICE_SCALE_FACTOR,
+  createShooter,
+  hideDevOverlays,
+  mongosh,
+} from '../lib'
 import type { ScriptedReply } from '../lib'
 import type { GuideContext } from './types'
-import { SEED_SCRIPT, blurActive } from './account'
+import { SEED_SCRIPT, blurActive, openSettings, selectTab } from './account'
 import { send, signUp, waitForReply } from './chatting'
 
 const SALES_FILE = 'market-sales.csv'
@@ -403,9 +410,560 @@ async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<v
   await shoot('agent-artifacts', { clip: artifacts, padding: 24 })
 }
 
+const PRICING_ARTIFACT_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pricing Page</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 28px 24px 40px;
+    }
+    header { text-align: center; margin-bottom: 24px; }
+    header h1 { font-size: 26px; font-weight: 700; margin-bottom: 6px; }
+    header p { font-size: 14px; color: #475569; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      max-width: 680px;
+      margin: 0 auto;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      padding: 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card h2 { font-size: 16px; font-weight: 600; }
+    .price { font-size: 26px; font-weight: 700; }
+    .price span { font-size: 13px; font-weight: 400; color: #64748b; }
+    ul { list-style: none; font-size: 13px; color: #334155; display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+    button {
+      margin-top: auto;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: #0f172a;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #pro button {
+      background: #0f766e;
+      border-color: #0f766e;
+      color: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Simple pricing</h1>
+    <p>Pick the plan that fits your team.</p>
+  </header>
+  <main class="grid">
+    <section id="starter" class="card">
+      <h2>Starter</h2>
+      <p class="price">$9<span>/mo</span></p>
+      <ul>
+        <li>3 projects</li>
+        <li>Email support</li>
+        <li>Weekly exports</li>
+      </ul>
+      <button type="button">Get started</button>
+    </section>
+    <section id="pro" class="card">
+      <h2>Pro</h2>
+      <p class="price">$29<span>/mo</span></p>
+      <ul>
+        <li>Unlimited projects</li>
+        <li>Priority support</li>
+        <li>Daily exports</li>
+      </ul>
+      <button id="pro-cta" type="button">Buy now</button>
+    </section>
+    <section id="team" class="card">
+      <h2>Team</h2>
+      <p class="price">$79<span>/mo</span></p>
+      <ul>
+        <li>Shared workspaces</li>
+        <li>Role permissions</li>
+        <li>Audit logs</li>
+      </ul>
+      <button type="button">Contact sales</button>
+    </section>
+  </main>
+</body>
+</html>`
+
+const DEMO_FINGERPRINT = 'a7f3c91e4b2d8056f1c4e9a2b7d30854c6e1f2a9d4b8c3e7f0152a6b9c8d4e1f'
+const DEMO_PUBLIC_ARTIFACT_URL = 'https://chat.example.com/share/artifact/demo-pricing-page'
+
+async function apiPost<T>(page: Page, path: string, body: unknown): Promise<T> {
+  return page.evaluate(
+    async ([url, payload]) => {
+      const refresh = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+      const { token } = (await refresh.json()) as { token: string }
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        throw new Error(`POST ${url} failed: ${res.status} ${await res.text()}`)
+      }
+      return (await res.json()) as T
+    },
+    [path, body] as const,
+  )
+}
+
+async function dragOnSketch(
+  page: Page,
+  sketch: Locator,
+  from: [number, number],
+  to: [number, number],
+): Promise<void> {
+  const box = await sketch.boundingBox()
+  if (!box) {
+    throw new Error('Exhibit sketch canvas is not visible')
+  }
+  await page.mouse.move(box.x + from[0], box.y + from[1])
+  await page.mouse.down()
+  await page.mouse.move(box.x + (from[0] + to[0]) / 2, box.y + (from[1] + to[1]) / 2, { steps: 6 })
+  await page.mouse.move(box.x + to[0], box.y + to[1], { steps: 6 })
+  await page.mouse.up()
+}
+
+/**
+ * Artifact Library markup toolbar and kept notes beside a chat.
+ * Requires `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.markup.enabled: true`,
+ * and `exhibits.markup.keep: true`.
+ */
+async function artifactMarkupAndNotes({
+  page,
+  baseURL,
+  mongoURI,
+  shoot,
+}: GuideContext): Promise<void> {
+  await newChat(page, baseURL)
+  const createdAgent = await apiPost<{ id: string }>(page, '/api/agents', {
+    name: 'Design Assistant',
+    description: 'Builds and refines web pages in the Artifact Library',
+    provider: 'openAI',
+    model: 'gpt-4o',
+    instructions: 'Build clean, responsive HTML pages.',
+    tools: ['artifact_tools'],
+  })
+  const created = await apiPost<{ artifact: { artifactId: string; title: string } }>(
+    page,
+    '/api/artifacts',
+    {
+      title: 'Pricing Page',
+      kind: 'html',
+      entry: 'index.html',
+      files: [{ path: 'index.html', content: PRICING_ARTIFACT_HTML, encoding: 'utf8' }],
+    },
+  )
+  const { artifactId } = created.artifact
+  const seeded = mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'artifact-chat',
+    ARTIFACT_ID: artifactId,
+    ARTIFACT_TITLE: 'Pricing Page',
+    ARTIFACT_KIND: 'html',
+    AGENT_ID: createdAgent.id,
+    AGENT_NAME: 'Design Assistant',
+  })
+  const conversationId = /ARTIFACT_CONVERSATION=(\S+)/.exec(seeded)?.[1]
+  if (!conversationId) {
+    throw new Error(`Expected ARTIFACT_CONVERSATION in seed output, got: ${seeded}`)
+  }
+
+  await page.goto(`${baseURL}/c/${conversationId}`)
+  await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(1200)
+  // Collapse sidebar so the chat and artifact panel share the full desktop width cleanly.
+  const closeSidebar = page.getByRole('button', { name: 'Close sidebar' })
+  if (await closeSidebar.isVisible().catch(() => false)) {
+    await closeSidebar.click()
+    await page.waitForTimeout(400)
+  }
+
+  await page
+    .getByRole('button', { name: /Pricing Page.*Version 1/ })
+    .first()
+    .click()
+  const markBtn = page.getByRole('button', { name: 'Mark for the agent' })
+  await markBtn.waitFor({ timeout: 30_000 })
+  const previewFrame = page.frameLocator('iframe').frameLocator('iframe')
+  await previewFrame.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  await markBtn.click()
+  const sketch = page.getByTestId('exhibit-sketch')
+  await sketch.waitFor({ timeout: 15_000 })
+  await page.waitForTimeout(600)
+
+  const sketchBox = await sketch.boundingBox()
+  const proBox = await previewFrame.locator('#pro').boundingBox()
+  const ctaBox = await previewFrame.locator('#pro-cta').boundingBox()
+  if (!sketchBox || !proBox || !ctaBox) {
+    throw new Error('Could not locate preview elements for artifact markup')
+  }
+
+  // Mark 1: Box around the Pro card.
+  await page.getByRole('button', { name: 'Box', exact: true }).click()
+  await dragOnSketch(
+    page,
+    sketch,
+    [proBox.x - sketchBox.x - 4, proBox.y - sketchBox.y - 4],
+    [proBox.x - sketchBox.x + proBox.width + 4, proBox.y - sketchBox.y + proBox.height + 4],
+  )
+  const noteInputs = page.getByRole('textbox', { name: /^Note for mark/ })
+  await noteInputs.nth(0).waitFor({ timeout: 10_000 })
+  await noteInputs.nth(0).fill('Highlight the Pro card')
+
+  // Mark 2: Arrow pointing to the Pro button.
+  await page.getByRole('button', { name: 'Arrow', exact: true }).click()
+  const ctaTargetX = ctaBox.x - sketchBox.x + ctaBox.width / 2
+  const ctaTargetY = ctaBox.y - sketchBox.y + ctaBox.height + 4
+  await dragOnSketch(
+    page,
+    sketch,
+    [ctaTargetX + 55, Math.min(sketchBox.height - 20, ctaTargetY + 46)],
+    [ctaTargetX + 6, ctaTargetY],
+  )
+  await noteInputs.nth(1).waitFor({ timeout: 10_000 })
+  await noteInputs.nth(1).fill('Rename button to Start trial')
+
+  await page.getByRole('button', { name: 'Keep on artifact', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Add to message', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Note on a place', exact: true }).waitFor()
+  await blurActive(page)
+  await settle(page, 800)
+  await snapshot(page, 'artifact-markup')
+  await shoot('artifact-markup')
+
+  // Keep the notes on the artifact so the Notes panel opens with both kept notes.
+  await page.getByRole('button', { name: 'Keep on artifact', exact: true }).click()
+  const notesRegion = page.getByRole('region', { name: 'Notes' })
+  await notesRegion.waitFor({ timeout: 20_000 })
+  await notesRegion.getByText('Highlight the Pro card').waitFor({ timeout: 15_000 })
+  await notesRegion.getByText('Rename button to Start trial').waitFor({ timeout: 15_000 })
+  await notesRegion.getByRole('button', { name: 'Add a note', exact: true }).waitFor()
+  await notesRegion.getByRole('button', { name: 'Add to message', exact: true }).waitFor()
+  await blurActive(page)
+  await settle(page, 800)
+  await snapshot(page, 'artifact-notes')
+  await shoot('artifact-notes')
+}
+
+/**
+ * Connect your own computer: Settings > Data controls > Code environments dialog, and the
+ * /code/setup/:attemptId approval page. Uses mocked /api/code-environments* responses matching
+ * the real response schemas because no live Code API worker bridge runs during docs capture.
+ */
+async function connectYourComputer({ page, baseURL, shoot }: GuideContext): Promise<void> {
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+  await page.route('**/api/code-environments', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue()
+      return
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        controlPlanes: [{ id: 'personal-computers', name: 'Personal computers' }],
+        environments: [
+          {
+            resourceId: 'resource-demo-laptop',
+            id: 'work-laptop',
+            name: 'Work laptop',
+            type: 'attached',
+            canEdit: true,
+            canDelete: true,
+          },
+        ],
+        setupInstance: 'https://chat.example.com',
+      }),
+    })
+  })
+  await page.route('**/api/code-environments/work-laptop/status', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        environmentId: 'work-laptop',
+        status: 'ready',
+        sandboxProfile: 'native-srt',
+        runtimes: ['bash'],
+      }),
+    })
+  })
+  await page.route('**/api/code-environments/setup/demo-setup-attempt', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        version: 1,
+        attemptId: 'demo-setup-attempt',
+        status: 'pending',
+        expiresAt,
+        verificationCode: '482917',
+        machineName: 'Work laptop',
+        workspace: { type: 'directory' },
+        allowWorkspaceWrites: true,
+        allowWorkspaceCommands: true,
+        keyFingerprint: DEMO_FINGERPRINT,
+        controlPlanes: [{ id: 'personal-computers', name: 'Personal computers' }],
+      }),
+    })
+  })
+
+  try {
+    await newChat(page, baseURL)
+    await openSettings(page)
+    await selectTab(page, 'Data controls')
+    const manageBtn = page.getByRole('button', { name: 'Code environments' })
+    await manageBtn.waitFor({ timeout: 15_000 })
+    await manageBtn.click()
+    const dialog = page.locator('[role="dialog"][data-state="open"]').last()
+    await dialog.getByText('Connect a computer', { exact: true }).waitFor({ timeout: 15_000 })
+    await dialog.getByText('Work laptop', { exact: true }).waitFor({ timeout: 15_000 })
+    await dialog.getByText('Ready', { exact: true }).waitFor({ timeout: 15_000 })
+    await blurActive(page)
+    await settle(page, 600)
+    await snapshot(page, 'connect-computer-settings')
+    await shoot('connect-computer-settings', { clip: dialog, padding: 24 })
+    await page.keyboard.press('Escape')
+
+    await page.goto(`${baseURL}/code/setup/demo-setup-attempt`)
+    await page.getByRole('heading', { name: 'Approve machine setup' }).waitFor({ timeout: 30_000 })
+    await page.getByText('Work laptop', { exact: true }).waitFor()
+    await page.getByText('482917', { exact: true }).waitFor()
+    await page.getByText(DEMO_FINGERPRINT, { exact: true }).waitFor()
+    await page.getByRole('button', { name: 'Approve setup' }).waitFor()
+    await page.getByRole('button', { name: 'Deny setup' }).waitFor()
+    await blurActive(page)
+    await settle(page, 600)
+    await snapshot(page, 'connect-computer-approve')
+    await shoot('connect-computer-approve')
+  } finally {
+    await page.unroute('**/api/code-environments')
+    await page.unroute('**/api/code-environments/work-laptop/status')
+    await page.unroute('**/api/code-environments/setup/demo-setup-attempt')
+  }
+}
+
+/**
+ * Artifact Library public links: the Share dialog with Anyone with the link and the When the link
+ * ends menu open (`maxDays: 90`, `defaultDays: 30`), the Share dialog after creating the link
+ * (with the public address rewritten to a demo host and the live-data notice visible), the
+ * Public link button and Artifact Library Public link tag, and the visitor page without sign-in.
+ * Requires `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.live.enabled: true`,
+ * `exhibits.publicLinks` (`enabled: true`, `defaultDays: 30`, `maxDays: 90`),
+ * `ALLOW_SHARED_LINKS=true`, and `interface.artifacts` (`use`, `create`, `share`, `public`).
+ */
+async function artifactPublicLinks({
+  page,
+  baseURL,
+  mongoURI,
+  shoot,
+}: GuideContext): Promise<void> {
+  await newChat(page, baseURL)
+  const created = await apiPost<{ artifact: { artifactId: string; title: string } }>(
+    page,
+    '/api/artifacts',
+    {
+      title: 'Pricing Page',
+      kind: 'html',
+      entry: 'index.html',
+      files: [{ path: 'index.html', content: PRICING_ARTIFACT_HTML, encoding: 'utf8' }],
+    },
+  )
+  const { artifactId } = created.artifact
+  await apiPost<{ artifact: { artifactId: string; title: string } }>(page, '/api/artifacts', {
+    title: 'Release Checklist',
+    kind: 'document',
+    entry: 'index.md',
+    files: [
+      {
+        path: 'index.md',
+        content: '# Release Checklist\n\n- Confirm changelog notes\n- Verify demo screenshots\n',
+        encoding: 'utf8',
+      },
+    ],
+  })
+
+  await page.goto(`${baseURL}/a/${artifactId}`)
+  const previewFrame = page.frameLocator('iframe').frameLocator('iframe')
+  await previewFrame.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const shareBtn = page.getByRole('button', { name: /^(Only you|Shared|All users|Share)/ }).first()
+  await shareBtn.waitFor({ timeout: 15_000 })
+  await shareBtn.click()
+
+  const dialog = page.locator('[role="dialog"][data-state="open"]').last()
+  const publicHeading = dialog.getByRole('heading', { name: 'Anyone with the link' })
+  await publicHeading.waitFor({ timeout: 15_000 })
+  const makeBtn = dialog.getByRole('button', { name: 'Make public link', exact: true })
+  await makeBtn.waitFor({ timeout: 15_000 })
+  await makeBtn.scrollIntoViewIfNeeded()
+  await page.waitForTimeout(400)
+
+  // Open the "When the link ends" menu before creating the link so Default end (30 days) and the
+  // maxDays: 90 ceiling are visible together.
+  const endMenu = dialog.getByRole('combobox', { name: 'When the link ends' })
+  await endMenu.click()
+  const listbox = page.getByRole('listbox').last()
+  await listbox.waitFor({ timeout: 10_000 })
+  await listbox.getByRole('option', { name: 'Default end (30 days)', exact: true }).waitFor()
+  await listbox.getByRole('option', { name: '90 days', exact: true }).waitFor()
+  const offered = await listbox.getByRole('option').allTextContents()
+  if (offered.some((text) => text.includes('365 days') || text.includes('No end'))) {
+    throw new Error(`Expected maxDays: 90 to hide 365 days and No end, got: ${offered.join(', ')}`)
+  }
+  await settle(page, 500)
+  await snapshot(page, 'artifact-public-link-menu')
+  await shoot('artifact-public-link-menu', { clip: [dialog, listbox], padding: 24 })
+
+  // Close the dropdown and create the real public link.
+  await page.keyboard.press('Escape')
+  await listbox.waitFor({ state: 'hidden' })
+  await makeBtn.click()
+
+  const addressInput = dialog.getByRole('textbox', { name: 'Public address' })
+  await addressInput.waitFor({ timeout: 15_000 })
+  const realPublicUrl = await addressInput.inputValue()
+  if (!/\/share\/artifact\/[A-Za-z0-9_-]{32}$/.test(realPublicUrl)) {
+    throw new Error(`Unexpected public artifact URL: ${realPublicUrl}`)
+  }
+
+  // Close the Share dialog to capture the clean Public link button on the artifact page
+  // (before marking the artifact as live-data).
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden', timeout: 10_000 })
+  const publicLinkBtn = page.locator('button', { hasText: 'Public link' }).first()
+  await publicLinkBtn.waitFor({ timeout: 15_000 })
+  await page.waitForTimeout(300)
+  await blurActive(page)
+  await page.mouse.move(1, 1)
+  await page.mouse.click(400, 120)
+  await settle(page, 600)
+  await snapshot(page, 'artifact-public-link-page')
+  await shoot('artifact-public-link-page')
+
+  // Mark the artifact as reading live data so the reopened Share dialog shows the live-data note
+  // under Anyone with the link alongside the active public link.
+  mongosh(mongoURI, SEED_SCRIPT, {
+    GUIDE_EMAIL: DEMO_USER.email,
+    ACTION: 'mark-artifact-live',
+    ARTIFACT_ID: artifactId,
+  })
+  await page.setViewportSize({ width: 1280, height: 920 })
+  await page.goto(`${baseURL}/a/${artifactId}`)
+  const livePreview = page.frameLocator('iframe').frameLocator('iframe')
+  await livePreview.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(500)
+  await page.locator('button', { hasText: 'Public link' }).first().click()
+  const activeDialog = page.locator('[role="dialog"][data-state="open"]').last()
+  const activeAddress = activeDialog.getByRole('textbox', { name: 'Public address' })
+  await activeAddress.waitFor({ timeout: 15_000 })
+  await activeDialog.getByText(/Shows version 1/).waitFor({ timeout: 10_000 })
+  await activeDialog.getByText(/Visitors do not get its live data\./).waitFor({ timeout: 10_000 })
+  await activeDialog.getByRole('button', { name: 'Withdraw link', exact: true }).waitFor()
+  await activeDialog
+    .getByRole('button', { name: 'Withdraw link', exact: true })
+    .scrollIntoViewIfNeeded()
+  await page.waitForTimeout(400)
+  // Replace the local host and real link ID in the input so no real host name appears in the shot.
+  await activeAddress.evaluate((node, demoUrl) => {
+    const input = node as HTMLInputElement
+    input.value = demoUrl
+    input.setAttribute('value', demoUrl)
+    input.setSelectionRange(0, 0)
+    input.blur()
+  }, DEMO_PUBLIC_ARTIFACT_URL)
+  await activeDialog.getByRole('heading', { name: /Share Pricing Page/ }).click()
+  await blurActive(page)
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
+  await settle(page, 500)
+  await snapshot(page, 'artifact-public-link-active')
+  await shoot('artifact-public-link-active', { clip: activeDialog, padding: 24 })
+  await page.setViewportSize(DESKTOP)
+
+  // Open the real public link in a clean unauthenticated browser context to capture the visitor page.
+  const browser = page.context().browser()
+  if (!browser) {
+    throw new Error('Browser instance unavailable for visitor page screenshot')
+  }
+  const visitorContext = await browser.newContext({
+    viewport: DESKTOP,
+    deviceScaleFactor: DEVICE_SCALE_FACTOR,
+    colorScheme: 'light',
+    locale: 'en-US',
+    timezoneId: 'UTC',
+  })
+  try {
+    await visitorContext.addInitScript(hideDevOverlays)
+    const visitorPage = await visitorContext.newPage()
+    const { shoot: shootVisitor } = createShooter(visitorPage, 'code-and-artifacts')
+    await visitorPage.goto(realPublicUrl)
+    await visitorPage.getByRole('heading', { name: 'Pricing Page', exact: true }).waitFor({
+      timeout: 30_000,
+    })
+    await visitorPage
+      .getByText(/Made by a user of LibreChat\. Not checked by LibreChat\./)
+      .waitFor({
+        timeout: 15_000,
+      })
+    const visitorFrame = visitorPage.frameLocator('iframe').frameLocator('iframe')
+    await visitorFrame.getByRole('heading', { name: 'Simple pricing' }).waitFor({ timeout: 30_000 })
+    await settle(visitorPage, 800)
+    await snapshot(visitorPage, 'artifact-public-link-visitor')
+    await shootVisitor('artifact-public-link-visitor')
+  } finally {
+    await visitorContext.close()
+  }
+}
+
 export default async function codeAndArtifacts(ctx: GuideContext) {
   const { page, baseURL, mongoURI, startModel } = ctx
-  await startModel(REPLIES)
+  const allSteps = [
+    'agent',
+    'run-code',
+    'code-blocks',
+    'artifacts',
+    'markup',
+    'public-links',
+    'connect-computer',
+  ]
+  const requested = process.env.GUIDE_STEPS?.trim()
+  const steps = requested ? requested.split(',').map((s) => s.trim()) : allSteps
+  const unknown = steps.filter((s) => !allSteps.includes(s))
+  if (unknown.length > 0) {
+    throw new Error(`Unknown GUIDE_STEPS: ${unknown.join(', ')}. Use ${allSteps.join(', ')}.`)
+  }
+  const needsModel = steps.some((s) => ['run-code', 'code-blocks', 'artifacts'].includes(s))
+  if (needsModel) {
+    await startModel(REPLIES)
+  }
   const dir = mkdtempSync(join(tmpdir(), 'guide-code-'))
   const sales = join(dir, SALES_FILE)
   writeFileSync(
@@ -417,10 +975,13 @@ export default async function codeAndArtifacts(ctx: GuideContext) {
     await signUp(page, baseURL)
     mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'seed', ROLE: 'USER' })
     await page.reload()
-    await toolsOnAnAgent(ctx)
-    await runCodeInChat(ctx, sales)
-    await codeBlocks(ctx)
-    await artifactsInChat(ctx)
+    if (steps.includes('agent')) await toolsOnAnAgent(ctx)
+    if (steps.includes('run-code')) await runCodeInChat(ctx, sales)
+    if (steps.includes('code-blocks')) await codeBlocks(ctx)
+    if (steps.includes('artifacts')) await artifactsInChat(ctx)
+    if (steps.includes('markup')) await artifactMarkupAndNotes(ctx)
+    if (steps.includes('public-links')) await artifactPublicLinks(ctx)
+    if (steps.includes('connect-computer')) await connectYourComputer(ctx)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

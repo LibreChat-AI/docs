@@ -1,5 +1,6 @@
 import { defineI18nUI } from 'fumadocs-ui/i18n'
 import { i18n, LOCALE_NAMES } from '@/lib/i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 import { zh } from '@/lib/ui-translations/zh'
 import { es } from '@/lib/ui-translations/es'
 import { fr } from '@/lib/ui-translations/fr'
@@ -100,7 +101,10 @@ const en = {
       contribute: 'Contribute',
     },
     items: {
-      quickStart: { title: 'Quick Start', description: 'Docker setup in 5 minutes' },
+      quickStart: {
+        title: 'Quick Start',
+        description: 'Set up LibreChat with Docker, npm, or Railway',
+      },
       local: { title: 'Local Installation', description: 'Docker, npm, and Helm Chart' },
       remote: { title: 'Remote Hosting', description: 'DigitalOcean, Railway, and more' },
       configuration: {
@@ -124,7 +128,6 @@ const en = {
     methods: {
       docker: {
         tag: 'Recommended',
-        time: '~5 min',
         description: 'Everything included — MongoDB, MeiliSearch, and RAG API run automatically.',
         steps: [
           'Clone the repository',
@@ -136,7 +139,6 @@ const en = {
       },
       npm: {
         tag: '',
-        time: '~20 min',
         description:
           'Manual setup with Node.js. Requires separate MongoDB and MeiliSearch instances.',
         steps: [
@@ -145,11 +147,10 @@ const en = {
           'Run npm run backend',
           'Open localhost:3080 and register',
         ],
-        prereqs: ['Node.js v24.22.1', 'MongoDB instance'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'MongoDB instance'],
       },
       railway: {
         tag: 'One-click',
-        time: '~3 min',
         description:
           'Deploy to the cloud instantly. No local setup, no Docker, no servers to manage.',
         steps: ['Click the deploy button', 'Connect your GitHub', 'Set environment variables'],
@@ -368,7 +369,7 @@ const en = {
     githubAria: 'LibreChat on GitHub',
     discordAria: 'LibreChat on Discord',
     ctaHeading: 'Start building with LibreChat',
-    ctaSubtitle: 'Get up and running in minutes with our quickstart guide',
+    ctaSubtitle: 'Get up and running with our quickstart guide',
     quickstartGuide: 'Quickstart Guide',
     quickstartAria: 'Read the quickstart guide',
   },

@@ -3,6 +3,7 @@ import type { SearchClient } from 'fumadocs-core/search/client'
 import { SEARCH_LANGUAGE_BY_LOCALE } from '@/lib/search-languages'
 import { searchRanked } from '@/lib/search-ranking'
 import { getDocsSearchApiConfig, withDocsSearchApi } from '@/lib/docs-search-api'
+import { unpackSearchIndex, type PackedSearchIndex } from '@/lib/search-index'
 
 /**
  * Build the same locale-specific tokenizer used by the static search route.
@@ -49,11 +50,11 @@ function getLocaleDB(locale: string): Promise<AnyOrama | undefined> {
     cached = (async () => {
       const res = await fetch(`/api/search/${encodeURIComponent(locale)}`)
       if (!res.ok) throw new Error(`failed to fetch search index for "${locale}": ${res.status}`)
-      const exported = (await res.json()) as { data: Record<string, unknown> }
+      const exported = (await res.json()) as { data: Record<string, PackedSearchIndex> }
       const data = exported.data[locale]
       if (!data) return undefined
       const db = await initOrama(locale)
-      load(db, data as Parameters<typeof load>[1])
+      load(db, unpackSearchIndex(data) as Parameters<typeof load>[1])
       return db
     })()
     cached.catch(() => dbCache.delete(locale))

@@ -4,6 +4,7 @@ Captures the screenshots for the end-user guides in `content/docs/user_guides/` 
 
 ```bash
 pnpm guide-shots getting-started
+pnpm guide-shots quick-start
 pnpm guide-shots settings
 pnpm guide-shots integrations
 pnpm guide-shots tool-approval
@@ -11,19 +12,31 @@ pnpm guide-shots prompts
 pnpm guide-shots memories
 pnpm guide-shots chatting
 pnpm guide-shots conversation-summary
+pnpm guide-shots discord
 pnpm guide-shots models
 pnpm guide-shots files
 pnpm guide-shots code-and-artifacts
 pnpm guide-shots agents
 pnpm guide-shots automations
+pnpm guide-shots banner
+pnpm guide-shots image-gen
+pnpm guide-shots adaptive-skills
+pnpm guide-shots admin-panel
+pnpm guide-shots agent-plugins
 pnpm guide-shots projects
+pnpm guide-shots pull-requests
 pnpm guide-shots sharing-and-organizing
 pnpm guide-shots skills
+pnpm guide-shots slack-manual
+pnpm guide-shots subagents
 pnpm guide-shots mcp
 pnpm guide-shots marketplace
 pnpm guide-shots agent-marketplace
 pnpm guide-shots agent-categories
 pnpm guide-shots voice
+pnpm guide-shots insights
+pnpm guide-shots playground
+pnpm guide-shots a2a-agents
 ```
 
 Each step is saved twice, as `public/images/user_guides/<guide>/<step>-light.webp` and `<step>-dark.webp`, at 1280x800 and a 2x device scale. Auth screens are cropped to their centered card; app screens keep the full window. Pages show them with `<ThemeImage>`, which swaps the variant with the site theme.
@@ -85,7 +98,7 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
 
    `fixtures/tool-approval/` has all three: `librechat.yaml` (replace `${HELPDESK_MCP_SCRIPT}` with the absolute path of `mcp-helpdesk.mjs`, copied into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`), `mcp-helpdesk.mjs`, and `mock-openai.mjs` (`MOCK_PORT=4999 node mock-openai.mjs`, then `OPENAI_REVERSE_PROXY=http://127.0.0.1:4999/v1`).
 
-   The `prompts` target shoots the [Prompts](/docs/user_guides/prompts) guide and the Prompts feature page: the empty Prompts panel, the New prompt dialog with variables, category and command shortcut, the populated Prompts panel, the `/` menu in the composer, the variable fill-in dialog, a sent prompt and reply, Auto-send turned off, the Preview dialog, Edit prompt, Version history with Deploy, the Share dialog, and the Delete prompt dialog. It uses the same server and model stand-in as the `chatting` guide and needs no search service. It enables prompt sharing for regular users while the demo account is still an admin, then switches the account to a regular user.
+   The `prompts` target shoots the [Prompts](/docs/user_guides/prompts) guide and the Prompts feature page: the empty Prompts panel, the New prompt dialog with variables, category and command shortcut, the populated Prompts panel, the `/` menu in the composer, the variable fill-in dialog, a sent prompt and reply, Auto-send turned off, the Preview dialog, Edit prompt, Version history with Deploy, the Share dialog, the Delete prompt dialog, and the full-page prompt menu and Delete version confirmation (`GUIDE_STEPS=version-delete`). It uses the same server and model stand-in as the `chatting` guide and needs no search service. It enables prompt sharing for regular users while the demo account is still an admin, then switches the account to a regular user. Setting `GUIDE_STEPS=langfuse` shoots the read-only Langfuse prompt preview (`public/images/features/prompts/langfuse-prompt-preview-{light,dark}.webp`) against a built-in Langfuse stand-in on `GUIDE_LANGFUSE_PORT` (default `4016`), keeping the demo account an admin and requiring `LANGFUSE_PROMPT_SYNC_AVAILABLE=true`, `LANGFUSE_PUBLIC_KEY=pk-lf-demo`, `LANGFUSE_SECRET_KEY=sk-lf-demo`, and `LANGFUSE_BASE_URL=http://127.0.0.1:4016`.
 
    The `memories` target shoots the [Memories](/docs/user_guides/memories) guide and the User Memory feature page: the empty **Memories** tab in Settings, the **Memory** option in the composer's **+** menu, saving two memories in chat with the expanded action step and saved value, **Create memory**, the populated **Memories** tab with its **Usage** bar, **Edit memory**, **Delete memory**, and **Reference saved memories** switched off. It uses the same server and model stand-in as the `chatting` guide with a `memory` block in `librechat.yaml` (`disabled: false`, `tokenLimit: 2000`, `personalize: true`), switches the demo account to a regular user, and needs no search service.
 
@@ -97,16 +110,17 @@ GUIDE_MONGO_URI=<mongo-uri-with-db-name> \
 pnpm guide-shots getting-started
 ```
 
-| Variable             | Default               | Purpose                                                         |
-| -------------------- | --------------------- | --------------------------------------------------------------- |
-| `GUIDE_BASE_URL`     | LibreChat's default   | The LibreChat client (the Vite port when running a dev server)  |
-| `GUIDE_MONGO_URI`    | required              | The same database the server uses, including the database name  |
-| `GUIDE_SMTP_PORT`    | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
-| `GUIDE_BROWSER_PATH` | Playwright's Chromium | Path to another Chromium build                                  |
-| `GUIDE_MODEL_PORT`   | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
-| `GUIDE_RAG_PORT`     | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
-| `GUIDE_SPEECH_PORT`  | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
-| `GUIDE_MCP_PORT`     | `4013`                | Port of the demo MCP servers (the `mcp` guide)                  |
+| Variable              | Default               | Purpose                                                         |
+| --------------------- | --------------------- | --------------------------------------------------------------- |
+| `GUIDE_BASE_URL`      | LibreChat's default   | The LibreChat client (the Vite port when running a dev server)  |
+| `GUIDE_MONGO_URI`     | required              | The same database the server uses, including the database name  |
+| `GUIDE_SMTP_PORT`     | `2525`                | Port of the built-in mail sink; match the server's `EMAIL_PORT` |
+| `GUIDE_BROWSER_PATH`  | Playwright's Chromium | Path to another Chromium build                                  |
+| `GUIDE_MODEL_PORT`    | `4010`                | Port of the built-in model stand-in (the `chatting` guide)      |
+| `GUIDE_RAG_PORT`      | `4011`                | Port of the built-in RAG API stand-in (the `files` guide)       |
+| `GUIDE_SPEECH_PORT`   | `4012`                | Port of the built-in speech stand-in (the `voice` guide)        |
+| `GUIDE_MCP_PORT`      | `4013`                | Port of the demo MCP servers (the `mcp` guide)                  |
+| `GUIDE_LANGFUSE_PORT` | `4016`                | Port of the Langfuse stand-in (`GUIDE_STEPS=langfuse prompts`)  |
 
 Every run starts by deleting the demo account, so it can be repeated. Run it against a fresh server process when you can: sign-in, reset, and two-factor requests are rate limited, and the limits are kept in memory unless Redis is on.
 
@@ -123,7 +137,7 @@ Every run starts by deleting the demo account, so it can be repeated. Run it aga
 | `OPENAI_MODELS`                            | `gpt-4o,gpt-4o-mini,gpt-4.1`       | Public model names only; the guide chats with `gpt-4o`       |
 | `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
 
-Set `interface.contextCost: true` in `librechat.yaml` so the context popover shows **Last response** and **Cost so far**. Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are. The run also seeds one generic Slack-origin conversation (`#general` in `acme-demo`) directly in MongoDB to capture the sidebar Slack mark, header chip, and **Open in Slack** button.
+Set `interface.contextCost: true` in `librechat.yaml` so the context popover shows **Last response** and **Cost so far**. Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are. The run also seeds one generic Slack-origin conversation (`#general` in `acme-demo`) directly in MongoDB to capture the sidebar Slack mark, header chip, and **Open in Slack** button. With built client assets (`client/dist/index.html`) served directly by the backend and `interface.updateNotice: true` (default), it also simulates a newer `x-app-revision` response header to capture the sidebar update line and the collapsed rail update popover (`GUIDE_STEPS=update-notice`).
 
 ## The `conversation-summary` target
 
@@ -135,14 +149,16 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 
 ## The `files` guide
 
-`pnpm guide-shots files` shoots the attach menu, drag and drop, pasted text, attachment cards, a question about an image, the image viewer, the Session panel, the size limit notice, a file search upload, **Your files** in the attach menu, and the File library with its Sort menu, row actions, Move to Trash dialog and Trash. It uses the same server and model stand-in as the `chatting` guide, plus:
+`pnpm guide-shots files` shoots the attach menu, drag and drop, pasted text, attachment cards, a question about an image, the image viewer, the Session panel, the size limit notice, a file search upload, **Your files** in the attach menu, the File library with its Sort menu, row actions, Move to Trash dialog and Trash, and the **Edit area** viewer, desktop and phone editors, and **Original** / **New** comparison (`GUIDE_STEPS=edit-area` shoots only the area-edit screens). It uses the same server and model stand-in as the `chatting` guide, plus:
 
-| Setting                                     | Value                   | Why                                                                         |
-| ------------------------------------------- | ----------------------- | --------------------------------------------------------------------------- |
-| `RAG_API_URL`                               | `http://127.0.0.1:4011` | The script answers RAG API calls there, so **Upload for file search** works |
-| `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml` | A 5 MB limit, so a generated CSV triggers the size limit notice             |
+| Setting                                     | Value                       | Why                                                                         |
+| ------------------------------------------- | --------------------------- | --------------------------------------------------------------------------- |
+| `RAG_API_URL`                               | `http://127.0.0.1:4011`     | The script answers RAG API calls there, so **Upload for file search** works |
+| `IMAGE_GEN_OAI_API_KEY`                     | any placeholder (`sk-demo`) | Enables `image_edit_oai` on the demo agent                                  |
+| `IMAGE_GEN_OAI_BASEURL`                     | `http://127.0.0.1:4010/v1`  | Sends `/v1/images/edits` to the built-in stand-in                           |
+| `fileConfig.endpoints.openAI.fileSizeLimit` | `5` in `librechat.yaml`     | A 5 MB limit, so a generated CSV triggers the size limit notice             |
 
-Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, the landscape image and the oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
+Set `GUIDE_RAG_PORT` if 4011 is taken. The sample PDF, landscape image, coastal cove original and edited images, and oversized CSV are generated at run time, so no third-party file is involved, and no search service is needed.
 
 ## The `voice` guide
 
@@ -194,7 +210,7 @@ endpoints:
       allowAlways: true
 ```
 
-`fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review.
+`fixtures/agents/mcp-travel.mjs` is the MCP server, with one `save_itinerary` tool; copy it into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`. Leave the web search keys unset, so the builder asks for them. The run gives regular users permission to share agents through the roles API while the demo account is still the server's first (admin) account, then makes the account a regular user. The model stand-in answers the trip prompt with a `save_itinerary` call, and the agent's approval mode for the server is set to **Always ask** in the builder, so the call waits for review. It also seeds a conversation with a doubtful tool rating (`GUIDE_STEPS=tool-rating`) to shoot **1 to look at**, **Automatic check:**, **Look again**, and **It's fine**, and runs a real reply against the zero-dependency stand-in MCP server `fixtures/agents/mcp-notes.mjs` (`fixtures/agents/librechat-tool-notes.yaml`, `GUIDE_STEPS=tool-notes`) to shoot **nothing found**, **empty result**, and **timed out** with the group header counts.
 
 ## The `mcp` guide
 
@@ -222,11 +238,28 @@ The script plays the event source itself: it adds a webhook source and posts a s
 
 ## The `projects`, `sharing-and-organizing`, and `skills` targets
 
-- `pnpm guide-shots code-and-artifacts` shoots the [Running Code and Artifacts](/docs/user_guides/code_and_artifacts) guide and refreshes the [Code Interpreter](/docs/features/code_interpreter) and [Artifacts](/docs/features/artifacts) pages: the **Run code** and **Artifacts** switches, an attached CSV, the error after turning **Run code** off, code block buttons, **Wrap lines**, the Artifacts panel (preview, code, versions, shared chat, diagram export), and both tools on an agent. Uses the `chatting` server and model stand-in with `interface.runCode: true` and shared links on (`ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`). No code runs, so it needs no Code Interpreter service. The React preview loads the Sandpack bundler from the internet.
+- `pnpm guide-shots code-and-artifacts` shoots the [Running Code and Artifacts](/docs/user_guides/code_and_artifacts) guide and refreshes the [Code Interpreter](/docs/features/code_interpreter) and [Artifacts](/docs/features/artifacts) pages: the **Run code** and **Artifacts** switches, an attached CSV, the error after turning **Run code** off, code block buttons, **Wrap lines**, the Artifacts panel (preview, code, versions, shared chat, diagram export), Artifact Library markup and kept notes (`GUIDE_STEPS=markup`, needing `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.markup.enabled: true`, and `exhibits.markup.keep: true`), Artifact Library public links (`GUIDE_STEPS=public-links`, needing `exhibits.enabled: true`, `exhibits.origin.url`, `exhibits.live.enabled: true`, `exhibits.publicLinks` with `enabled: true`, `defaultDays: 30`, and `maxDays: 90`, `ALLOW_SHARED_LINKS=true`, and `interface.artifacts` sharing permissions; captures the **Public link** button on the artifact page and rewrites the local host to `https://chat.example.com/share/artifact/demo-pricing-page`), **Connect a computer** in Settings and the `/code/setup/:attemptId` approval page (`GUIDE_STEPS=connect-computer`, needing `stateful_code_sessions` in `endpoints.agents.capabilities`, with `/api/code-environments*` answered in the browser using demo payloads), and both tools on an agent. Uses the `chatting` server and model stand-in with `interface.runCode: true` and shared links on (`ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`). No code runs, so it needs no Code Interpreter service. The React preview loads the Sandpack bundler from the internet.
+- `pnpm guide-shots insights` shoots the `/workspace/insights` dashboard, **What to fix**, **Compare usage**, and **Tool results** cards for [Admin Insights](/docs/features/insights). Keeps the demo account as an admin, creates demo agents, prompts, and skills through the API, and seeds multi-day conversations, messages, transactions, item usage, tool results, and tool error/rating counts directly in MongoDB. Needs `fixtures/insights/librechat.yaml` (`interface.usageStats: true`, `interface.sidebarPresentation: workspace`, `endpoints.agents.toolRating.enabled: true`, and configured `helpdesk` and `analytics` MCP servers) and no model stand-in.
+- `pnpm guide-shots discord` shoots the Discord setup, channel binding, account linking, and Agent Builder **Channels** library screens into `public/images/features/agent_channels/` for [Agent Channels](/docs/features/agent_channels) and [Discord](/docs/features/agent_channels/discord). Needs `fixtures/discord/librechat.yaml` (`endpoints.agents.channels.enabled: true`, `slackApp.enabled: true`, `discord.enabled: true`) and placeholder `DISCORD_SERVICE_TOKEN` and `CHANNEL_SERVICE_TOKEN`. States that depend on Discord's API use mocked browser responses matching LibreChat's types with invented IDs. Needs no model stand-in.
+- `pnpm guide-shots slack-manual` shoots the Agent Builder **Channels** library (`channel-library-slack`) and the three-step **Connect to Slack** manual setup wizard (`manual-setup-create`, `manual-setup-credentials`, `manual-setup-activate`) into `public/images/features/agent_channels/` for [Manual Connection](/docs/features/agent_channels/slack/manual_setup). Needs `endpoints.agents.channels.enabled: true` (without `slackApp.enabled`) and a placeholder `CHANNEL_SERVICE_TOKEN`. Runs completely against the real server without mocked API responses or a model stand-in. Setting `GUIDE_STEPS=manual-manage` shoots `manual-manage-connection` (answering `GET /api/agents/:id/channels` and its manifest with demo payloads matching `AgentChannel` and `SlackChannelManifest`), and `GUIDE_STEPS=choose-slack-bot` (with `slackApp.enabled: true`) shoots `choose-slack-bot-dialog` (answering `GET /api/channels/workspaces` and `GET /api/agents/:id/channels` with demo payloads).
+- `pnpm guide-shots pull-requests` shoots `pr-header-ready` and `pr-sidebar-rows` into `public/images/pull-requests/` for [Conversation Pull Requests](/docs/features/pull_requests) and [Pull Requests configuration](/docs/configuration/pull_requests). Needs `endpoints.agents.pullRequests` enabled with a placeholder `GITHUB_PULL_REQUEST_TOKEN` and `allowedRepositories`; answers `GET /api/convos/:id/pull-request` and `POST /api/convos/pull-requests` with demo payloads matching `TConversationPullRequestResponse` and `TConversationPullRequestsResponse`.
+- `pnpm guide-shots subagents` shoots `subagent-activity` into `public/images/features/subagents/` for [Subagents](/docs/features/subagents). Creates demo `Docs Writer` and `Research Assistant` agents through the API, seeds the parent conversation, and answers `GET /api/convos/:id/subagents` and `GET /api/convos/:id/subagents/:threadId` with demo payloads matching `ParentSubagentIndex` and `SubagentThreadView`.
+- `GUIDE_STEPS=auth-screens pnpm guide-shots getting-started` shoots card-cropped `sign-in-providers` (`public/images/features/authentication/`) and `password-reset-request` (`public/images/features/password_reset/`) with social providers (`google`, `github`, `openid`), `ALLOW_PASSWORD_RESET=true`, and email configured.
+- `GUIDE_STEPS=two-factor pnpm guide-shots settings` shoots the four 2FA setup dialogs (`account-2fa-setup-start`, `account-2fa-setup-qr`, `account-2fa-setup-verify`, `account-2fa-setup-backup`) and deletes the throwaway demo account immediately afterwards. `GUIDE_STEPS=delete-account-files pnpm guide-shots settings` seeds two locked files on a throwaway demo account, submits **Delete account** to trigger the file-naming alert without deleting the account, shoots `account-delete-files`, and resets the throwaway account afterwards.
+- `GUIDE_STEPS=compare-models`, `GUIDE_STEPS=mcp-url-preselect`, `GUIDE_STEPS=search-results`, `GUIDE_STEPS=failed-answers-limit` (with `LIMIT_MESSAGE_USER=true MESSAGE_USER_MAX=1 MESSAGE_USER_WINDOW=5`), `GUIDE_STEPS=failed-answers-key` (with `OPENAI_API_KEY=user_provided`), and `GUIDE_STEPS=failed-answers-files` on `pnpm guide-shots chatting`, `GUIDE_STEPS=content-filter` on `pnpm guide-shots sharing-and-organizing`, and `GUIDE_STEPS=microphone-blocked` on `pnpm guide-shots voice` target those individual screens cleanly.
+- `pnpm guide-shots playground` shoots Playground mode and the inline **Add message** editor for [Conversation Playground](/docs/features/playground). Uses seeded conversations and needs no model stand-in.
+- `pnpm guide-shots a2a-agents` shoots **Runs on** in the Agent Builder for [Remote A2A Agents](/docs/features/a2a_agents). Needs `endpoints.agents.sdkRuntimes.travel` configured for the `USER` role in `librechat.yaml`; mocks `GET /api/agents/a2a/travel` in the browser so no external agent is contacted. `GUIDE_STEPS=a2a-serving pnpm guide-shots a2a-agents` shoots the Agent Builder **API access** dialog showing **A2A address** (`public/images/features/a2a_serving/a2a-api-access-{light,dark}.webp`), needing `endpoints.agents.remoteApi.background.enabled: true` and `endpoints.agents.remoteApi.a2a.enabled: true`.
+- `GUIDE_STEPS=sign-ups-closed pnpm guide-shots getting-started` shoots the **Sign-ups are closed** screen at `/register` when `ALLOW_REGISTRATION=false`.
+- `pnpm guide-shots quick-start` shoots the **Set API key for OpenAI** dialog (`GUIDE_STEPS=set-api-key`, with `OPENAI_API_KEY=user_provided`) and a custom endpoint with fetched models in the model picker (`GUIDE_STEPS=custom-endpoint`, with `fixtures/quick-start/librechat.yaml`) into `public/images/quick_start/`.
+- `pnpm guide-shots banner` seeds a demo announcement banner and shoots it above a conversation for [Banner](/docs/configuration/banner).
+- `pnpm guide-shots image-gen` shoots an agent chat with a generated demo poster for [Image Generation & Editing](/docs/features/image_gen), using the built-in stand-in for both chat completions and `/v1/images/generations` (`IMAGE_GEN_OAI_API_KEY=sk-demo`, `IMAGE_GEN_OAI_BASEURL=http://127.0.0.1:4010/v1`).
+- `pnpm guide-shots adaptive-skills` shoots the **Self-improve** setting, queued **Suggestions** diff, and **History** on the skill page for [Adaptive Skills](/docs/features/adaptive_skills). Needs `fixtures/adaptive-skills/librechat.yaml` (`endpoints.agents.skills.learning.enabled: true`, `maxMode: automatic`).
+- `pnpm guide-shots agent-plugins` shoots a read-only skill bundled in `fixtures/agent-plugins/plugin/` for [Agent Plugins](/docs/features/agent_plugins). Needs `DEPLOYMENT_PLUGINS_DIR` pointed at that directory.
+- `pnpm guide-shots admin-panel` shoots the **Access**, **Configuration**, and **Agent categories** (Base and role profile, `GUIDE_STEPS=agent-categories`) screens of the standalone [Admin Panel](/docs/features/admin_panel). Needs the Admin Panel running at `GUIDE_ADMIN_URL` (default `http://127.0.0.1:4025`) pointed at the LibreChat backend.
 - `pnpm guide-shots projects` shoots the [Projects](/docs/features/projects) and [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) project screens: the **New project** dialog, the full `/workspace/projects` page, a selected project open in the **Projects** side panel beside a chat (with **Instructions** and **Files**), the file removal confirmation dialog, the **Share** project dialog with people and groups, and the full `/workspace/projects/<id>` workspace with **Shared chats**. Point `RAG_API_URL` at `http://127.0.0.1:4011` (the built-in RAG stand-in), with email unset. The share dialog needs `share: true` and `shareChats: true` under `interface.projects` and `users`, `groups` and `roles` under `interface.peoplePicker` in `librechat.yaml`, because a running server does not see permissions the seed changes.
 - `pnpm guide-shots sharing-and-organizing` shoots the [Sharing and Organizing](/docs/user_guides/sharing_and_organizing) guide and refreshes the [Shareable Links](/docs/features/shareable_links) and [Sidebar and Navigation](/docs/features/navigation) screens: the **Chat options** menu with a pinned chat in the sidebar, the **Filter and sort chats** menu with its **Filter** submenu open, the **Add bookmarks** header menu, the **Bookmarks** side panel, archived chats in the sidebar, the **Share link to chat** dialog, the **Manage access** dialog, the **Share chat** dialog with **Share with project**, the **Shared chats** table in **Settings > Data controls**, and the read-only shared link view. Uses the `chatting` server and model stand-in with `ALLOW_SHARED_LINKS=true`, `ALLOW_SHARED_LINKS_PUBLIC=true`, and `SHARED_LINKS_SNAPSHOT_FILES=true`. Any localhost share URL is rewritten to `https://chat.example.com/share/demo-launch-plan` before shooting.
 - `pnpm guide-shots skills` shoots the [Skills](/docs/user_guides/skills) guide and refreshes the skills screens on the [Skills](/docs/features/skills) feature page, the [Agents](/docs/user_guides/agents#add-skills) guide and the [Composer](/docs/features/composer) page: the empty and filled **Skills** panel, the **New skill**, **Import skill** and **Install from GitHub** dialogs, the `$` and **+** menus, chats where a skill is picked or chosen by the model, a skill's files, the edit, share and delete dialogs, the skill picker in the Agent Builder, the full-page editor, and a skill someone else shared, with **Allow in agents that selected it** (the seed hands one of the demo account's skills to the demo teammate). Uses the `chatting` server and model stand-in (`GUIDE_MODEL_PORT`), with default `interface.skills.githubImport` (`true`). The share dialog needs `share: true` and `public: true` under `interface.skills` and `users`, `groups` and `roles` under `interface.peoplePicker` in `librechat.yaml`, because a running server does not see permissions the seed changes. The GitHub response that lists several skills is mocked in the browser, so nothing is downloaded during capture. Resetting the demo account also deletes its skills.
-- `pnpm guide-shots marketplace` shoots the [Marketplace](/docs/user_guides/marketplace) guide and refreshes the [Marketplace](/docs/features/marketplace) and [Agents](/docs/features/agents#agent-marketplace) pages: the empty page, browsing, filters, a listing, installing, updating and uninstalling, a report, the publish dialog, the author's listings, the Review queue with its dot, reports, a takedown, the empty queue and a listing that was approved but not shared with all users. It creates three demo accounts and all listings through the API. Set `marketplace.enabled: true` and `interface.marketplace` with `use: true` and `publish: true` in `librechat.yaml`, with registration enabled and email unset. It sends no messages, so it needs no model stand-in. It gives the `USER` role permission to share prompts, skills and agents, so use a throwaway database.
+- `pnpm guide-shots marketplace` shoots the [Marketplace](/docs/user_guides/marketplace) guide and refreshes the [Marketplace](/docs/features/marketplace) and [Agents](/docs/features/agents#agent-marketplace) pages: the empty page, browsing, filters, a listing, installing, updating and uninstalling, disabled install and delete-copy states when a role lacks create permission (`GUIDE_STEPS=rights`), a report, the publish dialog, the author's listings, the Review queue with its dot, reports, a takedown, the empty queue and a listing that was approved but not shared with all users. It creates three demo accounts and all listings through the API. Set `marketplace.enabled: true` and `interface.marketplace` with `use: true` and `publish: true` in `librechat.yaml`, with registration enabled and email unset. It sends no messages, so it needs no model stand-in. It gives the `USER` role permission to share prompts, skills and agents, so use a throwaway database.
 - `pnpm guide-shots agent-marketplace` shoots the default Agent Marketplace for the [Agents](/docs/features/agents#agent-marketplace) page. Uses the same server with `marketplace.enabled: false`.
 - `pnpm guide-shots agent-categories` shoots that page again with its categories changed, for the same section. Start LibreChat with `fixtures/agent-categories/librechat.yaml` as its `librechat.yaml`, with registration enabled and email unset. It needs no model stand-in.
 

@@ -1,4 +1,5 @@
 import type { UIStrings } from '@/lib/ui-i18n'
+import { RECOMMENDED_NODE_LABEL } from '@/lib/versions'
 
 export const vi: UIStrings = {
   nav: {
@@ -69,7 +70,10 @@ export const vi: UIStrings = {
       contribute: 'Đóng góp',
     },
     items: {
-      quickStart: { title: 'Bắt đầu nhanh', description: 'Thiết lập Docker trong 5 phút' },
+      quickStart: {
+        title: 'Bắt đầu nhanh',
+        description: 'Thiết lập LibreChat với Docker, npm hoặc Railway',
+      },
       local: { title: 'Cài đặt cục bộ', description: 'Docker, npm và Helm Chart' },
       remote: { title: 'Lưu trữ từ xa', description: 'DigitalOcean, Railway và hơn thế nữa' },
       configuration: {
@@ -96,7 +100,6 @@ export const vi: UIStrings = {
     methods: {
       docker: {
         tag: 'Được khuyến nghị',
-        time: '~5 phút',
         description: 'Đã bao gồm mọi thứ — MongoDB, MeiliSearch và RAG API tự động chạy.',
         steps: [
           'Clone repository',
@@ -108,7 +111,6 @@ export const vi: UIStrings = {
       },
       npm: {
         tag: '',
-        time: '~20 phút',
         description:
           'Thiết lập thủ công với Node.js. Cần các phiên bản MongoDB và MeiliSearch riêng.',
         steps: [
@@ -117,11 +119,10 @@ export const vi: UIStrings = {
           'Chạy npm run backend',
           'Mở localhost:3080 và đăng ký',
         ],
-        prereqs: ['Node.js v24.22.1', 'Phiên bản MongoDB'],
+        prereqs: [RECOMMENDED_NODE_LABEL, 'Phiên bản MongoDB'],
       },
       railway: {
         tag: 'Một cú nhấp',
-        time: '~3 phút',
         description:
           'Triển khai lên đám mây ngay lập tức. Không cần thiết lập cục bộ, không Docker, không máy chủ cần quản lý.',
         steps: ['Nhấp nút triển khai', 'Kết nối GitHub', 'Đặt biến môi trường'],
@@ -345,7 +346,7 @@ export const vi: UIStrings = {
     githubAria: 'LibreChat trên GitHub',
     discordAria: 'LibreChat trên Discord',
     ctaHeading: 'Bắt đầu xây dựng với LibreChat',
-    ctaSubtitle: 'Thiết lập trong vài phút với hướng dẫn bắt đầu nhanh của chúng tôi',
+    ctaSubtitle: 'Thiết lập LibreChat với hướng dẫn bắt đầu nhanh của chúng tôi',
     quickstartGuide: 'Hướng dẫn bắt đầu nhanh',
     quickstartAria: 'Đọc hướng dẫn bắt đầu nhanh',
   },

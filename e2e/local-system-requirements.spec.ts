@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './fixtures'
 
 const DOCKER = '/docs/local/docker'
 const NPM = '/docs/local/npm'
@@ -12,7 +12,7 @@ function requirements(page: Page) {
 }
 
 function desktop(page: Page) {
-  return requirements(page).filter({ hasText: 'If you use Docker Desktop' })
+  return body(page).locator('h3#system-requirements ~ ul').filter({ hasText: 'at least 4 GB' })
 }
 
 test.describe('Local installation system requirements', () => {
@@ -27,16 +27,21 @@ test.describe('Local installation system requirements', () => {
 
     const containers = requirements(page).filter({ hasText: '1 GiB of RAM and 1 vCPU' })
     await expect(containers).toHaveCount(1)
-    await expect(containers.getByRole('link', { name: 'minimum', exact: true })).toHaveAttribute(
-      'href',
-      '/docs/remote#minimum-requirements',
-    )
+    await expect(
+      containers.getByRole('link', { name: 'server minimum', exact: true }),
+    ).toHaveAttribute('href', '/docs/remote#minimum-requirements')
 
     // The Docker Desktop host minimums are conditional, so a native Docker
     // Engine install on Linux is not ruled out by them.
+    await expect(
+      requirements(page).filter({
+        hasText: 'Docker Desktop runs containers inside its own virtual machine',
+      }),
+    ).toHaveCount(1)
     await expect(desktop(page)).toHaveCount(1)
-    await expect(desktop(page)).toContainText('at least 4 GB of system RAM')
-    await expect(desktop(page)).toContainText('Docker Engine installed directly on Linux')
+    await expect(desktop(page)).toContainText('at least 4 GB')
+    await expect(desktop(page)).toContainText('Linux Docker Engine')
+    await expect(desktop(page)).toContainText('no separate virtual machine')
     for (const [name, href] of [
       ['macOS', 'https://docs.docker.com/desktop/setup/install/mac-install/'],
       ['Linux', 'https://docs.docker.com/desktop/setup/install/linux/'],
@@ -61,7 +66,7 @@ test.describe('Local installation system requirements', () => {
       'href',
       'https://docs.docker.com/desktop/settings-and-maintenance/settings/',
     )
-    await expect(desktop(page)).toContainText('with the Windows WSL 2 backend')
+    await expect(desktop(page)).toContainText('With the Windows WSL 2 backend')
     await expect(
       desktop(page).getByRole('link', { name: "Docker's WSL guidance" }),
     ).toHaveAttribute('href', 'https://docs.docker.com/desktop/features/wsl/best-practices/')
@@ -72,7 +77,9 @@ test.describe('Local installation system requirements', () => {
   }) => {
     await page.goto(DOCKER)
 
-    const compose = requirements(page).filter({ hasText: 'default Docker Compose file' })
+    const compose = body(page).locator('h3#system-requirements ~ ul').filter({ hasText: 'MongoDB' })
+    await expect(compose).toHaveCount(1)
+    await expect(compose).toContainText('admin-panel')
     await expect(compose).toContainText('ADMIN_PANEL_SESSION_SECRET')
     await expect(compose.getByRole('link', { name: 'Admin Panel' })).toHaveAttribute(
       'href',

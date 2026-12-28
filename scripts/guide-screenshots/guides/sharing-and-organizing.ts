@@ -121,6 +121,76 @@ export default async function sharingAndOrganizing({
     EXTRAS: '1',
     SHARE_PERMS: '1',
   })
+
+  if (process.env.GUIDE_STEPS?.trim() === 'content-filter') {
+    const cfSeed = mongosh(mongoURI, SEED_SCRIPT, {
+      GUIDE_EMAIL: DEMO_USER.email,
+      ACTION: 'content-filter',
+    })
+    const convoId = /CONTENT_FILTER_CONVO=(\S+)/.exec(cfSeed)?.[1]
+    if (!convoId) throw new Error(`Expected CONTENT_FILTER_CONVO in seed output, got: ${cfSeed}`)
+    await page.goto(`${baseURL}/c/${convoId}`)
+    await page
+      .getByText('This response was stopped by a content filter.')
+      .waitFor({ timeout: 30_000 })
+    const shareId = await page.evaluate(async (id) => {
+      const refresh = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+      const { token } = (await refresh.json()) as { token: string }
+      const res = await fetch(`/api/share/${encodeURIComponent(id)}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ snapshotFiles: false }),
+      })
+      if (!res.ok) throw new Error(`Share failed: ${res.status} ${await res.text()}`)
+      return ((await res.json()) as { shareId: string }).shareId
+    }, convoId)
+    await page.goto(`${baseURL}/share/${shareId}`)
+    await page.getByRole('button', { name: 'Continue this chat' }).waitFor({ timeout: 30_000 })
+    await page
+      .getByText('This response was stopped by a content filter.')
+      .waitFor({ timeout: 30_000 })
+    await settle(page, 600)
+    await shoot('shared-link-content-filter-notice')
+    return
+  }
+
+  if (process.env.GUIDE_STEPS?.trim() === 'shared-link-view') {
+    await page.goto(`${baseURL}/c/new`)
+    await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
+    await send(page, LAUNCH_PROMPT)
+    await waitForReply(page)
+    await page.getByText('Product launch checklist').first().waitFor({ timeout: 30_000 })
+    await page
+      .getByTestId('copy-response-button')
+      .last()
+      .locator('xpath=..')
+      .getByRole('button', { name: 'Regenerate' })
+      .click()
+    await page.getByText('Finalize documentation').waitFor({ timeout: 60_000 })
+    await waitForReply(page)
+    const convoId = page.url().match(/\/c\/([^/?#]+)/)?.[1]
+    if (!convoId) throw new Error(`Could not parse conversationId from ${page.url()}`)
+    const shareId = await page.evaluate(async (id) => {
+      const refresh = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })
+      const { token } = (await refresh.json()) as { token: string }
+      const res = await fetch(`/api/share/${encodeURIComponent(id)}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ snapshotFiles: true }),
+      })
+      if (!res.ok) throw new Error(`Share failed: ${res.status} ${await res.text()}`)
+      return ((await res.json()) as { shareId: string }).shareId
+    }, convoId)
+    await page.goto(`${baseURL}/share/${shareId}`)
+    await page.getByRole('button', { name: 'Continue this chat' }).waitFor({ timeout: 30_000 })
+    await page.getByText('Finalize documentation').waitFor({ timeout: 30_000 })
+    await page.getByText('2 / 2').waitFor({ timeout: 15_000 })
+    await settle(page, 600)
+    await shoot('shared-link-view-page')
+    return
+  }
   const firstConvoId = seeded.match(/FIRST_CONVERSATION=(\S+)/)?.[1]
   const secondConvoId = seeded.match(/SECOND_CONVERSATION=(\S+)/)?.[1]
 
@@ -441,5 +511,5 @@ export default async function sharingAndOrganizing({
   await page.getByText('Finalize documentation').waitFor({ timeout: 30_000 })
   await page.getByText('2 / 2').waitFor({ timeout: 15_000 })
   await settle(page, 600)
-  await shoot('shared-link-view')
+  await shoot('shared-link-view-page')
 }

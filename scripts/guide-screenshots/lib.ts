@@ -220,11 +220,29 @@ export interface ScriptedReply {
    * Calls a tool first, when the request offers one whose name contains `name`. The answer
    * after the tool's result comes from `answers` as usual.
    */
-  toolCall?: { name: string; args: Record<string, unknown>; preface?: string }
+  toolCall?: {
+    name: string
+    args: Record<string, unknown> | ((allMessagesText: string) => Record<string, unknown>)
+    preface?: string
+  }
   /** Calls several tools in one turn, when each matching tool is offered by the request. */
-  toolCalls?: { name: string; args: Record<string, unknown> }[]
+  toolCalls?: {
+    name: string
+    args: Record<string, unknown> | ((allMessagesText: string) => Record<string, unknown>)
+  }[]
   /** Refuses the request instead of answering, as a provider that rejects it does. */
   refuse?: boolean
+  /** Returns a scripted HTTP error response (status + JSON body), optionally conditional on the request. */
+  httpError?:
+    | { status: number; body: Record<string, unknown> }
+    | ((context: {
+        all: string
+        messages: ChatMessage[]
+        authorization?: string
+        attempt: number
+      }) => { status: number; body: Record<string, unknown> } | null | undefined)
+  /** Drops the streaming connection after sending this many words (to test partial-text retention). */
+  dropAfterWords?: number | ((attempt: number) => number | undefined)
 }
 
 const FALLBACK_REPLY: ScriptedReply = {
@@ -246,11 +264,23 @@ function messageText(message: ChatMessage | undefined): string {
   return ''
 }
 
+export interface ModelStandInOptions {
+  /** Model IDs returned by GET /v1/models (for custom endpoints with fetch: true). */
+  models?: string[]
+  /** PNG image returned by POST /v1/images/generations (for image generation shots). */
+  imagePng?: () => Promise<Buffer> | Buffer
+  /** PNG image returned by POST /v1/images/edits (for area-edit shots). */
+  imageEditPng?: () => Promise<Buffer> | Buffer
+}
+
 export class ModelStandIn {
   private server: HttpServer | undefined
   private served = new Map<ScriptedReply, number>()
 
-  constructor(private readonly replies: ScriptedReply[]) {}
+  constructor(
+    private readonly replies: ScriptedReply[],
+    private readonly options: ModelStandInOptions = {},
+  ) {}
 
   async start(port: number): Promise<void> {
     this.server = createHttpServer((req, res) => {
@@ -272,15 +302,52 @@ export class ModelStandIn {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method === 'POST' && req.url?.includes('/images/edits') && this.options.imageEditPng) {
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', () => {})
+        req.once('end', resolve)
+        req.once('error', reject)
+      })
+      const png = await this.options.imageEditPng()
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          created: Math.floor(Date.now() / 1000),
+          data: [{ b64_json: png.toString('base64') }],
+        }),
+      )
+      return
+    }
     let raw = ''
     for await (const chunk of req) {
       raw += chunk
     }
+    if (
+      req.method === 'POST' &&
+      req.url?.endsWith('/images/generations') &&
+      this.options.imagePng
+    ) {
+      const png = await this.options.imagePng()
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          created: Math.floor(Date.now() / 1000),
+          data: [{ b64_json: png.toString('base64') }],
+        }),
+      )
+      return
+    }
     if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+      const data = (this.options.models ?? []).map((id) => ({
+        id,
+        object: 'model',
+        created: 1_700_000_000,
+        owned_by: 'demo',
+      }))
       res.writeHead(req.url?.endsWith('/models') ? 200 : 404, {
         'content-type': 'application/json',
       })
-      res.end(JSON.stringify({ object: 'list', data: [] }))
+      res.end(JSON.stringify({ object: 'list', data }))
       return
     }
     const body = JSON.parse(raw || '{}')
@@ -304,6 +371,24 @@ export class ModelStandIn {
 
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
     const reply = this.find(messageText(lastUser))
+    const attempt = this.served.get(reply) ?? 0
+    if (reply.httpError) {
+      const err =
+        typeof reply.httpError === 'function'
+          ? reply.httpError({
+              all,
+              messages,
+              authorization: req.headers.authorization,
+              attempt,
+            })
+          : reply.httpError
+      if (err) {
+        this.served.set(reply, attempt + 1)
+        res.writeHead(err.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(err.body))
+        return
+      }
+    }
     if (reply.refuse) {
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: 'The model refused the request.' } }))
@@ -317,18 +402,25 @@ export class ModelStandIn {
       )
       const matched = requestedTools
         .map((requested) => {
-          const name = offered.find((one) => one.includes(requested.name))
-          return name ? { name, args: JSON.stringify(requested.args) } : undefined
+          const name =
+            offered.find((one) => one === requested.name) ??
+            offered.find((one) => one.includes(requested.name))
+          const resolvedArgs =
+            typeof requested.args === 'function' ? requested.args(all) : requested.args
+          return name ? { name, args: JSON.stringify(resolvedArgs) } : undefined
         })
         .filter((one): one is { name: string; args: string } => one != null)
       if (matched.length > 0) {
         return this.complete(res, body.stream, model, reply.toolCall?.preface ?? '', matched)
       }
     }
-    const count = this.served.get(reply) ?? 0
-    this.served.set(reply, count + 1)
-    const answer = reply.answers[count % reply.answers.length]
-    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs)
+    this.served.set(reply, attempt + 1)
+    const answer = reply.answers[attempt % reply.answers.length]
+    const dropAfter =
+      typeof reply.dropAfterWords === 'function'
+        ? reply.dropAfterWords(attempt)
+        : reply.dropAfterWords
+    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs, dropAfter)
   }
 
   private async complete(
@@ -338,6 +430,7 @@ export class ModelStandIn {
     content: string,
     tools?: { name: string; args: string }[],
     wordDelayMs = 25,
+    dropAfterWords?: number,
   ): Promise<void> {
     const id = `chatcmpl-guide-${Date.now()}`
     const created = Math.floor(Date.now() / 1000)
@@ -372,16 +465,24 @@ export class ModelStandIn {
       return
     }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+    res.flushHeaders()
     const send = (delta: object, finish_reason: string | null = null) =>
       res.write(
         `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`,
       )
     send({ role: 'assistant', content: '' })
+    let sentWords = 0
     for (const word of content.match(/\S+\s*/g) ?? []) {
       if (res.destroyed) {
         return
       }
       send({ content: word })
+      sentWords += 1
+      if (dropAfterWords != null && sentWords >= dropAfterWords) {
+        await new Promise((r) => setTimeout(r, 800))
+        res.destroy()
+        return
+      }
       await new Promise((r) => setTimeout(r, wordDelayMs))
     }
     if (toolCalls) {
@@ -436,6 +537,8 @@ export interface ShotOptions {
   padding?: number
   /** Cuts the shot off this many CSS pixels below its top, to drop empty space. */
   maxHeight?: number
+  /** Directory relative to repo root, overriding `public/images/user_guides/<guide>`. */
+  outputDir?: string
 }
 
 /**
@@ -446,7 +549,9 @@ export interface ShotOptions {
 async function applyTheme(page: Page, theme: Theme): Promise<void> {
   await page.emulateMedia({ colorScheme: theme })
   await page.waitForFunction(
-    (dark) => document.documentElement.classList.contains('dark') === dark,
+    (dark) =>
+      (document.documentElement.classList.contains('dark') ||
+        document.documentElement.getAttribute('data-cui-theme') === 'dark') === dark,
     theme === 'dark',
     { timeout: 5_000 },
   )
@@ -498,7 +603,11 @@ export function createShooter(page: Page, guide: string) {
       } else {
         png = await page.screenshot()
       }
-      const file = imagePath(guide, name, theme)
+      const targetDir = options.outputDir
+        ? resolve(process.cwd(), options.outputDir)
+        : imageDir(guide)
+      mkdirSync(targetDir, { recursive: true })
+      const file = resolve(targetDir, `${name}-${theme}.webp`)
       await sharp(png).webp({ quality: WEBP_QUALITY }).toFile(file)
       written.push(file)
       console.log(`  ${name}-${theme}.webp`)
