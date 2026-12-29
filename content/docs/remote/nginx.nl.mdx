@@ -28,46 +28,80 @@ Voordat u doorgaat met het verkrijgen van een certificaat, moet u uw domein naar
 3. Maak een `A record` aan dat verwijst naar het IP-adres van je cloudserver.
 4. Wacht tot de DNS-wijzigingen wereldwijd zijn doorgevoerd (je kunt dit controleren door je domein te pingen: `ping your_domain.com`).
 
-## Een SSL/TLS-certificaat verkrijgen [#obtain-an-ssltls-certificate]
-
-Om je LibreChat-applicatie te beveiligen met HTTPS, heb je een SSL/TLS-certificaat nodig. Let's Encrypt biedt gratis certificaten aan:
-
-1. Certbot installeren:
-    - Voor Ubuntu: `sudo apt-get install certbot python3-certbot-nginx`
-    - Voor CentOS: `sudo yum install certbot python2-certbot-nginx`
-
-2. Verkrijg het certificaat:
-    - Voer `sudo certbot --nginx` uit om het certificaat automatisch te verkrijgen en te installeren voor Nginx.
-    - Volg de instructies op het scherm. Certbot zal om informatie vragen en het validatieproces voltooien.
-    - Zodra dit is gelukt, zal Certbot je certificaatbestanden opslaan.
-
 ## Nginx instellen als reverse proxy [#set-up-nginx-as-a-reverse-proxy]
 
-Nginx fungeert als een reverse proxy die clientverzoeken doorstuurt naar uw LibreChat-applicatie. Er zijn twee implementatieopties:
+Nginx fungeert als reverse proxy, behandelt HTTPS en stuurt browserverzoeken door naar LibreChat. Kies **Optie A** als je implementeert met `deploy-compose.yml` (ingebouwde Nginx-container), of **Optie B** als je Nginx rechtstreeks op de server installeert.
 
-### Optie A: Gebruikmaken van de `deploy-compose.yml` Docker Compose (Aanbevolen) [#option-a-using-the-deploy-composeyml-docker-compose-recommended]
+### Optie A: Gebruik `deploy-compose.yml` Docker Compose (Aanbevolen) [#option-a-using-deploy-composeyml-docker-compose-recommended]
 
-Het bestand `deploy-compose.yml` bevat een Nginx-container (`LibreChat-NGINX`, die `nginx:1.31.9-alpine` gebruikt) en koppelt `client/nginx.conf` als `/etc/nginx/conf.d/default.conf`. Certbot slaat de daadwerkelijke certificaatbestanden op onder `/etc/letsencrypt/archive/<your-domain>/` op de host en maakt relatieve symlinks naar deze bestanden in `/etc/letsencrypt/live/<your-domain>/`. Beide mappen moeten daarom op exact dezelfde paden in de container worden gekoppeld, zodat Nginx de certificaten kan lezen.
+`deploy-compose.yml` bevat een Nginx-container (`LibreChat-NGINX`, met `nginx:1.31.9-alpine`) en koppelt `client/nginx.conf` aan `/etc/nginx/conf.d/default.conf`. Omdat Certbot certificaatbestanden opslaat onder `/etc/letsencrypt/archive/<your-domain>/` en symlinks maakt vanuit `/etc/letsencrypt/live/<your-domain>/`, moeten beide mappen op de host op precies dezelfde paden binnen de container worden gekoppeld.
 
-1. Werk `client/nginx.conf` bij: zet de niet-SSL-`location`-blokken in het `server`-blok op poort `80` als commentaar en verwijder het commentaar van de HTTPS-redirect. Verwijder daarna het commentaar van het `server`-blok op poort `443` en stel je domein en de Let's Encrypt-certificaatpaden in (ter vervanging van de placeholders `/etc/nginx/ssl/nginx.crt` en `/etc/nginx/ssl/nginx.key`). Omdat `deploy-compose.yml` Nginx 1.25.1+ gebruikt, vervang je de verouderde syntaxis `listen 443 ssl http2;` uit het uitgecommentarieerde sjabloon door `http2 on;`.
+1. Maak poort `80` vrij zodat Certbot je domein kan valideren. Stop elke draaiende Docker-stack, en als Nginx op de host is geïnstalleerd (bijvoorbeeld van een eerdere `certbot --nginx`-uitvoering), stop en schakel die dan ook uit, zodat geen van beide Certbot of de `LibreChat-NGINX`-container blokkeert:
+
+```bash
+docker compose -f ./deploy-compose.yml down
+sudo systemctl stop nginx 2>/dev/null || true
+sudo systemctl disable nginx 2>/dev/null || true
+```
+
+2. Installeer Certbot en vraag op de host een Let's Encrypt-certificaat aan:
+   - Ubuntu / Debian: `sudo apt-get install certbot`
+   - RHEL / Rocky / AlmaLinux (met EPEL): `sudo dnf install certbot`
+   - Verkrijg het certificaat: `sudo certbot certonly --standalone -d <your-domain>`
+
+3. In `client/nginx.conf`, schakel het `server`-blok voor poort `80` over naar HTTPS-redirect: commentarieer de niet-SSL `location`-blokken uit (en de `server_name`-, `client_max_body_size`- en `proxy_set_header`-regels erboven), en maak vervolgens het `location / { return 301 https://$host$request_uri; }`-blok weer actief door het commentaar ervan te verwijderen.
+
+4. Verwijder de commentaar van het `server`-blok voor poort `443` in `client/nginx.conf`, en laat deze sjabloonregels geprek becommentarieerd: standalone Certbot maakt geen `ssl-dhparams.pem` of `options-ssl-nginx.conf` aan, en `resolver 127.0.0.1;` werkt niet binnen Docker.
+   - De `gzip`-regels (tenzij je Nginx-compressie inschakelt en `DISABLE_COMPRESSION=true` instelt in `.env`).
+   - Om aangepaste DHE-parameters te gebruiken, genereer je het bestand zelf en koppel je het eerst aan de container: `ssl_dhparam /etc/nginx/ssl/dhparam;`
+   - `ssl_stapling on;`, `ssl_stapling_verify on;`, `ssl_trusted_certificate /etc/nginx/ssl/ca.crt;`, en `resolver 127.0.0.1;`.
+
+5. Werk het niet-becommentarieerde `server`-blok met poort `443` bij in `client/nginx.conf`:
+   - Gebruik `listen 443 ssl;` en `listen [::]:443 ssl;`, en voeg `http2 on;` toe (de gecombineerde `listen 443 ssl http2;`-syntaxis is verouderd in Nginx 1.25.1+).
+   - Wijs `ssl_certificate` en `ssl_certificate_key` naar `/etc/letsencrypt/live/<your-domain>/fullchain.pem` en `/etc/letsencrypt/live/<your-domain>/privkey.pem`, en stel `server_name <your-domain>;` in.
+   - In zowel `location /api` als `location /`, wijzig `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` naar `proxy_set_header X-Forwarded-For $remote_addr;` en voeg `proxy_set_header X-Forwarded-Host "";` toe, zodat LibreChat het IP-adres van de bezoeker via Nginx ontvangt.
+   - Houd `client_max_body_size 25M;` aan (verhoog deze als uw `librechat.yaml` grotere uploads toestaat).
 
 ```nginx filename="client/nginx.conf"
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
     http2 on;
-    # ...
+
     ssl_certificate     /etc/letsencrypt/live/<your-domain>/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/<your-domain>/privkey.pem;
-    # ...
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:MozSSL:10m;
+    ssl_session_tickets off;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+
+    add_header Strict-Transport-Security "max-age=63072000" always;
+
     server_name <your-domain>;
-    # ...
+    client_max_body_size 25M;
+
+    location /api {
+        proxy_pass http://api:3080/api;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Host $host;
+    }
+
+    location / {
+        proxy_pass http://api:3080;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Host $host;
+    }
 }
 ```
 
-   Als het gecommentarieerde SSL-blok ook `ssl_dhparam` of `ssl_trusted_certificate` inschakelt, verwijs deze dan naar de gekoppelde Let's Encrypt-bestanden (`/etc/letsencrypt/ssl-dhparams.pem` en `/etc/letsencrypt/live/<your-domain>/chain.pem`) of laat deze regels gecommentarieerd.
-
-2. Werk `deploy-compose.yml` in de sectie `client` bij zodat zowel `/etc/letsencrypt/live/<your-domain>` als `/etc/letsencrypt/archive/<your-domain>` (plus `options-ssl-nginx.conf` en `ssl-dhparams.pem` indien deze worden gebruikt in `client/nginx.conf`) worden gekoppeld aan de overeenkomstige paden binnen de container.
+6. Werk `deploy-compose.yml` in de `client`-sectie bij zodat `/etc/letsencrypt/live/<your-domain>` en `/etc/letsencrypt/archive/<your-domain>` worden gekoppeld aan de overeenkomende paden binnen de container:
 
 ```yaml filename="deploy-compose.yml"
 client:
@@ -76,54 +110,49 @@ client:
     - ./client/nginx.conf:/etc/nginx/conf.d/default.conf
     - /etc/letsencrypt/live/<your-domain>:/etc/letsencrypt/live/<your-domain>:ro
     - /etc/letsencrypt/archive/<your-domain>:/etc/letsencrypt/archive/<your-domain>:ro
-    - /etc/letsencrypt/options-ssl-nginx.conf:/etc/letsencrypt/options-ssl-nginx.conf:ro
-    - /etc/letsencrypt/ssl-dhparams.pem:/etc/letsencrypt/ssl-dhparams.pem:ro
 ```
 
-3. Stop elke actieve Docker-instantie: `docker compose -f ./deploy-compose.yml down` (of `npm run stop:deployed` als Node.js op de host is geïnstalleerd).
-4. Stop en schakel Nginx op de host uit, die door `sudo certbot --nginx` wordt gestart op de poorten `80` en `443`; anders kan de `LibreChat-NGINX`-container die poorten niet binden:
+7. Werk `.env` bij voordat u start: stel `DOMAIN_CLIENT=https://<your-domain>` en `DOMAIN_SERVER=https://<your-domain>` in, stel permanente waarden in voor `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET`, `JWT_REFRESH_SECRET` en `ADMIN_PANEL_SESSION_SECRET`, en stel `ALLOW_REGISTRATION=false` in nadat u uw eerste (admin)-account hebt geregistreerd. `deploy-compose.yml` stelt `TRUST_PROXY=1` al in.
 
-```bash
-sudo systemctl stop nginx
-sudo systemctl disable nginx
-```
+8. Start de stack: `docker compose -f ./deploy-compose.yml up -d` (of `npm run start:deployed`).
 
-5. Start de stack: `docker compose -f ./deploy-compose.yml up -d` (of `npm run start:deployed`).
-
-Als u uw wijzigingen in `client/nginx.conf` en `deploy-compose.yml` vastlegt in een lokale Git-branch, bestaat `npm run rebase:deployed` (`node config/deployed-update.js --rebase`) nog steeds om die branch te rebasen op `origin/main` en de `api`-image te vernieuwen bij het updaten van LibreChat; start daarna de stack met `docker compose -f ./deploy-compose.yml up -d`.
-
-`deploy-compose.yml` stelt al `TRUST_PROXY=1` in voor deze Nginx-container, dus je hoeft dit niet in `.env` in te stellen.
+Als u uw wijzigingen in `client/nginx.conf` en `deploy-compose.yml` vastlegt in een lokale Git-branch, rebaset `npm run rebase:deployed` (`node config/deployed-update.js --rebase`) die branch op `origin/main` en vernieuwt de `api`-image bij het bijwerken van LibreChat; start daarna de stack met `docker compose -f ./deploy-compose.yml up -d`.
 
 <Callout type="info" title="Admin-paneel-serverblok">
-  `client/nginx.conf` bevat ook een tweede `server`-blok dat het meegeleverde [admin panel](/docs/features/admin_panel) serveert op `admin.localhost` en dit doorstuurt naar de `admin-panel`-container. Voor een publiek domein wijzigt u die `server_name` naar de hostnaam die u voor het paneel gebruikt (en neemt u de uitgecommentarieerde SSL-variant over als u HTTPS in deze container afhandelt). Stel daarnaast in `.env` de `ADMIN_PANEL_URL` in op de publieke URL van het paneel (bijvoorbeeld `https://admin.example.com`); anders keren de adminlink en SSO-aanmeldingen terug naar `http://admin.localhost`. Het paneel heeft ook `ADMIN_PANEL_SESSION_SECRET` nodig, ingesteld in `.env`.
+  `client/nginx.conf` bevat ook een tweede `server`-blok dat het meegeleverde [admin panel](/docs/features/admin_panel) serveert op `admin.localhost` en doorstuurt naar de `admin-panel`-container. Voor een publiek domein wijzigt u die `server_name` naar de hostnaam die u voor het paneel gebruikt, spiegelt u de uitgecommentarieerde SSL-variant, stelt u `ADMIN_PANEL_URL` in `.env` in op de publieke URL van het paneel (bijvoorbeeld `https://admin.example.com`), en stelt u `ADMIN_PANEL_SESSION_COOKIE_SECURE=true` in via HTTPS; anders keren de admin-link en SSO-aanmeldingen terug naar `http://admin.localhost`. Het paneel heeft `ADMIN_PANEL_SESSION_SECRET` nodig, ingesteld in `.env`.
 </Callout>
 
 ### Optie B: Host-gebaseerde implementatie zonder Docker [#option-b-host-based-deployment-without-docker]
 
-Als je geen Docker gebruikt, kun je Nginx direct op de host installeren en configureren:
+Als je Nginx rechtstreeks op de host draait (voor een npm-installatie of `docker-compose.yml`), configureer dan eerst het Nginx-server-blok en voer Certbot daarna uit, zodat Certbot HTTPS toevoegt aan je sitebestand in plaats van dat het wordt overschreven:
 
-1. Installeer Nginx:
-    - Ubuntu: `sudo apt-get install nginx`
-    - CentOS: `sudo yum install nginx`
+1. Installeer Nginx en Certbot:
+   - Ubuntu / Debian: `sudo apt-get install nginx certbot python3-certbot-nginx`
+   - RHEL / Rocky / AlmaLinux (met EPEL): `sudo dnf install nginx certbot python3-certbot-nginx`
 
 2. Start Nginx: `sudo systemctl start nginx`
 
-3. Open het Nginx-configuratiebestand: `sudo nano /etc/nginx/sites-available/default`
+3. Open het Nginx-site-configuratiebestand:
+   - Ubuntu / Debian: `sudo nano /etc/nginx/sites-available/default`
+   - RHEL / Rocky / AlmaLinux: `sudo nano /etc/nginx/conf.d/librechat.conf`
 
-4. Vervang de bestandsinhoud door het volgende, waarbij je `your_domain.com` vervangt door je domein en `app_port` door de poort van je applicatie:
+4. Voeg het volgende `server`-blok toe (waarmee het standaardbestand op Ubuntu / Debian wordt vervangen, of schrijf het naar `/etc/nginx/conf.d/librechat.conf` op RHEL / Rocky / AlmaLinux). Vervang `your_domain.com` door je domein en `3080` door je LibreChat-poort (`client_max_body_size 25M;` is vereist, omdat de standaardlimiet van Nginx van 1 MB grotere uploads afwijst met HTTP `413`):
 
-```nginx filename="/etc/nginx/sites-available/default"
+```nginx filename="librechat.conf"
 server {
     listen 80;
     server_name your_domain.com;
 
+    client_max_body_size 25M;
+
     location / {
-        proxy_pass http://localhost:app_port;
+        proxy_pass http://127.0.0.1:3080;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection 'upgrade';
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host "";
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_cache_bypass $http_upgrade;
     }
@@ -132,12 +161,20 @@ server {
 
 5. Controleer de Nginx-configuratie: `sudo nginx -t`
 6. Herlaad Nginx: `sudo systemctl reload nginx`
-7. Vertel LibreChat dat het zich achter één proxy bevindt met `TRUST_PROXY=1`, en zorg ervoor dat de app-poort alleen bereikbaar is via Nginx. `TRUST_PROXY` staat standaard op `0`. In dat geval ziet LibreChat voor elk verzoek het adres van Nginx, en gelden de limieten voor verzoeken per IP-adres voor alle gebruikers samen. De regel `X-Forwarded-For $remote_addr` vervangt elke forwarding-header die de client heeft verstuurd, in plaats van die header aan te vullen. Zie [Trust proxy](/docs/configuration/dotenv#trust-proxy).
+7. Op RHEL / Rocky / AlmaLinux met SELinux in de modus enforcing, sta Nginx toe om proxyverbindingen naar poort `3080` te openen (anders geeft Nginx `502 Bad Gateway` terug):
 
-Waar je dit instelt, hangt af van hoe LibreChat draait achter deze Nginx:
+```bash
+sudo setsebool -P httpd_can_network_connect 1
+```
 
-- **Zonder Docker:** voeg `TRUST_PROXY=1` toe aan `.env` en start LibreChat opnieuw. Koppel de app aan `localhost` of blokkeer de poort ervan in de firewall.
-- **Met de standaard `docker-compose.yml`:** dat bestand stelt `TRUST_PROXY=0` in onder `environment`, wat voorrang heeft op `.env`. Overschrijf deze instelling en publiceer de poort alleen op `localhost`, voer daarna `docker compose up -d` uit. De `!override`-tag vereist Docker Compose 2.24.4 of later.
+8. Verkrijg en installeer het HTTPS-certificaat: `sudo certbot --nginx -d your_domain.com`
+9. Werk de `.env` van LibreChat bij: stel `DOMAIN_CLIENT=https://your_domain.com` en `DOMAIN_SERVER=https://your_domain.com` in, stel permanente waarden in voor `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET` en `JWT_REFRESH_SECRET`, en stel `ALLOW_REGISTRATION=false` in nadat je je eerste (admin)account hebt geregistreerd.
+10. Vertel LibreChat dat het zich achter één proxy bevindt met `TRUST_PROXY=1`, en zorg ervoor dat de app-poort alleen bereikbaar is via Nginx. `TRUST_PROXY` staat standaard op `0`. In dat geval ziet LibreChat voor elk verzoek het adres van Nginx, en gelden de limieten voor verzoeken per IP-adres voor alle gebruikers samen. De regel `X-Forwarded-For $remote_addr` vervangt elke forwarding-header die de client heeft verstuurd, in plaats van die header aan te vullen. Zie [Trust proxy](/docs/configuration/dotenv#trust-proxy).
+
+Waar je `TRUST_PROXY=1` instelt, hangt af van hoe LibreChat achter deze Nginx draait:
+
+- **Zonder Docker:** voeg `TRUST_PROXY=1` toe aan `.env`, bind LibreChat aan `127.0.0.1` (`HOST=127.0.0.1`) of blokkeer poort `3080` in de firewall, en herstart LibreChat.
+- **Met de standaard `docker-compose.yml`:** dat bestand stelt `TRUST_PROXY=0` in onder `environment`, wat voorrang heeft op `.env`. Overschrijf deze instelling en publiceer de poort alleen op `127.0.0.1`, voer daarna `docker compose up -d` uit. De `!override`-tag vereist Docker Compose 2.24.4 of later.
 
 ```yaml filename="docker-compose.override.yml"
 services:
@@ -169,7 +206,9 @@ LibreChat gebruikt het pad in `DOMAIN_CLIENT` als basis voor bestandslinks, avat
 
 LibreChat voegt het voorvoegsel slechts één keer toe. Een link naar `/chat/c/new` blijft ongewijzigd, net als absolute URL's en niet-gerelateerde Markdown-links zoals `/api/ping`.
 
-## De applicatie uitvoeren [#run-the-application]
+## Certificaten vernieuwen bij gebruik van nginx [#renewing-certificates-when-using-nginx]
+
+Als je nginx hebt ingesteld met de aanbevolen Optie A hierboven, gebruik dan deze stappen om de certificaten te vernieuwen:
 
 1. Navigeer naar de map van je applicatie:
 
@@ -177,40 +216,23 @@ LibreChat voegt het voorvoegsel slechts één keer toe. Een link naar `/chat/c/n
 cd LibreChat
 ```
 
-2. Start je applicatie met Docker Compose:
-
-```bash filename="Start your application"
-sudo docker compose -f ./deploy-compose.yml up -d
-```
-
-## Certificaten vernieuwen bij gebruik van nginx [#renewing-certificates-when-using-nginx]
-
-Als je nginx hebt ingesteld met de aanbevolen Optie A hierboven, gebruik dan deze stappen om de certificaten te vernieuwen:
-
-1. Navigeer naar de map van je applicatie
-```bash filename="Replace 'LibreChat' with your actual application directory."
-cd LibreChat
-```
-
-2. Stop uw actieve Docker containers
+2. Stop je draaiende Docker-containers:
 
 ```bash filename="Stop your application"
 sudo docker compose -f ./deploy-compose.yml down
 ```
 
-3. certificaten vernieuwen
+3. Certificaten vernieuwen:
 
 ```bash
 sudo certbot renew
 ```
 
-4. Start je applicatie opnieuw op
+4. Als host Nginx tijdens de verlenging is gestart, stop deze dan (`sudo systemctl stop nginx`), en herstart daarna je applicatie:
 
 ```bash filename="Start your application"
 sudo docker compose -f ./deploy-compose.yml up -d
 ```
-
-Let op: certbot kan de nginx van de host herstarten. Je kunt dit beëindigen met `sudo pkill nginx`
 
 ## Web Application Firewall [#web-application-firewall]
 
@@ -224,7 +246,7 @@ Nginx kan worden geconfigureerd om te fungeren als een web application firewall 
     - Open uw Nginx-configuratiebestand (bijv. `/etc/nginx/nginx.conf`).
     - Voeg de volgende regels toe binnen het `http` blok:
 
-      ```yaml filename="nginx.conf"
+      ```nginx filename="nginx.conf"
       modsecurity on;
       modsecurity_rules_file /usr/share/nginx/modsecurity-crs/nginx-modsecurity.conf;
       ```
@@ -239,13 +261,12 @@ Door OWASP CRS in je Nginx-configuratie in te schakelen, kun je gebruikmaken van
 
 ## Statische bestands-caching en compressie [#static-file-caching-and-compression]
 
-LibreChat ondersteunt nu standaard statische file caching en compressie. Als je NGINX gebruikt om compressie af te handelen, moet je compressie in LibreChat uitschakelen om redundante verwerking te voorkomen. Je kunt dit doen door de omgevingsvariabele `DISABLE_COMPRESSION` in te stellen op `true` in je LibreChat configuratie.
+LibreChat comprimeert antwoorden standaard zelf. Als je NGINX configureert om gzip-compressie af te handelen, stel dan `DISABLE_COMPRESSION=true` in `.env` in, zodat Express antwoorden niet twee keer comprimeert.
 
-```.env
-# .env file
+```bash filename=".env"
 DISABLE_COMPRESSION=true
 ```
 
-Dit voorkomt dat LibreChat statische bestanden comprimeert, waardoor NGINX compressie efficiënter kan afhandelen.
+`DISABLE_COMPRESSION=true` schakelt Express-responsecompressie uit voor alle API- en statische responses, zodat NGINX de compressie maar één keer uitvoert.
 
-Voor meer informatie over het afhandelen van statische bestanden in LibreChat, inclusief cache-opties, raadpleeg de [Static File Handling](/docs/configuration/dotenv#static-file-handling) documentatie.
+Voor meer informatie over de verwerking van statische bestanden en cacheopties, raadpleeg de documentatie over [Verwerking van statische bestanden](/docs/configuration/dotenv#static-file-handling).
