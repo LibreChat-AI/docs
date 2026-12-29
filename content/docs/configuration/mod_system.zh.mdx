@@ -5,7 +5,61 @@ icon: Shield
 description: LibreChat 速率限制、违规评分与封禁，以及使用 OpenAI 文本审核 endpoint 检查消息的环境变量。
 ---
 
-这些设置用于控制[自动审核](/docs/features/mod_system)功能页面中所述的速率限制、违规评分和封禁。它们全部是 `.env` 文件中的环境变量;登录和注册限制始终生效,而 [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) 还会启用封禁以及并发和单 IP 消息限制。上传、语音和导入限制也可以在 `librechat.yaml` 的 [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) 配置块中设置。
+LibreChat 会监控速率限制和访问违规行为，为每次违规在用户账户上记录一个违规分数，并对分数超过封禁阈值的账户和 IP 地址进行临时封禁。该机制旨在减缓单个恶意用户的行为，而非应对流量洪峰。对于公开部署的实例，请在其前面部署反向代理或 DDoS 防护服务，例如 Cloudflare。
+
+这些设置是 `.env` 文件中的环境变量。登录和注册限制始终生效,而 [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) 还会启用封禁功能以及并发消息和按 IP 的消息限制。上传、语音和导入限制也可以在 `librechat.yaml` 中的 [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) 中设置。
+
+## 什么算作违规行为 [#what-counts-as-a-violation]
+
+大多数违规行为源于速率限制;超出限制的请求会收到"请求过多"错误,并累计到用户的违规分数中:
+
+- **登录与注册：** 按 IP 进行限制；重复的登录失败会显示 `"Too many login attempts in a short amount of time."`
+- **消息:** 每位用户的并发响应数(`"Only one message can run at a time"`)以及每个 IP 每分钟的消息数(也可选择按用户计算)。
+- **账户流程:**密码重置与邮箱验证的请求及链接提交、两步验证码尝试,以及通行密钥注册。
+- **数据和媒体操作：** 对话导入（每个 IP 每 15 分钟 100 次，每个用户每 15 分钟 50 次）、分支（每个 IP 每分钟 30 次，每个用户每分钟 7 次）、共享链接查看（按 IP 和按用户）、文件上传、文本转语音、语音转文本以及工具调用。
+- **非速率限制违规：** 并非来自浏览器的请求、针对端点未提供的模型的请求，以及尝试打开不属于该用户的对话的行为。
+
+每种违规类型都有各自的分数。默认情况下,非浏览器请求的分数较高(`20`),而 `.env.example` 中有几种类型默认为 `0`,因此超出限制的请求会被拦截,但不会使用户朝封禁方向累积。
+
+## 封禁 [#bans]
+
+每当用户的违规分数达到 `BAN_INTERVAL`(默认为 `20`)的倍数时,就会触发一次封禁。用户的会话将立即结束,其账户和 IP 都将被锁定 `BAN_DURATION`(默认为 2 小时),并显示 `"Your account is temporarily banned for violating the terms of service."`
+
+- **过期与分数衰减:** 封禁会在 `BAN_DURATION` 到期后自动解除。默认情况下,如果一小时内没有新的违规行为,分数将重置(`VIOLATION_SCORE_TTL`);每次新的违规都会重新开始计时。
+- **存储与提前解除：** 封禁记录存储在 MongoDB 的 `logs` 集合中；要提前解除封禁，请在其中删除对应的条目。违规分数保存在 `data/violations.json` 中（若启用了 `USE_REDIS`，则保存在 Redis 中，以便所有副本共享分数），而每个用户的违规历史保存在 `data/logs.json` 中。
+- **已登录页面和 API 路由:** 对账户或 IP 的封禁会作用于每个已登录页面和 API 路由(包括管理面板),直到封禁过期或被解除。封禁解除或过期后,下一次请求将在所有服务器上恢复正常。
+- **共享 IP 地址:** 由于已登录路由会同时检查账户和 IP,因此与被封禁 IP 共享同一地址的任何人(例如办公网络中的用户)在封禁结束或解除之前,都将无法访问已登录页面,包括管理员。
+- **退出登录与公开页面:** 即使在被限制的情况下,退出登录仍然可用。启动设置、横幅、公开分享链接和公开图片仍然对访客开放,正在被删除的账户也按相同方式处理。
+
+在 v0.9.0-rc1 之后的版本中,服务器运维人员可以直接使用 `npm run ban-user` 封禁账户。传入邮箱和以毫秒为单位的整数时长(例如 `7200000` 表示两小时);若不带参数运行,脚本会提示您输入邮箱和以分钟为单位的时长。
+
+<Tabs items={['docker-compose.yml', 'deploy-compose.yml', '本地']}>
+  <Tabs.Tab>
+
+```bash
+docker compose exec api npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+docker exec -it LibreChat-API /bin/sh -c "cd .. && npm run ban-user <email> <duration>"
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+</Tabs>
+
+- `BAN_VIOLATIONS` 必须启用;否则脚本不会做任何更改,并会给出相应提示。
+- 每个使用该邮箱的账户都会被封禁(每个租户中各有一个),并且其会话全部结束。
+- 该脚本只封禁账户，不封禁 IP 地址。它不使用 `BAN_INTERVAL`，也不会停止已在生成中的回答。
 
 ## 设置 [#setup]
 
@@ -19,13 +73,6 @@ description: LibreChat 速率限制、违规评分与封禁，以及使用 OpenA
     ['VIOLATION_SCORE_TTL', 'integer', '违规分数在没有新违规记录的情况下保留的时长(毫秒)。每次出现新的违规都会重新开始倒计时。设置为 0 时分数将永久保留(即旧版行为)。默认值:一小时。','VIOLATION_SCORE_TTL=1000 * 60 * 60'],
   ]}
 />
-
-封禁会终止用户的会话，并同时封锁该账户以及其来源的 IP 地址。封禁记录存储在 MongoDB 的 `logs` 集合中，并在 `BAN_DURATION` 到期后自动失效；如需提前解除封禁，请删除该集合中对应的记录。违规分数保存在 `data/violations.json` 中（当启用 `USE_REDIS` 时，则保存在 Redis 中），每一次违规行为则按用户记录在 `data/logs.json` 中。
-
-- **已登录页面和 API 路由:** 对账户或 IP 地址的封禁会应用于所有已登录页面和 API 路由(包括管理面板),直至封禁到期或从 `logs` 集合中解除。封禁结束或解除后,下一次请求将在所有服务器上恢复正常。
-- **共享 IP 地址:** 由于登录后的路由同时检查账户和 IP 地址,与被封禁 IP 地址共享网络的任何人(例如办公网络用户)在封禁结束或解除之前,都会被拒绝访问所有登录后页面,包括管理员。
-- **登出与公开页面:** 即使在被阻止的状态下,登出仍然可用。启动设置、横幅、公开分享链接和公开图片仍可访问,并且其显示效果与访客看到的一致。
-- **账户删除进行中：** 正在删除的账户将以相同方式处理。
 
 ### 每次违规的评分 [#the-score-for-each-violation]
 
@@ -207,7 +254,9 @@ description: LibreChat 速率限制、违规评分与封禁，以及使用 OpenA
 
 ## OpenAI 文本审核 [#openai-text-moderation]
 
-当启用此功能后,发送到常规聊天端点和代理的聊天消息(包括引用的文本)在到达模型之前,会先通过 OpenAI 审核 API 进行检查。被标记的消息将被拒绝,并提示用户编辑该消息。托管的 Assistants 端点上的对话不会进行检查。
+<span id="message-moderation" className="scroll-m-28" />
+
+当启用此功能时,发送到常规聊天端点和智能体的聊天消息(包括引用文本)在到达模型之前会先经过 OpenAI 审核 API 的检查。被标记的消息不会被发送,用户会看到 `"This message was flagged by the moderation system."`。托管的 Assistants 端点上的对话不会进行检查。
 
 <OptionTable
   options={[

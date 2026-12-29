@@ -8,7 +8,61 @@ description: >-
   moderação de texto da OpenAI.
 ---
 
-Estas configurações controlam os limites de taxa, as pontuações de violação e os banimentos descritos na página de recurso [Moderação Automatizada](/docs/features/mod_system). Todas elas são variáveis de ambiente no seu arquivo `.env`; os limites de login e registro sempre se aplicam, e o [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) também ativa os banimentos e os limites de mensagens simultâneas e por IP. Os limites de upload, fala e importação também podem ser definidos no bloco [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) do `librechat.yaml`.
+O LibreChat monitora violações de limite de taxa (rate-limit) e de acesso, registra cada uma delas como uma pontuação de violação associada ao usuário e bane temporariamente contas e endereços IP cuja pontuação ultrapassa o limite de banimento. Ele foi projetado para desacelerar agentes mal-intencionados individuais, e não para conter inundações de tráfego; coloque um proxy reverso ou uma proteção contra DDoS, como o Cloudflare, na frente de uma instância pública.
+
+Essas configurações são variáveis de ambiente no seu arquivo `.env`. Os limites de login e registro sempre se aplicam, e o [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) também habilita o banimento e os limites de mensagens simultâneas e por IP. Os limites de upload, de fala e de importação também podem ser definidos em [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) no `librechat.yaml`.
+
+## O que conta como violação [#what-counts-as-a-violation]
+
+A maioria das violações ocorre por limites de taxa; solicitações acima de um limite recebem um erro de "too many requests" (muitas solicitações) e somam à pontuação do usuário:
+
+- **Login e registro:** Por IP; tentativas de login com falha repetidas exibem `"Too many login attempts in a short amount of time."`
+- **Mensagens:** Respostas simultâneas por usuário (`"Only one message can run at a time"`) e mensagens por minuto por IP (e, opcionalmente, por usuário).
+- **Fluxos de conta:** Solicitações e envios de links para redefinição de senha e verificação de e-mail, tentativas de código de dois fatores e registro de passkey.
+- **Ações de dados e mídia:** Importações de conversas (100 por IP e 50 por usuário a cada 15 minutos), bifurcações (30 por IP e 7 por usuário por minuto), visualizações de links compartilhados (por IP e por usuário), uploads de arquivos, conversão de texto em fala, conversão de fala em texto e chamadas de ferramentas.
+- **Violações que não são de limite de taxa:** Requisições que não vêm de um navegador, requisições para um modelo que um endpoint não oferece e tentativas de abrir uma conversa que o usuário não possui.
+
+Cada tipo de violação tem sua própria pontuação. Requisições que não são de navegador contam fortemente por padrão (`20`), enquanto vários tipos têm o valor padrão `0` no `.env.example`, de modo que as requisições acima do limite são bloqueadas sem aproximar o usuário de um banimento.
+
+## Banimentos [#bans]
+
+Um banimento é acionado sempre que a pontuação de um usuário atinge um múltiplo de `BAN_INTERVAL` (`20` por padrão). As sessões do usuário são encerradas imediatamente, e tanto a conta quanto o IP são bloqueados por `BAN_DURATION` (2 horas por padrão), exibindo `"Your account is temporarily banned for violating the terms of service."`
+
+- **Expiração e decaimento da pontuação:** Os banimentos expiram automaticamente após `BAN_DURATION`. As pontuações são zeradas após uma hora sem novas violações, por padrão (`VIOLATION_SCORE_TTL`), e cada nova violação reinicia esse temporizador.
+- **Armazenamento e remoção antecipada:** Os banimentos são armazenados na coleção `logs` do MongoDB; para remover um banimento antes do prazo, exclua o respectivo registro dessa coleção. As pontuações de violação ficam em `data/violations.json` (ou no Redis, quando `USE_REDIS` estiver habilitado, para que todas as réplicas compartilhem as pontuações), e o histórico de violações de cada usuário fica em `data/logs.json`.
+- **Páginas autenticadas e rotas de API:** Um bloqueio de conta ou IP se aplica a todas as páginas autenticadas e rotas de API, incluindo o Painel de Administração, até que expire ou seja removido. Após ser removido ou expirar, a próxima requisição volta a funcionar em todos os servidores.
+- **Endereços IP compartilhados:** Como as rotas de usuários autenticados verificam tanto a conta quanto o IP, qualquer pessoa que compartilhe um IP bloqueado (como o de uma rede de escritório) é recusada nas páginas de usuários autenticados até que o bloqueio termine ou seja removido, inclusive administradores.
+- **Encerrando a sessão e páginas públicas:** Encerrar a sessão continua funcionando mesmo quando o acesso está bloqueado. As configurações de inicialização, os banners, os links compartilhados públicos e as imagens públicas permanecem disponíveis como para um visitante, e as contas que estão sendo excluídas são tratadas da mesma forma.
+
+Nas versões posteriores à v0.9.0-rc1, quem executa o servidor pode banir uma conta diretamente com `npm run ban-user`. Informe o e-mail e uma duração inteira em milissegundos (por exemplo, `7200000` para duas horas); sem argumentos, o script solicita o e-mail e uma duração em minutos.
+
+<Tabs items={['docker-compose.yml', 'deploy-compose.yml', 'Local']}>
+  <Tabs.Tab>
+
+```bash
+docker compose exec api npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+docker exec -it LibreChat-API /bin/sh -c "cd .. && npm run ban-user <email> <duration>"
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+</Tabs>
+
+- `BAN_VIOLATIONS` deve estar habilitado; caso contrário, o script não altera nada e informa isso.
+- Todas as contas com esse e-mail são banidas (uma em cada tenant que o possui), e suas sessões são encerradas.
+- O script bane apenas a conta, não um endereço IP. Ele não usa `BAN_INTERVAL` e não interrompe respostas que já estão sendo geradas.
 
 ## Configuração [#setup]
 
@@ -22,13 +76,6 @@ Estas configurações controlam os limites de taxa, as pontuações de violaçã
     ['VIOLATION_SCORE_TTL', 'integer', 'Tempo (em milissegundos) pelo qual uma pontuação de violação é mantida sem novas violações. Cada nova violação reinicia a contagem regressiva. 0 mantém as pontuações para sempre (o comportamento anterior). Padrão: uma hora.','VIOLATION_SCORE_TTL=1000 * 60 * 60'],
   ]}
 />
-
-Um banimento encerra as sessões do usuário e bloqueia tanto a conta quanto o endereço IP de onde ele veio. Os banimentos são armazenados na coleção `logs` do MongoDB e expiram após `BAN_DURATION`; para suspendê-los antes do prazo, exclua as entradas correspondentes nessa coleção. As pontuações de violação são mantidas em `data/violations.json` (no Redis, quando `USE_REDIS` estiver habilitado), e cada violação individual é registrada por usuário em `data/logs.json`.
-
-- **Páginas autenticadas e rotas de API:** Um bloqueio de uma conta ou de um endereço IP se aplica a todas as páginas autenticadas e a todas as rotas de API, incluindo o Painel de Administração, até que expire ou seja removido da coleção `logs`. Quando o bloqueio termina ou é removido, a próxima requisição volta a funcionar em todos os servidores.
-- **Endereços IP compartilhados:** Como as rotas autenticadas verificam tanto a conta quanto o endereço IP, qualquer pessoa que compartilhe um endereço IP bloqueado (por exemplo, uma rede de escritório) é impedida de acessar todas as páginas autenticadas até que o bloqueio termine ou seja removido, inclusive os administradores.
-- **Sair e páginas públicas:** Sair continua funcionando mesmo quando o acesso está bloqueado. As configurações de inicialização, os banners, os links compartilhados públicos e as imagens públicas continuam disponíveis e aparecem da mesma forma que aparecem para um visitante.
-- **Exclusão de conta em andamento:** Uma conta que está sendo excluída é tratada da mesma forma.
 
 ### A pontuação para cada violação [#the-score-for-each-violation]
 
@@ -210,7 +257,9 @@ Um pedido para um modelo que o endpoint não oferece quase sempre vem de um scri
 
 ## Moderação de texto da OpenAI [#openai-text-moderation]
 
-Quando habilitado, as mensagens de chat enviadas aos endpoints de chat comuns e aos agentes (incluindo o texto citado) são verificadas pela API de moderação da OpenAI antes de chegarem ao modelo. Mensagens sinalizadas são rejeitadas e o usuário é orientado a editar a mensagem. As conversas nos endpoints hospedados de Assistants não são verificadas.
+<span id="message-moderation" className="scroll-m-28" />
+
+Quando habilitado, as mensagens de chat enviadas aos endpoints de chat comuns e aos agentes (incluindo o texto citado) são verificadas pela API de moderação da OpenAI antes de chegarem ao modelo. Mensagens sinalizadas não são enviadas, e o usuário vê `"This message was flagged by the moderation system."` As conversas nos endpoints hospedados de Assistants não são verificadas.
 
 <OptionTable
   options={[
