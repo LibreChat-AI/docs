@@ -49,6 +49,18 @@ const permanentRedirects = [
     '/:lang(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/configuration/librechat_yaml/ai_endpoints/apipie',
     '/:lang/docs/configuration/librechat_yaml/ai_endpoints',
   ],
+  ['/docs/features/password_reset', '/docs/configuration/authentication/email'],
+  ['/en/docs/features/password_reset', '/docs/configuration/authentication/email'],
+  [
+    '/:lang(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/features/password_reset',
+    '/:lang/docs/configuration/authentication/email',
+  ],
+  ['/docs/features/mod_system', '/docs/configuration/mod_system'],
+  ['/en/docs/features/mod_system', '/docs/configuration/mod_system'],
+  [
+    '/:lang(zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/features/mod_system',
+    '/:lang/docs/configuration/mod_system',
+  ],
 ]
 
 const nonPermanentRedirects = [
@@ -78,10 +90,10 @@ const nonPermanentRedirects = [
     '/docs/features/agent_channels/deployment/reference',
   ],
   ['/docs/user_guides/authentication', '/docs/features/authentication'],
-  ['/docs/user_guides/mod_system', '/docs/features/mod_system'],
+  ['/docs/user_guides/mod_system', '/docs/configuration/mod_system'],
   ['/docs/user_guides/search', '/docs/features/search'],
   ['/docs/user_guides/import_convos', '/docs/features/import_convos'],
-  ['/docs/user_guides/password_reset', '/docs/features/password_reset'],
+  ['/docs/user_guides/password_reset', '/docs/configuration/authentication/email'],
   ['/docs/user_guides/rag_api', '/docs/features/rag_api'],
   ['/docs/user_guides/plugins', '/docs/features/agents'],
   ['/docs/features/plugins', '/docs/features/agents'],
