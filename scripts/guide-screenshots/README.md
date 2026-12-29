@@ -14,6 +14,7 @@ pnpm guide-shots chatting
 pnpm guide-shots conversation-summary
 pnpm guide-shots discord
 pnpm guide-shots models
+pnpm guide-shots model-providers
 pnpm guide-shots files
 pnpm guide-shots code-and-artifacts
 pnpm guide-shots agents
@@ -147,7 +148,8 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 
 ## The `models` guide
 
-`pnpm guide-shots models` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with one change: add `o4-mini` to `OPENAI_MODELS` (`gpt-4o,gpt-4o-mini,gpt-4.1,o4-mini`), so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
+`pnpm guide-shots models
+pnpm guide-shots model-providers` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with one change: add `o4-mini` to `OPENAI_MODELS` (`gpt-4o,gpt-4o-mini,gpt-4.1,o4-mini`), so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
 
 ## The `files` guide
 
@@ -248,6 +250,7 @@ The script plays the event source itself: it adds a webhook source and posts a s
 - `pnpm guide-shots subagents` shoots `subagent-activity` into `public/images/features/subagents/` for [Subagents](/docs/features/subagents). Creates demo `Docs Writer` and `Research Assistant` agents through the API, seeds the parent conversation, and answers `GET /api/convos/:id/subagents` and `GET /api/convos/:id/subagents/:threadId` with demo payloads matching `ParentSubagentIndex` and `SubagentThreadView`.
 - `GUIDE_STEPS=auth-screens pnpm guide-shots getting-started` shoots card-cropped `sign-in-providers` (`public/images/features/authentication/`) and `password-reset-request` (`public/images/features/password_reset/`) with social providers (`google`, `github`, `openid`), `ALLOW_PASSWORD_RESET=true`, and email configured.
 - `GUIDE_STEPS=two-factor pnpm guide-shots settings` shoots the four 2FA setup dialogs (`account-2fa-setup-start`, `account-2fa-setup-qr`, `account-2fa-setup-verify`, `account-2fa-setup-backup`) and deletes the throwaway demo account immediately afterwards. `GUIDE_STEPS=delete-account-files pnpm guide-shots settings` seeds two locked files on a throwaway demo account, submits **Delete account** to trigger the file-naming alert without deleting the account, shoots `account-delete-files`, and resets the throwaway account afterwards.
+- `pnpm guide-shots model-providers` shoots the Google `user_provided` **Set API key** dialog (`google-user-key`) and the AWS Bedrock **Region** dropdown (`bedrock-regions`) into `public/images/configuration/providers/` for [Google](/docs/configuration/pre_configured_ai/google) and [AWS Bedrock](/docs/configuration/pre_configured_ai/bedrock). Needs `GOOGLE_KEY=user_provided`, `BEDROCK_AWS_DEFAULT_REGION=us-east-1`, a placeholder `BEDROCK_AWS_BEARER_TOKEN`, and `endpoints.bedrock.availableRegions` in `librechat.yaml`.
 - `GUIDE_STEPS=compare-models`, `GUIDE_STEPS=mcp-url-preselect`, `GUIDE_STEPS=search-results`, `GUIDE_STEPS=failed-answers-limit` (with `LIMIT_MESSAGE_USER=true MESSAGE_USER_MAX=1 MESSAGE_USER_WINDOW=5`), `GUIDE_STEPS=failed-answers-key` (with `OPENAI_API_KEY=user_provided`), `GUIDE_STEPS=failed-answers-files`, and `GUIDE_STEPS=plugin-hooks` (with `DEPLOYMENT_PLUGINS_DIR` pointed at `fixtures/chatting/plugins`, `DEPLOYMENT_PLUGIN_DATA_DIR`, and `DEPLOYMENT_PLUGIN_HOOKS=true`) on `pnpm guide-shots chatting`, `GUIDE_STEPS=content-filter` on `pnpm guide-shots sharing-and-organizing`, and `GUIDE_STEPS=microphone-blocked` on `pnpm guide-shots voice` target those individual screens cleanly.
 - `pnpm guide-shots playground` shoots Playground mode and the inline **Add message** editor for [Conversation Playground](/docs/features/playground). Uses seeded conversations and needs no model stand-in.
 - `pnpm guide-shots a2a-agents` shoots **Runs on** in the Agent Builder for [Remote A2A Agents](/docs/features/a2a_agents). Needs `endpoints.agents.sdkRuntimes.travel` configured for the `USER` role in `librechat.yaml`; mocks `GET /api/agents/a2a/travel` in the browser so no external agent is contacted. `GUIDE_STEPS=a2a-serving pnpm guide-shots a2a-agents` shoots the Agent Builder **API access** dialog showing **A2A address** (`public/images/features/a2a_serving/a2a-api-access-{light,dark}.webp`), needing `endpoints.agents.remoteApi.background.enabled: true` and `endpoints.agents.remoteApi.a2a.enabled: true`.
