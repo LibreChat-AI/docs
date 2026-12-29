@@ -29,6 +29,7 @@ pnpm guide-shots sharing-and-organizing
 pnpm guide-shots skills
 pnpm guide-shots slack-manual
 pnpm guide-shots subagents
+pnpm guide-shots token-usage
 pnpm guide-shots mcp
 pnpm guide-shots marketplace
 pnpm guide-shots agent-marketplace
@@ -252,6 +253,7 @@ The script plays the event source itself: it adds a webhook source and posts a s
 - `GUIDE_STEPS=sign-ups-closed pnpm guide-shots getting-started` shoots the **Sign-ups are closed** screen at `/register` when `ALLOW_REGISTRATION=false`.
 - `pnpm guide-shots quick-start` shoots the **Set API key for OpenAI** dialog (`GUIDE_STEPS=set-api-key`, with `OPENAI_API_KEY=user_provided`) and a custom endpoint with fetched models in the model picker (`GUIDE_STEPS=custom-endpoint`, with `fixtures/quick-start/librechat.yaml`) into `public/images/quick_start/`.
 - `pnpm guide-shots banner` seeds a demo announcement banner and shoots it above a conversation for [Banner](/docs/configuration/banner).
+- `pnpm guide-shots token-usage` shoots **Settings > Account > Billing** and the zero-balance refusal notice for [Token Usage](/docs/configuration/token_usage). Needs `balance` enabled in `librechat.yaml` (`enabled: true`, `autoRefillEnabled: true`, `refillIntervalValue: 30`, `refillIntervalUnit: 'days'`) and the built-in model stand-in (`GUIDE_MODEL_PORT`).
 - `pnpm guide-shots image-gen` shoots an agent chat with a generated demo poster for [Image Generation & Editing](/docs/features/image_gen), using the built-in stand-in for both chat completions and `/v1/images/generations` (`IMAGE_GEN_OAI_API_KEY=sk-demo`, `IMAGE_GEN_OAI_BASEURL=http://127.0.0.1:4010/v1`).
 - `pnpm guide-shots adaptive-skills` shoots the **Self-improve** setting, queued **Suggestions** diff, and **History** on the skill page for [Adaptive Skills](/docs/features/adaptive_skills). Needs `fixtures/adaptive-skills/librechat.yaml` (`endpoints.agents.skills.learning.enabled: true`, `maxMode: automatic`).
 - `pnpm guide-shots agent-plugins` shoots a read-only skill bundled in `fixtures/agent-plugins/plugin/` for [Agent Plugins](/docs/features/agent_plugins). Needs `DEPLOYMENT_PLUGINS_DIR` pointed at that directory.
