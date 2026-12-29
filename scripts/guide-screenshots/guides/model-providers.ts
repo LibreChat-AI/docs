@@ -44,7 +44,7 @@ async function closeMenus(page: Page): Promise<void> {
 
 async function pickModel(page: Page, endpoint: string, model: string): Promise<void> {
   await openPicker(page)
-  const escapedEp = endpoint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const escapedEp = endpoint.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
   await page
     .getByRole('treeitem', { name: new RegExp(`^${escapedEp}`) })
     .first()
@@ -52,7 +52,7 @@ async function pickModel(page: Page, endpoint: string, model: string): Promise<v
   const submenu = page.getByRole('dialog', { name: new RegExp(`^${escapedEp}`) })
   await submenu.waitFor()
   await page.waitForTimeout(400)
-  const escapedModel = model.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const escapedModel = model.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
   await submenu.getByRole('option', { name: new RegExp(`^${escapedModel}(\\s|$)`) }).click()
   await page.waitForTimeout(600)
 }
