@@ -1,7 +1,7 @@
 import { expect, test, type Page } from './fixtures'
 
 const FEATURE = '/docs/features/pull_requests'
-const GUIDE = '/docs/user_guides/code_and_artifacts'
+const GUIDE = '/docs/user_guides/connect_your_computer'
 const INTEGRATIONS = '/docs/user_guides/integrations'
 const AGENTS = '/docs/configuration/librechat_yaml/object_structure/agents'
 const DOTENV = '/docs/configuration/dotenv'
