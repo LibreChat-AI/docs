@@ -7,7 +7,7 @@ description: >-
   エントリ数とサイズ、添付ファイルの種類、プレビュー時間、同時に実行するバックグラウンドジョブの数。
 ---
 
-オプションのトップレベル`conversationImports`オブジェクトは、**設定** > **データ管理**および[スクリプト用のインポートアドレス](/docs/features/import_convos#import-from-a-script)を通じて行われる[会話のインポート](/docs/features/import_convos)を制御します。これらの設定はデプロイ全体に適用されます。省略されたフィールドにはデフォルト値が使用されます。
+オプションのトップレベルの `conversationImports` オブジェクトは、**設定** > **データ管理** での[会話のインポート](/docs/features/import_convos)と、[スクリプト用のインポートアドレス](#import-from-a-script)を制御します。これらの設定はデプロイ全体に適用されます。省略されたフィールドにはデフォルト値が使用されます。
 
 ## 例 [#example]
 
@@ -76,3 +76,78 @@ conversationImports:
     ['heartbeatSeconds', 'Integer', 'リース更新の間隔(秒)。最大1,800まで指定可能。LibreChatは、この間隔をleaseSecondsの半分を上限として制限します。', '15'],
   ]}
 />
+
+## スクリプトからのインポート [#import-from-a-script]
+
+スクリプトは、エクスポートを1回のリクエストで送信することも、インポートジョブとして実行することもできます。どちらの方法も `conversationImports` の上限を使用し、`IMPORT_*` の[レート制限](/docs/configuration/mod_system)にカウントされます。受信側アカウントのアクセストークンを `Authorization: Bearer` として送信してください。エージェントのAPIキーは受け付けられません。アクセストークンは、デフォルトでは15分で期限切れになります (`SESSION_EXPIRY`)。
+
+```bash
+HOST=https://chat.example.com
+TOKEN=YOUR_ACCESS_TOKEN
+```
+
+### インポートジョブ [#import-job]
+
+ジョブは、`CONVERSATION_IMPORT_MAX_FILE_SIZE_BYTES` までのサイズの JSON または ZIP ファイルを 1 つ受け付け、プレビューの確認を待ちます。
+
+1. ファイルをマルチパートフィールド `file` にアップロードします:
+
+   ```bash
+   curl -X POST "$HOST/api/convos/import/jobs" \
+     -H "Authorization: Bearer $TOKEN" \
+     -F "file=@export.zip"
+   ```
+
+   サーバーは `202` で応答し、`{"id":"...","state":"inspecting","total":0,"imported":0,"skipped":0}` を返します。
+
+2. `state`が`ready`になるまでステータスをポーリングします(`{"job":...}`形式で、見つかった会話の`total`を含みます)。`state`が`failed`の場合は停止します。
+
+   ```bash
+   curl "$HOST/api/convos/import/jobs" -H "Authorization: Bearer $TOKEN"
+   ```
+
+3. `previewMinutes`(デフォルトでは15)以内に、ジョブの`id`で確認してください:
+
+   ```bash
+   curl -X POST "$HOST/api/convos/import/jobs/JOB_ID" \
+     -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"action":"confirm"}'
+   ```
+
+4. `state` が `completed` または `failed` になるまでステータスをポーリングしてください(`imported` と `skipped` には件数が格納されています)。
+
+ステップ3のアドレスでは、未完了のジョブに対する `{"action":"cancel"}` と、完了済みのジョブをクリアするための `{"action":"dismiss"}` も受け付けます。別のジョブIDに対して送信されたアクション、または無効な状態でのアクションは、`409` `{"error":"stale"}` を返します。
+
+| アップロードへの応答 | 意味 |
+| --- | --- |
+| `413` `{"error":"limit"}` | ファイルがアップロードのサイズ上限を超えています。 |
+| `400` `{"error":"invalid"}` | リクエストに使用可能なファイルがありません。 |
+| `409` `{"error":"busy"}` | 未完了のジョブが既にあるか、サーバーが `maxConcurrent` に達しています。 |
+
+| `failed` ジョブの `error` | 意味 |
+| --- | --- |
+| `invalid` | ファイルをエクスポートとして読み込めませんでした。 |
+| `limit` | コンテンツがサイズ、エントリ数、または複雑さの上限を超えています。 |
+| `blocked` | コンテンツフィルターによって内容が拒否されました。 |
+| `expired` | プレビューが時間内に確認されなかったか、ジョブが更新を受け取らなくなりました。 |
+| `failed` | その他の理由によりインポートに失敗しました。 |
+
+### 単一リクエスト [#single-request]
+
+`POST /api/convos/import` は、プレビューなしで UTF-8 の JSON ファイルをインポートします(ZIP ファイルは受け付けません)。
+
+```bash
+curl -X POST "$HOST/api/convos/import" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "file=@conversations.json;type=application/json"
+```
+
+成功時は `201` と `{"message":"Conversation(s) imported successfully","imported":1,"failed":0}` を返します。ファイルは `maxEntryBytes`（既定値 64 MiB）、`maxTotalBytes`（4 GiB）、`CONVERSATION_IMPORT_MAX_FILE_SIZE_BYTES`（250 MiB）のうち最も小さい上限に収まる必要があります。加えて、`maxDepth`（128。v0.9.0-rc1 以降のリリースでは再帰的な LibreChat メッセージチェーンを除外）と `maxNodes`（2,000,000）の制限も適用されます。`maxConcurrent` はインポートジョブにのみ適用されます。
+
+| 応答 | 意味 |
+| --- | --- |
+| `413` `File exceeds the maximum allowed size` | ファイルが許容サイズの上限を超えています。 |
+| `400` `Conversation export is too complex` | 値が多すぎるか、ネストが深すぎます。 |
+| `400` `File is not valid JSON` | ファイルが有効な UTF-8 JSON ではありません。 |
+| `400` `No file provided` / `Invalid file upload` / `Invalid multipart upload` / `Unsupported import type` / `Invalid LibreChat file format` | v0.9.0-rc1 以降のリリースでは、ファイルが指定されていない場合、マルチパートアップロードが無効な場合、認識されない、または形式が不正な JSON エクスポートの場合に、`500` ではなく `400` を返します。 |
