@@ -49,6 +49,7 @@ import integrations from './guides/integrations'
 import marketplace, { agentCategories, agentMarketplace } from './guides/marketplace'
 import mcp from './guides/mcp'
 import memories from './guides/memories'
+import modelProviders from './guides/model-providers'
 import models from './guides/models'
 import tokenUsage from './guides/token-usage'
 import toolApproval from './guides/tool-approval'
@@ -68,6 +69,7 @@ const GUIDES: Record<string, GuideRunner> = {
   'agent-categories': agentCategories,
   mcp,
   memories,
+  'model-providers': modelProviders,
   models,
   files,
   'code-and-artifacts': codeAndArtifacts,
