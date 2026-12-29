@@ -49,6 +49,7 @@ import marketplace, { agentCategories, agentMarketplace } from './guides/marketp
 import mcp from './guides/mcp'
 import memories from './guides/memories'
 import models from './guides/models'
+import tokenUsage from './guides/token-usage'
 import toolApproval from './guides/tool-approval'
 import voice, { VOICE_BROWSER_ARGS } from './guides/voice'
 
@@ -86,6 +87,7 @@ const GUIDES: Record<string, GuideRunner> = {
   skills,
   'slack-manual': slackManual,
   subagents,
+  'token-usage': tokenUsage,
   voice,
 }
 
