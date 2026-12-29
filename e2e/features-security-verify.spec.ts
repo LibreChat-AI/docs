@@ -1,13 +1,8 @@
 import { expect, test, type Page } from './fixtures'
 
-const FEATURE_PAGES = [
-  'authentication',
-  'access_control',
-  'admin_panel',
-  'insights',
-  'password_reset',
-  'mod_system',
-].map((slug) => `/docs/features/${slug}`)
+const FEATURE_PAGES = ['authentication', 'access_control', 'admin_panel', 'insights'].map(
+  (slug) => `/docs/features/${slug}`,
+)
 
 const CONFIG_PAGES = [
   '/docs/configuration/authentication',
@@ -50,12 +45,12 @@ test.describe('Security feature pages', () => {
     }
   })
 
-  test('@scenario:security-setup-lives-in-configuration each security feature page ends with a Setup section that links to configuration and carries no config blocks', async ({
+  test('@scenario:security-setup-lives-in-configuration each security feature page has a Setup or What it needs section that links to configuration and carries no config blocks', async ({
     page,
   }) => {
     for (const path of FEATURE_PAGES) {
       await page.goto(path)
-      const setup = page.locator('#nd-page h2').filter({ hasText: /^Setup$/ })
+      const setup = page.locator('#nd-page h2').filter({ hasText: /^(Setup|What it needs)$/ })
       await expect(setup, path).toHaveCount(1)
       const setupLinks = await setup.evaluate((heading) => {
         const hrefs: string[] = []
@@ -67,7 +62,7 @@ test.describe('Security feature pages', () => {
       })
       expect(
         setupLinks.some((href) => href.startsWith('/docs/configuration')),
-        `${path} Setup links to configuration`,
+        `${path} setup section links to configuration`,
       ).toBe(true)
 
       for (const block of await page.locator('#nd-page pre').allInnerTexts()) {
@@ -125,16 +120,17 @@ test.describe('Security feature pages', () => {
     await expect(page.locator('#nd-page')).toContainText('ADMIN_PANEL_SESSION_SECRET')
   })
 
-  test('@scenario:bans-stored-in-mongodb moderation pages tell admins where bans live and how to lift one', async ({
+  test('@scenario:bans-stored-in-mongodb moderation page tells admins where bans live and how to lift one, and legacy feature URLs redirect to Configuration', async ({
     page,
   }) => {
     await page.goto('/docs/features/mod_system')
-    await expect(page.locator('#nd-page')).toContainText(
-      'removes its entry from the logs collection in MongoDB',
-    )
-    await page.goto('/docs/configuration/mod_system')
+    expect(new URL(page.url()).pathname).toBe('/docs/configuration/mod_system')
     await expect(page.locator('#nd-page')).toContainText(
       'Bans are stored in the logs collection in MongoDB',
     )
+
+    await page.goto('/docs/features/password_reset')
+    expect(new URL(page.url()).pathname).toBe('/docs/configuration/authentication/email')
+    await expect(page.locator('#nd-page')).toContainText('ALLOW_PASSWORD_RESET')
   })
 })

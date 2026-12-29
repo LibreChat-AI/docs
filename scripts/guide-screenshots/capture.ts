@@ -25,6 +25,7 @@ import adminPanel from './guides/admin-panel'
 import agentPlugins from './guides/agent-plugins'
 import agents from './guides/agents'
 import automations from './guides/automations'
+import azureAiSearch from './guides/azure-ai-search'
 import banner from './guides/banner'
 import chatting from './guides/chatting'
 import codeAndArtifacts from './guides/code-and-artifacts'
@@ -49,6 +50,7 @@ import marketplace, { agentCategories, agentMarketplace } from './guides/marketp
 import mcp from './guides/mcp'
 import memories from './guides/memories'
 import models from './guides/models'
+import tokenUsage from './guides/token-usage'
 import toolApproval from './guides/tool-approval'
 import voice, { VOICE_BROWSER_ARGS } from './guides/voice'
 
@@ -75,6 +77,7 @@ const GUIDES: Record<string, GuideRunner> = {
   'admin-panel': adminPanel,
   'agent-plugins': agentPlugins,
   automations,
+  'azure-ai-search': azureAiSearch,
   banner,
   'image-gen': imageGen,
   insights,
@@ -86,6 +89,7 @@ const GUIDES: Record<string, GuideRunner> = {
   skills,
   'slack-manual': slackManual,
   subagents,
+  'token-usage': tokenUsage,
   voice,
 }
 
