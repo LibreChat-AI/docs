@@ -25,6 +25,7 @@ import adminPanel from './guides/admin-panel'
 import agentPlugins from './guides/agent-plugins'
 import agents from './guides/agents'
 import automations from './guides/automations'
+import azureAiSearch from './guides/azure-ai-search'
 import banner from './guides/banner'
 import chatting from './guides/chatting'
 import codeAndArtifacts from './guides/code-and-artifacts'
@@ -76,6 +77,7 @@ const GUIDES: Record<string, GuideRunner> = {
   'admin-panel': adminPanel,
   'agent-plugins': agentPlugins,
   automations,
+  'azure-ai-search': azureAiSearch,
   banner,
   'image-gen': imageGen,
   insights,
