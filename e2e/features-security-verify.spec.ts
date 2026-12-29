@@ -1,13 +1,8 @@
 import { expect, test, type Page } from './fixtures'
 
-const FEATURE_PAGES = [
-  'authentication',
-  'access_control',
-  'admin_panel',
-  'insights',
-  'password_reset',
-  'mod_system',
-].map((slug) => `/docs/features/${slug}`)
+const FEATURE_PAGES = ['authentication', 'access_control', 'admin_panel', 'insights'].map(
+  (slug) => `/docs/features/${slug}`,
+)
 
 const CONFIG_PAGES = [
   '/docs/configuration/authentication',
@@ -125,16 +120,17 @@ test.describe('Security feature pages', () => {
     await expect(page.locator('#nd-page')).toContainText('ADMIN_PANEL_SESSION_SECRET')
   })
 
-  test('@scenario:bans-stored-in-mongodb moderation pages tell admins where bans live and how to lift one', async ({
+  test('@scenario:bans-stored-in-mongodb moderation page tells admins where bans live and how to lift one, and legacy feature URLs redirect to Configuration', async ({
     page,
   }) => {
     await page.goto('/docs/features/mod_system')
-    await expect(page.locator('#nd-page')).toContainText(
-      'removes its entry from the logs collection in MongoDB',
-    )
-    await page.goto('/docs/configuration/mod_system')
+    expect(new URL(page.url()).pathname).toBe('/docs/configuration/mod_system')
     await expect(page.locator('#nd-page')).toContainText(
       'Bans are stored in the logs collection in MongoDB',
     )
+
+    await page.goto('/docs/features/password_reset')
+    expect(new URL(page.url()).pathname).toBe('/docs/configuration/authentication/email')
+    await expect(page.locator('#nd-page')).toContainText('ALLOW_PASSWORD_RESET')
   })
 })
