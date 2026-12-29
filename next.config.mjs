@@ -2,6 +2,7 @@ import { createMDX } from 'fumadocs-mdx/next'
 import NextBundleAnalyzer from '@next/bundle-analyzer'
 import { resolve } from 'path'
 import { computeOgVersion } from './lib/og-version.mjs'
+import { candidateRedirects, readArchivedVersions } from './lib/archive-redirects.mjs'
 
 const withBundleAnalyzer = NextBundleAnalyzer({
   enabled: process.env.ANALYZE === 'true',
@@ -439,7 +440,10 @@ const config = {
       destination,
       permanent: true,
     })),
-    ...nonPermanentRedirects.map(([source, destination]) => ({
+    ...[
+      ...nonPermanentRedirects,
+      ...candidateRedirects(readArchivedVersions(resolve('content/docs-archive'))),
+    ].map(([source, destination]) => ({
       source,
       destination,
       permanent: false,
