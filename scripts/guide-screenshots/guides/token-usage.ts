@@ -8,6 +8,21 @@ import { SEED_SCRIPT, blurActive } from './account'
 import { signUp } from './chatting'
 import type { GuideContext } from './types'
 
+function updateDemoBalance(mongoURI: string, setFields: string, upsert = false) {
+  execFileSync(
+    'mongosh',
+    [
+      mongoURI,
+      '--quiet',
+      '--eval',
+      `const u = db.users.findOne({ email: ${JSON.stringify(DEMO_USER.email)} });
+       if (!u) { throw new Error('Demo user not found'); }
+       db.balances.updateOne({ user: u._id }, { $set: ${setFields} }, { upsert: ${upsert} });`,
+    ],
+    { encoding: 'utf8' },
+  )
+}
+
 export default async function tokenUsage({
   page,
   baseURL,
@@ -24,43 +39,30 @@ export default async function tokenUsage({
   ])
 
   mongosh(mongoURI, SEED_SCRIPT, { GUIDE_EMAIL: DEMO_USER.email, ACTION: 'reset' })
-  await signUp(page, baseURL)
-  mongosh(mongoURI, SEED_SCRIPT, {
-    GUIDE_EMAIL: DEMO_USER.email,
-    ACTION: 'seed',
-    ROLE: 'USER',
-  })
-
-  // Ensure a clean, predictable balance for the demo account only
-  execFileSync(
-    'mongosh',
-    [
-      mongoURI,
-      '--quiet',
-      '--eval',
-      `const u = db.users.findOne({ email: ${JSON.stringify(DEMO_USER.email)} });
-       if (u) {
-         db.balances.updateOne(
-           { user: u._id },
-           {
-             $set: {
-               tokenCredits: 18500,
-               autoRefillEnabled: true,
-               refillIntervalValue: 30,
-               refillIntervalUnit: 'days',
-               refillAmount: 10000,
-               refillMode: 'add',
-               lastRefill: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
-             },
-           },
-           { upsert: true },
-         );
-       }`,
-    ],
-    { encoding: 'utf8' },
-  )
 
   try {
+    await signUp(page, baseURL)
+    mongosh(mongoURI, SEED_SCRIPT, {
+      GUIDE_EMAIL: DEMO_USER.email,
+      ACTION: 'seed',
+      ROLE: 'USER',
+    })
+
+    // Seed a predictable balance for the demo account only, with lastRefill 10 days ago
+    updateDemoBalance(
+      mongoURI,
+      `{
+        tokenCredits: 18500,
+        autoRefillEnabled: true,
+        refillIntervalValue: 30,
+        refillIntervalUnit: 'days',
+        refillAmount: 10000,
+        refillMode: 'add',
+        lastRefill: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+      }`,
+      true,
+    )
+
     // 1. Settings > Account > Billing
     await page.goto(`${baseURL}/c/new`, { waitUntil: 'networkidle' })
     await page.locator('[data-testid="nav-user"]').click()
@@ -77,21 +79,10 @@ export default async function tokenUsage({
     await page.keyboard.press('Escape')
 
     // 2. Insufficient token credits error in chat (balance = 0, fresh lastRefill so global auto-refill is not due)
-    execFileSync(
-      'mongosh',
-      [
-        mongoURI,
-        '--quiet',
-        '--eval',
-        `const u = db.users.findOne({ email: ${JSON.stringify(DEMO_USER.email)} });
-         if (u) {
-           db.balances.updateOne(
-             { user: u._id },
-             { $set: { tokenCredits: 0, autoRefillEnabled: false, lastRefill: new Date() } },
-           );
-         }`,
-      ],
-      { encoding: 'utf8' },
+    updateDemoBalance(
+      mongoURI,
+      `{ tokenCredits: 0, autoRefillEnabled: false, lastRefill: new Date() }`,
+      false,
     )
 
     await page.goto(`${baseURL}/c/new`, { waitUntil: 'networkidle' })
