@@ -17,8 +17,8 @@ export default async function tokenUsage({
 }: GuideContext) {
   await startModel([
     {
-      match: () => true,
-      reply: 'Here is a short demo reply.',
+      match: /.*/,
+      answers: ['Here is a short demo reply.'],
       title: 'Quarterly Notes',
     },
   ])
@@ -76,7 +76,7 @@ export default async function tokenUsage({
     await shoot('account-billing')
     await page.keyboard.press('Escape')
 
-    // 2. Insufficient token credits error in chat (balance = 0, autoRefill off)
+    // 2. Insufficient token credits error in chat (balance = 0, fresh lastRefill so global auto-refill is not due)
     execFileSync(
       'mongosh',
       [
@@ -87,7 +87,7 @@ export default async function tokenUsage({
          if (u) {
            db.balances.updateOne(
              { user: u._id },
-             { $set: { tokenCredits: 0, autoRefillEnabled: false } },
+             { $set: { tokenCredits: 0, autoRefillEnabled: false, lastRefill: new Date() } },
            );
          }`,
       ],
