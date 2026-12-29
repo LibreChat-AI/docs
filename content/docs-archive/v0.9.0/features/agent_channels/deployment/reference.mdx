@@ -1,0 +1,156 @@
+---
+title: Gateway Reference
+description: The private gateway API, identity and review boundaries, delivery recovery, and operational limits for operators and integrators.
+icon: Network
+---
+
+<Callout type="warning" title="Beta">
+Agent Channels and the gateway protocol are beta. Use a matching LibreChat and gateway release.
+</Callout>
+
+Use this reference when building a gateway integration or investigating delivery behavior. It covers the private API used by the [channel gateway](/v0.9.0/docs/features/agent_channels/deployment) and how to recover runs with unknown delivery outcomes.
+
+For the concepts behind it, read [How it works](/v0.9.0/docs/features/agent_channels/how_it_works). For agent answer formatting, see [Rich messages](/v0.9.0/docs/features/agent_channels/rich_messages).
+
+## Terms used in this reference
+
+| Term | Meaning |
+| --- | --- |
+| Response | The agent execution and result tracked by the Responses API. |
+| Run | The channel's record of a request, its execution, and its delivery. |
+| Actor | The Slack participant making the request. Their linked account determines access. |
+| Lease | A worker's time-limited claim on a run. |
+| Fence | The `{ runId, owner, epoch }` values used to reject writes from a stale worker. |
+| Delivery receipt | The record of an external write attempt and its outcome. |
+
+## Rich Agent messages
+
+Rich message formatting, link rendering, and Slack-specific rules moved to [Rich messages](/v0.9.0/docs/features/agent_channels/rich_messages).
+
+## Identity and account links
+
+- **Organization workspaces:** Organization workspace connections always use personal identities.
+- **Manual connections:** Manual connections support `per_user` (each linked user acts as themselves) or `shared` (only the connection creator can link). Shared gateway deployment is unrelated to manual `shared` mode.
+- **Lane isolation:** Each actor and link revision has its own execution lane. Sharing a Slack thread never shares conversations, files, OAuth state, approvals, usage, or trace sessions.
+- **Authority invalidation:** Mode changes, unlinking, account removal, and access or key revocation invalidate old authority instead of remapping it to another user.
+- **Browser link routes:** Routes under `/api/channels/links` preview, accept, list, and revoke links using authenticated sessions and same-origin checks. Browser acceptance still requires confirmation by the same Slack actor before execution.
+- **Default lifetimes:** Link tickets default to 10 minutes and accepted links to 30 days. Change them in the [channel policy](/v0.9.0/docs/configuration/librechat_yaml/object_structure/agents#channels).
+
+## Gateway protocol boundary
+
+Authentication and boundary rules:
+
+- **Service token:** Send `Authorization: Bearer <CHANNEL_SERVICE_TOKEN>` with the exact tenant and channel context.
+- **Tenant header:** On routes without a tenant path parameter, send the channel's exact tenant in `x-tenant-id`. Never pick a tenant from untrusted message text.
+- **Token scope:** The service token authorizes this gateway boundary, not arbitrary user impersonation. Never put it in client-side code, Slack messages, tracing payloads, or public logs.
+- **Credential bundle endpoint:** The credential bundle endpoint returns secrets only to the trusted gateway. Never expose it as a public discovery API.
+
+| Stage | Route under `/api/channels` | Responsibility |
+| --- | --- | --- |
+| Configuration | `GET /service/slack/{tenantId}/{channelId}` | Read active channel and encrypted-at-rest credentials via authenticated service boundary. |
+| Identity | `/service/{channelId}/identity/{externalUserId}` and ticket/confirm routes | Resolve explicit actor linking; never infer a user from thread history. |
+| Admission | `POST /service/{channelId}/runs` | Admit an idempotent event with verified team, app, and actor identity. |
+| Ownership | `POST /service/{channelId}/runs/claim`, then `/{runId}/renew` or `/{runId}/yield` | Claim, renew, or safely yield the exact polling lease. |
+| Execution preparation | `POST /service/{channelId}/runs/{runId}/response/prepare` | Obtain the bound execution credential, request, and stable request key. |
+| Response binding | `POST /service/{channelId}/runs/{runId}/response/bind` | Bind the returned Responses identity to the admitted run. |
+| Progress and result | `/{runId}/advance`, `/{runId}/progress/*`, `/{runId}/plan`, `/{runId}/delivery/*`, `/{runId}/commit` | Project canonical state and record fenced delivery effects. |
+| Review projection | `POST /service/{channelId}/runs/{runId}/review` | Reauthorize the original actor; get browser fallback and private review payload for that channel. |
+| Review decision | `POST /service/{channelId}/runs/{runId}/review/decision` | Submit the actor's decision to the canonical Response with immutable receipt and resume preflight. |
+| Artifacts | `POST /service/{channelId}/runs/{runId}/artifacts/{artifactId}` | Read only an artifact bound to the authorized run. |
+| Stop | `POST /service/{channelId}/runs/stop-thread` or `/{runId}/cancel` | Cancel only the authorized actor lane or run. |
+| Feedback | `POST /service/{channelId}/reactions` | Apply authenticated, deduplicated reaction events to confirmed delivered replies. |
+
+Run-relative paths above sit under `/service/{channelId}/runs`. Lease mutations carry the exact server-issued `{ runId, owner, epoch }` fence.
+
+Treat stale leases, changed authority, and ambiguous delivery outcomes as protocol states to reconcile. Never treat them as permission to mint a new run or blindly resend a Slack message.
+
+Polling lease yield rules:
+
+- **When yield is allowed:** A gateway can yield only on a Responses-bound polling turn after progress writes and the renewal loop have drained.
+- **Effect and cooldown:** Yielding invalidates the polling fence and enforces a reclaim cooldown (`projectionYieldMs`, 1 second by default). The next claim increments `epoch`.
+- **What yield does not change:** Yielding never releases the actor lane, cancels the provider, changes the Response, or erases delivery evidence.
+- **When yield is blocked:** Inflight or unknown remote writes cannot yield. If a host lacks yield support or the request is uncertain, rely on lease expiry instead of starting a new execution.
+
+Execution preparation and gateway responsibilities:
+
+- **Prepare response payload:** Execution preparation returns `apiKey`, `requestKey`, an optional retained `responseId`, and a Responses `request`. That request includes the Agent ID, admitted input, `background: true`, `store: true`, and any authorized continuation.
+- **Submitting a Response:** Send that request to `/api/agents/v1/responses` with the bound key and `Idempotency-Key: <requestKey>`, then bind the returned `responseId`. Never substitute a creator's unrestricted key, alter the actor or agent, or execute input through a bookkeeping route.
+- **Gateway duties:** The gateway owns Slack event verification, retry/deduplication, native formatting, rate-limit handling, and delivery receipt reconciliation.
+- **Exact identifiers and timestamps:** Preserve exact event IDs and timestamps. For feedback, `eventTimestampUs` is an integer in microseconds; never round it to milliseconds. Report confirmed, failed, or ambiguous side effects before advancing delivery state.
+
+## Delivery recovery
+
+Slack can accept a reply even if the network drops before confirmation reaches the gateway. Posting again risks duplicating the answer.
+
+The gateway saves each delivery operation and receipt. If a required operation's outcome is unknown, the actor's lane stays held until reconciled. Stopping the worker or requesting cancellation does not prove whether Slack accepted the earlier write; check Slack first.
+
+### Reconcile a verified provider result
+
+1. Pause gateway processing for the affected channel. Keep the channel enabled and preserve its actor link and source authority; disabling them is not a recovery bypass.
+2. Inspect the frozen run plan and retained receipt. Confirm in Slack that the exact operation reached the target channel or thread. Record its message key or file ID matching the retained attempt and upload checkpoint. If unverified, keep the receipt unknown and the lane held.
+3. After the old lease expires, call `POST /api/channels/service/:channelId/runs/claim` with `{ "owner": "<dedicated recovery owner>" }`, service auth, and tenant binding. Confirm the returned `runId` matches, because claims select eligible work and accept no target `runId`. Renew the returned fence via `POST /renew` as needed; expired or replaced fences cannot reconcile.
+4. Submit the confirmed receipt via the private channel API. These endpoints confirm existing attempts only; they do not send messages, replace the frozen plan, reset attempts, or accept retryable outcomes.
+
+All paths below are relative to `/api/channels/service/:channelId/runs/:runId`. Use the gateway's internal service URL, the channel service bearer token, the configured tenant header, and the complete fence from `claim`.
+
+For a delivery operation, call `POST /delivery/reconcile`:
+
+```json
+{
+  "fence": { "runId": "<run ID>", "owner": "<current recovery owner>", "epoch": 1 },
+  "receipt": {
+    "operationId": "<frozen operation ID>",
+    "outcome": "confirmed",
+    "attempts": 1,
+    "externalMessageKey": "<provider channel ID>:<provider message timestamp>"
+  }
+}
+```
+
+Reconciliation payload rules:
+
+- **Current values:** Replace example values with the run's current fence and saved attempt count. Never copy the example `epoch` unchanged.
+- **Verified files:** Supply `externalFileId` as required by the saved operation and upload checkpoint.
+- **Immutable identity:** Reconciliation confirms an existing message or file and cannot replace its provider identity with another.
+- **Progress updates:** Call `POST /progress/reconcile` with current `fence`, retained progress `revision`, and a `receipt` holding `outcome: "confirmed"`, retained `attempts`, and verified `externalMessageKey`. The message identity stays fixed across revisions.
+- **Commit and resume:** Once all required operations are confirmed, call `POST /commit` with current `fence` to release the lane, then resume gateway processing. Keep the run held if any required result stays uncertain; exhausted optional effects follow bounded recovery and never justify replaying a required answer.
+
+## Review and privacy
+
+- **Public snapshot:** The public run snapshot contains only an opaque action descriptor.
+- **Private review fetch:** A review request requires the original verified actor, current channel revision, and exact `externalChannelId`. The backend derives the owner and Response from the run and checks live actor link and source grant; arbitrary user IDs are rejected.
+- **Actor-private UI:** Show review details only to that actor (ephemeral choice buttons or private modals), never publicly in a shared thread.
+- **Native tool approval:** Native Slack tool approval supports approving or declining the individual call. When the agent's approval policy enables `allow_always`, it also supports approving for the thread (`scope: "session"`). Unsupported or richer forms keep the browser fallback.
+- **Authoritative decisions:** Submit the same actor, revision, external channel, and Responses `decision` body. Backend decision receipts, expiry/conflict checks, authorization preflight, and same-Response resume remain authoritative; a Slack click alone never permits resuming work.
+- **Browser-only OAuth:** Provider OAuth URLs stay exclusively in the authenticated browser review flow. See the [background Responses review API](/v0.9.0/docs/configuration/librechat_yaml/object_structure/agents#background-review-api).
+- **Submission behavior:** Successful submission closes the private modal and sends a private acknowledgement without claiming the tool finished. Provider sign-in and unsupported forms open the browser flow.
+- **Approval policy:** The agent's existing approval policy decides when approval is required. Connecting Slack neither makes every tool manual nor bypasses that policy.
+- **Immutable retries:** A saved decision whose queue publication failed stays retryable with the exact immutable decision; it cannot be replaced with another answer.
+- **Active controls:** Keep Stop available while work runs, and update public progress only through the fenced delivery protocol.
+
+### Files
+
+Configure artifact counts, per-file size limits, the shared read timeout (and its 60-second limits-resolution cap), and the answer-file size threshold under [`endpoints.agents.channels`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/agents#channels).
+
+Artifact rules:
+
+- **Scope and provenance:** Artifacts are scoped to the authorized run and actor. User-submitted rows never count as server-generated provenance for artifacts or trace links.
+- **Expired budget:** An expired budget omits artifacts while retaining the answer for authorized text delivery.
+- **Saved descriptors:** Saved descriptors keep their content identity across threshold changes. They still require live authorization, retention, and maximum-size checks.
+- **No unsafe fallbacks:** Never replace an unavailable artifact with another actor's file or an unauthenticated internal download URL.
+- **Usage and cost summaries:** Usage and cost summaries mark incomplete or unavailable coverage explicitly instead of showing a partial subtotal as the complete thread total.
+
+### Feedback
+
+- **Confirmed replies only:** Reaction feedback maps only to confirmed delivered assistant messages.
+- **Browser field preserved:** Reaction feedback never overwrites the browser's feedback field.
+- **Export provenance and policy:** Export follows recorded sampling/destination provenance and current export policy. A policy change can suppress export even when the original trace was sampled.
+- **Temporary chats:** Feedback records retain temporary-chat provenance. An old mapping without that provenance is not treated as a permanent chat.
+
+## Operational limits
+
+- **Disabling or mode changes:** Disabling a channel or changing its credential mode retires old authority. It does not undo external tool effects.
+- **Pending Stop:** Stop can remain pending until the provider drains and canonical cancellation finishes. Gateways must poll or reconcile canonical state instead of treating an acknowledgement as completion.
+- **Process-local job store restarts:** Restarting the API while a tool approval is pending makes the review unavailable. The request stays held for reconciliation, stale approvals do not execute the tool, and durable checkpoints alone do not recreate missing live execution state. Completed history and later thread continuation survive restart.
+- **Packaging and platforms:** The gateway is published as a container image with each release, or built from source (not an npm package). The image supports Slack and Discord (`CHANNEL_PROVIDER=discord`); this reference covers the Slack gateway API.
+- **Sign-in waits across restarts:** A request waiting for sign-in may not resume after a server restart. A new browser sign-in may be needed, and signing in does not prove the original request resumed. Check the original request and external results; if still uncertain, do not report completion or retry it as a new request.
