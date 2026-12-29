@@ -1,6 +1,8 @@
 import { expect, test, type Page } from './fixtures'
 
-const GUIDE = '/docs/features/pull_requests'
+const FEATURE = '/docs/features/pull_requests'
+const GUIDE = '/docs/user_guides/code_and_artifacts'
+const INTEGRATIONS = '/docs/user_guides/integrations'
 const AGENTS = '/docs/configuration/librechat_yaml/object_structure/agents'
 const DOTENV = '/docs/configuration/dotenv'
 const SETUP = '/docs/configuration/pull_requests'
@@ -67,16 +69,15 @@ test.describe('Conversation Pull Requests guide', () => {
     page,
   }) => {
     await page.goto(GUIDE)
-    const card = await sectionText(page, 'Reading the card', 2)
-    expect(card).toMatch(/State: Open, Conflicts, Draft, Merged or Closed/)
-    expect(card).toMatch(/Conflicts replaces Open/)
+    const card = await sectionText(page, 'Read the pull request card', 3)
+    expect(card).toMatch(/State: Open, Conflicts \(replacing Open.*\), Draft, Merged, or Closed/)
   })
 
   test('@scenario:pull-request-icon-table-matches-the-app merged is purple with no dot, and the header dot sits on the icon', async ({
     page,
   }) => {
     await page.goto(GUIDE)
-    const table = heading(page, 'Reading the card', 2).locator(
+    const table = heading(page, 'Read the pull request card', 3).locator(
       'xpath=following-sibling::*[.//table][1]//table',
     )
     const row = (situation: string) =>
@@ -92,17 +93,21 @@ test.describe('Conversation Pull Requests guide', () => {
     // The app shows no dot once a pull request is merged or closed, running checks or not.
     await expect(body(page).getByText('amber while checks still run')).toHaveCount(0)
 
-    const chip = await sectionText(page, 'In the chat header', 2)
+    const chip = await sectionText(page, "Track a chat's pull request", 2)
     expect(chip).toMatch(/a small CI dot on its corner, and the pull request title/)
-    expect(chip).toMatch(/Hover or focus the chip to open a card/)
+    expect(chip).toMatch(/hover or focus the chip to open a card/)
   })
 
   test('@scenario:released-pull-request-features-carry-no-pending-label Bitbucket, per-user accounts and the shared cache read as released', async ({
     page,
   }) => {
-    await page.goto(GUIDE)
+    await page.goto(FEATURE)
     await expect(body(page)).not.toContainText('Pending')
-    await expect(heading(page, 'Connect your own account', 2)).toBeVisible()
+    await expect(body(page).locator('#connect-your-own-account')).toHaveCount(1)
+
+    await page.goto(INTEGRATIONS)
+    await expect(heading(page, 'Your account', 3)).toBeVisible()
+    await expect(heading(page, 'GitLab and Bitbucket', 2)).toBeVisible()
 
     await page.goto(AGENTS)
     const reference = await sectionText(page, 'pullRequests', 2)
