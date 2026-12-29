@@ -5,7 +5,61 @@ icon: Shield
 description: Environment variables for LibreChat's rate limits, violation scores and bans, and for checking messages with OpenAI's text moderation endpoint.
 ---
 
-These settings control the rate limits, violation scores, and bans described on the [Automated Moderation](/docs/features/mod_system) feature page. All of them are environment variables in your `.env` file; login and registration limits always apply, and [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) also turns on banning and the concurrent and per-IP message limits. Upload, speech, and import limits can also be set in the [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) block of `librechat.yaml`.
+LibreChat watches for rate-limit and access violations, records each one as a violation score against the user, and temporarily bans accounts and IP addresses whose score crosses the ban threshold. It is built to slow down individual bad actors rather than traffic floods; place a reverse proxy or DDoS protection such as Cloudflare in front of a public instance.
+
+These settings are environment variables in your `.env` file. Login and registration limits always apply, and [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) also enables banning and the concurrent and per-IP message limits. Upload, speech, and import limits can also be set in [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) in `librechat.yaml`.
+
+## What counts as a violation
+
+Most violations come from rate limits; requests over a limit receive a "too many requests" error and add to the user's score:
+
+- **Sign-in and registration:** Per IP; repeated failed sign-ins show `"Too many login attempts in a short amount of time."`
+- **Messages:** Concurrent responses per user (`"Only one message can run at a time"`) and messages per minute per IP (and optionally per user).
+- **Account flows:** Password reset and email verification requests and link submissions, two-factor code attempts, and passkey enrollment.
+- **Data and media actions:** Conversation imports (100 per IP and 50 per user every 15 minutes), forks (30 per IP and 7 per user per minute), shared link views (per IP and per user), file uploads, text-to-speech, speech-to-text, and tool calls.
+- **Non-rate-limit violations:** Requests not coming from a browser, requests for a model an endpoint does not offer, and attempts to open a conversation the user does not own.
+
+Each violation type has its own score. Non-browser requests count heavily by default (`20`), while several types default to `0` in `.env.example` so requests over the limit are blocked without moving the user toward a ban.
+
+## Bans
+
+A ban triggers each time a user's score reaches a multiple of `BAN_INTERVAL` (`20` by default). The user's sessions end immediately, and both the account and IP are locked out for `BAN_DURATION` (2 hours by default), showing `"Your account is temporarily banned for violating the terms of service."`
+
+- **Expiry and score decay:** Bans expire on their own after `BAN_DURATION`. Scores reset after one hour without new violations by default (`VIOLATION_SCORE_TTL`), and each new violation restarts that timer.
+- **Storage and lifting early:** Bans are stored in the `logs` collection in MongoDB; to lift one early, remove its entry there. Violation scores live in `data/violations.json` (or Redis when `USE_REDIS` is enabled so every replica shares scores), and per-user violation history lives in `data/logs.json`.
+- **Signed-in pages and API routes:** A block on an account or IP applies to every signed-in page and API route, including the Admin Panel, until it expires or is lifted. Once lifted or expired, the next request works again on every server.
+- **Shared IP addresses:** Because signed-in routes check both account and IP, anyone sharing a blocked IP (such as an office network) is refused on signed-in pages until the block ends or is lifted, including administrators.
+- **Signing out and public pages:** Signing out still works while blocked. Startup settings, banners, public shared links, and public pictures stay available as to a visitor, and accounts being deleted are treated the same way.
+
+In releases after v0.9.0-rc1, whoever runs the server can ban an account directly with `npm run ban-user`. Pass the email and a whole duration in milliseconds (for example `7200000` for two hours); without arguments, the script asks for the email and a duration in minutes.
+
+<Tabs items={['docker-compose.yml', 'deploy-compose.yml', 'Local']}>
+  <Tabs.Tab>
+
+```bash
+docker compose exec api npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+docker exec -it LibreChat-API /bin/sh -c "cd .. && npm run ban-user <email> <duration>"
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+</Tabs>
+
+- `BAN_VIOLATIONS` must be enabled; otherwise the script changes nothing and says so.
+- Every account with that email is banned (one in each tenant that has it), and its sessions are ended.
+- The script bans the account only, not an IP address. It does not use `BAN_INTERVAL` and does not stop answers already being generated.
 
 ## Setup
 
@@ -19,13 +73,6 @@ These settings control the rate limits, violation scores, and bans described on 
     ['VIOLATION_SCORE_TTL', 'integer', 'How long (in milliseconds) a violation score is kept without new violations. Each new violation restarts the countdown. 0 keeps scores forever (the old behavior). Default: one hour.','VIOLATION_SCORE_TTL=1000 * 60 * 60'],
   ]}
 />
-
-A ban ends the user's sessions and blocks both the account and the IP address it came from. Bans are stored in the `logs` collection in MongoDB and expire after `BAN_DURATION`; to lift one early, delete its entries there. Violation scores are kept in `data/violations.json` (in Redis when `USE_REDIS` is enabled), and every individual violation is recorded per user in `data/logs.json`.
-
-- **Signed-in pages and API routes:** A block on an account or an IP address applies to every signed-in page and API route, including the Admin Panel, until it expires or is lifted from the `logs` collection. Once it ends or is lifted, the next request works again on every server.
-- **Shared IP addresses:** Because signed-in routes check both the account and the IP address, anyone sharing a blocked IP address (for example an office network) is refused on all signed-in pages until the block ends or is lifted, including administrators.
-- **Signing out and public pages:** Signing out still works while blocked. Startup settings, banners, public shared links, and public pictures stay available and appear as they do to a visitor.
-- **Account deletion in progress:** An account that is being deleted is treated the same way.
 
 ### The score for each violation
 
@@ -207,7 +254,9 @@ A request for a model the endpoint does not offer almost always comes from a scr
 
 ## OpenAI text moderation
 
-When enabled, chat messages sent to regular chat endpoints and agents (including quoted text) are checked with the OpenAI moderation API before they reach the model. Flagged messages are rejected and the user is told to edit the message. Conversations on the hosted Assistants endpoints are not checked.
+<span id="message-moderation" className="scroll-m-28" />
+
+When enabled, chat messages sent to regular chat endpoints and agents (including quoted text) are checked with the OpenAI moderation API before they reach the model. Flagged messages are not sent, and the user sees `"This message was flagged by the moderation system."` Conversations on the hosted Assistants endpoints are not checked.
 
 <OptionTable
   options={[
