@@ -3332,16 +3332,86 @@ Configure l'authentification de l'API Remote Agent, la gestion des échecs MCP, 
 
 Active le [cycle de vie des réponses en arrière-plan](/docs/features/background_responses) (adhésion facultative). N'active pas à lui seul les autorisations des Remote Agents ni l'approbation humaine.
 
-| Option | Type | Défaut | Signification |
-| --- | --- | --- | --- |
-| `enabled` | Boolean | `false` | Accepter les requêtes Responses durables en arrière-plan |
-| `acknowledgementTimeoutMs` | Integer | `10000` | Délai d'attente de l'accusé de réception d'admission du worker, de `100` à `60000` ms (ce n'est pas le délai d'exécution du modèle) |
-| `stoppedOutputTimeoutMs` | Integer | `2000` | Disponible à partir de la v0.8.9. Délai d'attente pendant l'arrêt d'une réponse pour sauvegarder la sortie déjà produite (`100` à `30000` ms) ; au-delà, annule avec une sortie vide |
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+        stoppedOutputTimeoutMs: 2000
+```
 
-- Nécessite une clé API d'Agent, des réponses stockées et un envoi sans streaming.
-- La reprise d'une action humaine nécessite des points de contrôle MongoDB durables ainsi que la politique d'approbation ou de question correspondante.
-- Définissez `DOMAIN_CLIENT` sur l'origine de l'URL publique de confiance pour la révision par le propriétaire.
-- Dans les versions postérieures à v0.9.0-rc1, une réponse en arrière-plan en cours dont le serveur s'arrête se termine automatiquement (environ deux minutes plus tard sans Redis ; à l'expiration du bail avec Redis). Voir [Arrêt et récupération](/docs/features/background_responses#stop-and-recovery).
+| Option | Type | Default | Signification |
+| --- | --- | --- | --- |
+| `enabled` | Boolean | `false` | Accepte les requêtes Responses en arrière-plan durables |
+| `acknowledgementTimeoutMs` | Integer | `10000` | Délai d'attente de l'accusé de réception d'admission du worker, de `100` à `60000` ms (et non le temps d'exécution total de l'agent) |
+| `stoppedOutputTimeoutMs` | Integer | `2000` | Disponible à partir de la v0.9.0-rc1. Délai d'attente pendant l'arrêt d'une réponse, le temps que la sauvegarde de la sortie produite jusqu'alors s'effectue (`100` à `30000` ms) ; si la sauvegarde échoue ou dépasse ce délai, l'annulation se fait avec une sortie vide. Dans les versions postérieures à la v0.9.0-rc1, limite également le temps d'attente pour la sauvegarde d'un tour d'arrière-plan en échec |
+
+- **Identifiants et autorisations :** Nécessite une **clé API d'agent**, y compris lorsque l'inférence ordinaire accepte OIDC (un jeton machine de l'API de gestion n'est pas un identifiant d'exécution). Les autorisations existantes des Agents distants, l'accès aux agents, l'acceptation des conditions, les vérifications de contenu et les politiques des fournisseurs et des outils s'appliquent toujours ; configurez [les autorisations des Agents distants](/docs/features/agents_api#setup) séparément.
+- **Prise en charge de la base de données :** Les réponses en arrière-plan stockées s'exécutent sur MongoDB autonome et sur les jeux de réplicas sans transactions MongoDB (voir [exigence de base de données](/docs/features/agent_channels/deployment#database-requirement)).
+- **Points de contrôle pour les pauses humaines :** Les pauses d'approbation d'outil et de demande à l'utilisateur nécessitent un stockage durable des points de contrôle dans MongoDB, via [`toolApproval`](#toolapproval), la demande à l'utilisateur, et [`checkpointer`](#checkpointer) ; un point de contrôle en mémoire ne permet pas de reprendre l'exécution après une pause. L'activation de l'exécution en arrière-plan n'active pas automatiquement l'approbation et ne contourne pas une règle de refus ; les exécutions sans pause humaine suivent le chemin normal.
+- **Liens de révision (`DOMAIN_CLIENT`) :** Définissez `DOMAIN_CLIENT` sur l'URL publique de confiance du navigateur afin que les liens de révision générés pointent vers votre déploiement plutôt que vers les en-têtes Host entrants.
+- **Latence de file d'attente :** Une requête en arrière-plan démarre un peu plus tard qu'une requête ordinaire, car elle passe par une file d'attente stockée.
+
+#### Soumettre, interroger et consulter l'API [#background-review-api]
+
+Soumettez des requêtes en arrière-plan avec `POST /api/agents/v1/responses` :
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+- **Champs de la requête :** Définissez `background: true` et omettez `store` ou définissez `store: true` ; les requêtes avec `store: false` ou `stream: true` sont rejetées. Pour utiliser des réponses Responses synchrones ou en streaming classiques, omettez `background` ou définissez-le sur `false`. Les requêtes acceptées renvoient un code HTTP `202` accompagné d'un objet de réponse et d'un identifiant.
+- **Clé d'idempotence :** `Idempotency-Key` est facultatif (non vide, 256 caractères maximum). Réutilisez la même clé lorsque vous relancez une requête après une connexion interrompue afin d'éviter un traitement en double, et choisissez une nouvelle clé pour un nouveau traitement.
+- **Interrogation :** Interrogez `GET /api/agents/v1/responses/RESPONSE_ID` avec la même clé d'API Agent jusqu'à ce que la réponse atteigne un statut terminal. Le serveur revérifie la clé de départ et les autorisations actuelles ; un identifiant de réponse seul n'accorde jamais l'accès.
+
+| Statut | Signification |
+| --- | --- |
+| `queued`, `in_progress` | Continuer l'interrogation. Si `required_action` est présent, diriger le propriétaire vers `review_url`. |
+| `completed`, `failed`, `incomplete`, `cancelled` | Statut terminal ; lire le résultat final ou l'erreur. |
+
+- **Continuation de conversation :** Transmettez l'ID renvoyé comme `previous_response_id` au lieu de renvoyer l'entrée d'origine afin de poursuivre une conversation prise en charge.
+- **Statut final durable :** Une réponse en arrière-plan ne signale un statut final qu'une fois le fournisseur terminé et l'historique de conversation enregistré. En cas de panne temporaire du stockage, le résultat reste en attente sans relancer le fournisseur ; conservez un worker compatible disponible pendant les mises à niveau progressives ou les retours en arrière.
+- **Contraste de stockage synchrone :** Les requêtes synchrones et en streaming ordinaires peuvent tout de même aboutir avec `store: false` si l'enregistrement facultatif échoue ; vérifiez cette valeur renvoyée avant de vous appuyer sur la récupération ou la continuation.
+- **Charge utile publique `required_action` :** Une réponse `in_progress` en attente de son propriétaire inclut `required_action` avec `type: "librechat_review"`, `kind` (`tool_approval`, `question` ou `oauth`), `action_id`, `expires_at` (secondes Unix) et `review_url` (`https://<DOMAIN_CLIENT>/responses/<RESPONSE_ID>/review`). Les détails d'approbation privés et les URL OAuth des fournisseurs n'apparaissent que dans le flux de révision authentifié du propriétaire.
+- **Routes de révision dans le navigateur :** Authentification par session uniquement (et non par clé API d'agent ou jeton de gestion), limitées au propriétaire de la réponse dans le locataire correspondant :
+
+| Méthode | Route | Objectif |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Consulter la vue de révision réservée au propriétaire |
+| `POST` | `/api/agents/responses/{id}/review` | Soumettre la décision d'action en cours |
+| `POST` | `/api/agents/responses/{id}/cancel` | Demander l'arrêt d'une réponse dont l'utilisateur est propriétaire |
+
+- **Corps de la décision :** Incluez l'`actionId` actuel ainsi que les champs correspondant à cette action. Pour les questions, envoyez `answer`, ou `answers` indexé par les identifiants des questions présentées. Pour les approbations d'outils, envoyez `decisions` avec le `tool_call_id` exact et une `decision` autorisée (`approve`, `reject`, `edit` ou `respond`), en incluant les arguments modifiés ou le texte de réponse si nécessaire.
+- **Acceptation de la décision :** Les décisions acceptées renvoient le code HTTP `202` avec `responseId`, `actionId`, `intentId` et `status` (`queued` ou `settled`). Une valeur de schéma n'accorde jamais une portée d'approbation indisponible, et avant de reprendre, le serveur revérifie l'accès à l'agent, au modèle, aux outils, au projet, aux fichiers et au contexte d'exécution enregistré.
+
+#### Limites de récupération OAuth [#oauth-recovery-limits]
+
+Les gestionnaires de connexion OAuth MCP résident en mémoire (contrairement aux points de contrôle durables des questions et des approbations d'outils), de sorte qu'une décision d'approbation ne peut pas remplacer le callback OAuth, et un redémarrage du serveur pendant la connexion peut empêcher la reprise de la requête d'origine, même lorsque son invite reste visible.
+
+- **Dans la v0.9.0-rc1 sans Redis :** Une réponse dont l'état d'exécution est manquant ou ne correspond plus reste `in_progress` avec `recovery: "execution_state_unavailable"` et supprime les invites obsolètes.
+- **Dans les versions postérieures à v0.9.0-rc1 :** Lorsque le serveur en cours d'exécution n'est plus disponible, cet état est temporaire ; sans Redis, la réponse se termine environ deux minutes plus tard avec le statut `failed` (ou `cancelled` si un arrêt a été demandé), et avec Redis, les réponses perdues se terminent à l'expiration du bail de la tâche.
+- **Enregistrements antérieurs à la mise à jour ou serveurs actifs :** Les enregistrements écrits avant cette mise à jour, ou les exécutions dont le serveur est toujours actif sans Redis, peuvent encore afficher `in_progress` avec `recovery: "execution_state_unavailable"`. Le travail n'est jamais rejoué ; réconciliez les enregistrements bloqués antérieurs à la mise à jour avant de réessayer. Voir [Connecter un serveur](/docs/user_guides/mcp#connect-a-server).
+
+#### Arrêt et récupération [#background-stop-and-recovery]
+
+Les clients utilisant une clé API demandent l'annulation avec `POST /api/agents/v1/responses/{id}/cancel`, et les propriétaires peuvent utiliser **Stop** dans l'interface de révision ; les deux agissent sur la même réponse durable sans démarrer d'exécution de remplacement.
+
+- **Sortie conservée à l'arrêt :** Une réponse annulée conserve la sortie produite avant l'arrêt (`GET` et la réponse d'annulation la renvoient dans `output`, en marquant les réponses interrompues comme `incomplete` et en conservant les appels d'outils terminés). Un appel d'outil encore en cours d'exécution ou en cours de rédaction est exclu, bien qu'il ait pu néanmoins produire un effet. LibreChat v0.8.9 et les versions antérieures renvoyaient un `output` vide.
+- **Sortie conservée en cas d'échec et d'expiration :** Dans les versions postérieures à v0.9.0-rc1, les réponses en arrière-plan échouées conservent la sortie partielle et le tour de conversation de la même manière (voir [Réponses stockées en échec](/docs/features/agents_api#failed-stored-responses)). Les arrêts du serveur après une pause de révision conservent la sortie enregistrée au moment de la pause, et les révisions expirées enregistrent `review_expired` dans le chat.
+- **Arrêt du serveur dans la v0.9.0-rc1 sans Redis :** Une réponse en arrière-plan en cours restait `in_progress` indéfiniment ; l'annulation renvoyait un HTTP `200` sans modifier son état, et l'enregistrement d'exécution de la clé API restait `running`.
+- **Arrêt du serveur dans les versions postérieures à v0.9.0-rc1 sans Redis :** Environ deux minutes après l'arrêt du serveur en cours d'exécution (ou la perte d'accès à la base de données), un autre serveur ou un serveur redémarré met fin à ses réponses en cours d'exécution avec le statut `failed` (`execution_failed`, `"The server stopped before the Agent finished this request."`, motif d'exécution de la clé API `run_process_lost`), ou `cancelled` si l'arrêt a été demandé.
+- **Exécutions reprises et en attente :** Une exécution reprise après une approbation se termine de la même manière et conserve le texte enregistré avant la pause. Une réponse qui attend encore une approbation ou une question n'est pas terminée, et rien n'est relancé.
+- **Anciens enregistrements :** Les enregistrements de réponses en arrière-plan écrits avant la mise à jour vers une version incluant cette modification ne mentionnent aucun processus serveur et restent inchangés.
+- **Ce que les appelants doivent faire :** Continuez à interroger l'état tant que `status` est `in_progress`. N'envoyez une nouvelle requête qu'une fois que l'état atteint `failed`, et vérifiez d'abord les résultats des outils externes.
+- **Avec Redis :** les réponses perdues se terminent de la même manière une fois que leur bail de tâche Redis a expiré.
+- **Avec un Agent Host séparé :** Dans les versions postérieures à v0.9.0-rc1, une réponse en arrière-plan placée en file d'attente et non encore prise en charge par un processus d'exécution attend jusqu'à `endpoints.agents.host.startWithinMinutes` (`60` minutes par défaut). Elle peut être annulée pendant l'attente et se termine avec `status: "failed"` et `not_started_in_time` lorsque la fenêtre expire. Voir [Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down).
+- **Sécurité à défaillance fermée :** Les clés source révoquées, les liaisons de canal ou de compte modifiées, l'absence d'autorité, les identités de point de contrôle obsolètes et les cibles de code privilégié modifiées échouent en mode fermé. Les actions d'outil déjà terminées ne sont pas annulées. Les pannes temporaires de stockage peuvent retarder la publication finale et le nettoyage ; ne supprimez pas de force la preuve d'exécution et ne rejouez pas manuellement les outils pour modifier le statut.
 
 ### remoteApi.a2a
 

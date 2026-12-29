@@ -3332,16 +3332,86 @@ Configureert de authenticatie van de Remote Agent API, de afhandeling van MCP-fo
 
 Schakelt de optionele [achtergrond Responses-levenscyclus](/docs/features/background_responses) in. Schakelt op zichzelf geen Remote Agents-rechten of menselijke goedkeuring in.
 
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+        stoppedOutputTimeoutMs: 2000
+```
+
 | Optie | Type | Standaard | Betekenis |
 | --- | --- | --- | --- |
-| `enabled` | Boolean | `false` | Duurzame achtergrond-Responses-verzoeken accepteren |
-| `acknowledgementTimeoutMs` | Integer | `10000` | Time-out voor de bevestiging van worker-toelating, `100` tot `60000` ms (niet de time-out voor de modelrun) |
-| `stoppedOutputTimeoutMs` | Integer | `2000` | Beschikbaar vanaf v0.8.9. Wachttijd terwijl een response wordt gestopt en de tot dan toe uitgevoerde output wordt opgeslagen (`100` tot `30000` ms); na deze tijd wordt geannuleerd met lege output |
+| `enabled` | Boolean | `false` | Accepteer duurzame achtergrondverzoeken voor Responses |
+| `acknowledgementTimeoutMs` | Integer | `10000` | Time-out voor de bevestiging van de worker-toelating, `100` tot `60000` ms (niet de totale uitvoeringstijd van de agent) |
+| `stoppedOutputTimeoutMs` | Integer | `2000` | Beschikbaar vanaf v0.9.0-rc1. Wacht tijdens het stoppen van een antwoord totdat de tot dusver gegenereerde output is opgeslagen (`100` tot `30000` ms); als het opslaan mislukt of langer duurt, wordt geannuleerd met lege output. In releases na v0.9.0-rc1 begrenst deze optie ook hoe lang het opslaan van een mislukte achtergrondbeurt mag wachten |
 
-- Vereist een Agent API-sleutel, opgeslagen antwoorden en verzending zonder streaming.
-- Hervatten na menselijke actie vereist duurzame MongoDB-checkpoints en het bijbehorende goedkeurings- of vraagbeleid.
-- Stel `DOMAIN_CLIENT` in op de vertrouwde openbare origin-URL voor eigenaarsbeoordeling.
-- In releases na v0.9.0-rc1 eindigt een lopende achtergrondrespons waarvan de server stopt automatisch (ongeveer twee minuten later zonder Redis; bij het verlopen van de lease met Redis). Zie [Stoppen en herstel](/docs/features/background_responses#stop-and-recovery).
+- **Inloggegevens en machtigingen:** Vereist een **Agent API-sleutel**, ook wanneer gewone inferentie OIDC accepteert (een machinetoken van de beheer-API is geen uitvoeringsreferentie). Bestaande machtigingen voor Remote Agents, Agent-toegang, acceptatie van voorwaarden, inhoudscontroles en provider- en toolbeleid blijven van toepassing; configureer [Remote Agents-machtigingen](/docs/features/agents_api#setup) afzonderlijk.
+- **Databaseondersteuning:** Opgeslagen achtergrondresponses worden uitgevoerd op standalone MongoDB en replica sets zonder MongoDB-transacties (zie [databasevereiste](/docs/features/agent_channels/deployment#database-requirement)).
+- **Checkpoints voor menselijke pauzes:** Goedkeuringspauzes voor tools en pauzes voor vragen aan de gebruiker vereisen duurzame MongoDB-checkpointopslag via [`toolApproval`](#toolapproval), Ask user en [`checkpointer`](#checkpointer); een in-memory checkpointer kan niet tussen pauzes hervatten. Het inschakelen van achtergronduitvoering schakelt goedkeuring niet automatisch in en omzeilt een weigeringsregel niet; runs zonder menselijke pauze volgen het normale pad.
+- **Reviewlinks (`DOMAIN_CLIENT`):** Stel `DOMAIN_CLIENT` in op de vertrouwde publieke browser-URL, zodat gegenereerde reviewlinks naar je deployment verwijzen in plaats van naar inkomende Host-headers.
+- **Wachttijd in de wachtrij:** Een achtergrondverzoek start iets later dan een gewoon verzoek, omdat het via een opgeslagen wachtrij loopt.
+
+#### Indienen, pollen en beoordelen-API [#background-review-api]
+
+Dien achtergrondverzoeken in met `POST /api/agents/v1/responses`:
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+- **Aanvraagvelden:** Stel `background: true` in en laat `store` weg of stel `store: true` in; aanvragen met `store: false` of `stream: true` worden geweigerd. Om gewone synchrone of streamingresponses te gebruiken, laat `background` weg of stel deze in op `false`. Geaccepteerde aanvragen retourneren HTTP `202` met een responsobject en ID.
+- **Idempotentiesleutel:** `Idempotency-Key` is optioneel (niet leeg, maximaal 256 tekens). Gebruik dezelfde sleutel opnieuw bij het opnieuw proberen na een verbroken verbinding om dubbel werk te voorkomen, en kies een nieuwe sleutel voor nieuw werk.
+- **Polling:** Poll `GET /api/agents/v1/responses/RESPONSE_ID` met dezelfde Agent API-sleutel totdat de response een eindstatus bereikt. De server controleert opnieuw de oorspronkelijke sleutel en de huidige rechten; een response-ID alleen verleent nooit toegang.
+
+| Status | Betekenis |
+| --- | --- |
+| `queued`, `in_progress` | Blijf pollen. Als `required_action` aanwezig is, verwijs de eigenaar naar `review_url`. |
+| `completed`, `failed`, `incomplete`, `cancelled` | Eindstatus; lees het eindresultaat of de fout. |
+
+- **Gesprekscontinuïteit:** Geef de teruggestuurde ID door als `previous_response_id` in plaats van de oorspronkelijke invoer opnieuw te verzenden om een ondersteund gesprek voort te zetten.
+- **Duurzame eindstatus:** Een achtergrondreactie meldt pas een eindstatus nadat de provider klaar is en de gespreksgeschiedenis is opgeslagen. Tijdelijke storingen van de opslag houden het resultaat in behandeling zonder de provider opnieuw uit te voeren; houd een compatibele worker beschikbaar tijdens rolling upgrades of rollbacks.
+- **Synchrone opslagcontrast:** Gewone synchrone en streamingverzoeken kunnen nog steeds slagen met `store: false` als het optionele opslaan mislukt; controleer die geretourneerde waarde voordat u vertrouwt op ophalen of voortzetten.
+- **Openbare `required_action`-payload:** Een `in_progress`-antwoord dat wacht op de eigenaar bevat `required_action` met `type: "librechat_review"`, `kind` (`tool_approval`, `question` of `oauth`), `action_id`, `expires_at` (Unix-seconden) en `review_url` (`https://<DOMAIN_CLIENT>/responses/<RESPONSE_ID>/review`). Privé-goedkeuringsdetails en OAuth-URL's van providers verschijnen alleen in de geauthenticeerde reviewflow van de eigenaar.
+- **Browserbeoordelingsroutes:** Alleen sessie-geauthenticeerd (niet een Agent API-sleutel of beheertoken), beperkt tot de eigenaar van het antwoord binnen de overeenkomende tenant:
+
+| Methode | Route | Doel |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | De alleen voor de eigenaar zichtbare beoordelingsweergave lezen |
+| `POST` | `/api/agents/responses/{id}/review` | De huidige actiebeslissing indienen |
+| `POST` | `/api/agents/responses/{id}/cancel` | Stoppen aanvragen voor een eigen antwoord |
+
+- **Beslissingstekst:** Neem de huidige `actionId` op, samen met de velden voor die actie. Bij vragen stuur je `answer`, of `answers` gesleuteld op de getoonde vraagidentiteiten. Voor goedkeuringen van tools stuur je `decisions` met de exacte `tool_call_id` en een toegestane `decision` (`approve`, `reject`, `edit` of `respond`), inclusief bewerkte argumenten of antwoordtekst indien nodig.
+- **Acceptatie van beslissingen:** Geaccepteerde beslissingen retourneren HTTP `202` met `responseId`, `actionId`, `intentId` en `status` (`queued` of `settled`). Een schemawaarde verleent nooit een niet-beschikbaar goedkeuringsbereik, en vóór het hervatten controleert de server opnieuw de toegang tot de agent, het model, de tools, het project, de bestanden en de opgeslagen uitvoeringscontext.
+
+#### OAuth-herstellingslimieten [#oauth-recovery-limits]
+
+MCP OAuth-aanmeldingshandlers worden in het geheugen bewaard (anders dan duurzame vraag- en goedkeuringscheckpoints voor tools), dus een goedkeuringsbeslissing kan de OAuth-callback niet vervangen, en een herstart van de server tijdens het aanmelden kan ertoe leiden dat het oorspronkelijke verzoek niet wordt hervat, zelfs wanneer de prompt zichtbaar blijft:
+
+- **In v0.9.0-rc1 zonder Redis:** Een antwoord waarvan de uitvoeringsstatus ontbreekt of niet meer overeenkomt, blijft `in_progress` met `recovery: "execution_state_unavailable"` en verwijdert verouderde prompts.
+- **In releases na v0.9.0-rc1:** Wanneer de draaiende server niet meer beschikbaar is, is die toestand tijdelijk; zonder Redis eindigt het antwoord ongeveer twee minuten later als `failed` (of `cancelled` als Stop was aangevraagd), en met Redis eindigen verloren antwoorden bij het verlopen van de job-lease.
+- **Records van vóór de update of op een live server:** Records die vóór die update zijn geschreven, of runs waarvan de server nog actief is zonder Redis, kunnen nog steeds de status `in_progress` tonen met `recovery: "execution_state_unavailable"`. Werk wordt nooit opnieuw uitgevoerd; stel vastgelopen records van vóór de update opnieuw in overeenstemming voordat je opnieuw probeert. Zie [Connect a server](/docs/user_guides/mcp#connect-a-server).
+
+#### Stoppen en herstel [#background-stop-and-recovery]
+
+API-sleutelclients vragen annulering aan met `POST /api/agents/v1/responses/{id}/cancel`, en eigenaars kunnen **Stop** gebruiken in de reviewinterface; beide acties hebben betrekking op dezelfde duurzame respons zonder een vervangende run te starten.
+
+- **Output behouden bij Stop:** Een geannuleerd antwoord behoudt de output die is geproduceerd vóór Stop (`GET` en het annuleringsantwoord geven deze terug in `output`, afgebroken antwoorden worden gemarkeerd als `incomplete` en voltooide toolaanroepen blijven behouden). Een toolaanroep die nog loopt of nog wordt geschreven, wordt weggelaten, hoewel deze mogelijk al effect heeft gehad. LibreChat v0.8.9 en eerder retourneerden een lege `output`.
+- **Uitvoer behouden bij fouten en verlopen:** In releases na v0.9.0-rc1 behouden mislukte achtergrondantwoorden gedeeltelijke uitvoer en de gespreksbeurt op dezelfde manier (zie [Mislukte opgeslagen antwoorden](/docs/features/agents_api#failed-stored-responses)). Serverstops na een beoordelingspauze behouden de uitvoer die bij de pauze is opgeslagen, en verlopen beoordelingen registreren `review_expired` in de chat.
+- **Server-stop in v0.9.0-rc1 zonder Redis:** Een lopende achtergrondreactie bleef eeuwig `in_progress`; annuleren retourneerde HTTP `200` zonder dit te wijzigen, en het runrecord van de API-sleutel bleef `running`.
+- **Serverstop in releases na v0.9.0-rc1 zonder Redis:** Ongeveer twee minuten nadat de draaiende server stopt (of de databasetoegang verliest), beëindigt een andere of opnieuw gestarte server de lopende antwoorden als `failed` (`execution_failed`, `"The server stopped before the Agent finished this request."`, API-sleutel-runreden `run_process_lost`), of als `cancelled` indien Stop was gevraagd.
+- **Hervatte en wachtende runs:** Een run die na een goedkeuring is hervat, eindigt op dezelfde manier en behoudt de tekst die vóór de pauze is opgeslagen. Een antwoord dat nog wacht op een goedkeuring of een vraag wordt niet beëindigd en er wordt niets opnieuw uitgevoerd.
+- **Oudere records:** Achtergrondantwoordrecords die zijn geschreven vóór de update naar een release met deze wijziging, bevatten geen serverproces en blijven ongewijzigd.
+- **Wat aanroepers moeten doen:** Blijf pollen zolang `status` `in_progress` is. Stuur pas een nieuw verzoek nadat de status `failed` heeft bereikt, en controleer eerst de resultaten van externe tools.
+- **Met Redis:** Verloren antwoorden eindigen op dezelfde manier zodra hun Redis-joblease verloopt.
+- **Met een afzonderlijke Agent Host:** In releases na v0.9.0-rc1 wacht een in de wachtrij geplaatste achtergrondreactie die nog niet door een run-proces is opgepakt, maximaal `endpoints.agents.host.startWithinMinutes` (standaard `60` minuten), kan tijdens het wachten worden geannuleerd, en eindigt met `status: "failed"` en `not_started_in_time` wanneer het tijdvenster verloopt. Zie [Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down).
+- **Fail-closed-veiligheid:** Ingetrokken brontoetsen, gewijzigde kanaal- of accountkoppelingen, ontbrekende autoriteit, verouderde checkpoint-identiteiten en gewijzigde doelen van bevoorrechte code leiden allemaal tot een fail-closed-reactie. Voltooide toolacties worden niet ongedaan gemaakt. Tijdelijke storingen in de opslag kunnen de definitieve publicatie en opschoning vertragen; verwijder het uitvoeringsbewijs niet met geweld en speel tools niet handmatig opnieuw af om de status te wijzigen.
 
 ### remoteApi.a2a
 

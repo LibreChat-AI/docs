@@ -3335,16 +3335,86 @@ Mengonfigurasi autentikasi Remote Agent API, penanganan kegagalan MCP, catatan e
 
 Mengaktifkan [siklus hidup Responses latar belakang](/docs/features/background_responses) yang bersifat opt-in. Tidak mengaktifkan izin Remote Agents maupun persetujuan manusia dengan sendirinya.
 
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+        stoppedOutputTimeoutMs: 2000
+```
+
 | Opsi | Tipe | Default | Arti |
 | --- | --- | --- | --- |
 | `enabled` | Boolean | `false` | Menerima permintaan Responses latar belakang yang tahan lama |
-| `acknowledgementTimeoutMs` | Integer | `10000` | Batas waktu pengakuan admisi worker, `100` hingga `60000` ms (bukan batas waktu eksekusi model) |
-| `stoppedOutputTimeoutMs` | Integer | `2000` | Tersedia setelah v0.8.9. Waktu tunggu saat respons dihentikan untuk menyimpan output yang sudah ada (`100` hingga `30000` ms); jika melewati batas ini, respons dibatalkan dengan output kosong |
+| `acknowledgementTimeoutMs` | Integer | `10000` | Batas waktu pengakuan penerimaan worker, `100` hingga `60000` ms (bukan total waktu eksekusi agen) |
+| `stoppedOutputTimeoutMs` | Integer | `2000` | Tersedia mulai v0.9.0-rc1. Menunggu saat respons dihentikan sementara output yang sudah ada disimpan (`100` hingga `30000` ms); jika penyimpanan gagal atau memakan waktu lebih lama, dibatalkan dengan output kosong. Pada rilis setelah v0.9.0-rc1, juga membatasi berapa lama penyimpanan turn latar belakang yang gagal akan menunggu |
 
-- Membutuhkan kunci API Agent, respons yang tersimpan, dan pengiriman non-streaming.
-- Melanjutkan tindakan yang memerlukan campur tangan manusia membutuhkan checkpoint MongoDB yang tahan lama serta kebijakan persetujuan atau pertanyaan yang sesuai.
-- Atur `DOMAIN_CLIENT` ke asal (origin) URL tinjauan pemilik publik yang tepercaya.
-- Pada rilis setelah v0.9.0-rc1, respons latar belakang yang sedang berjalan akan berakhir secara otomatis ketika servernya berhenti (sekitar dua menit kemudian tanpa Redis; saat masa sewa berakhir dengan Redis). Lihat [Stop and recovery](/docs/features/background_responses#stop-and-recovery).
+- **Kredensial dan izin:** Memerlukan **Agent API key**, termasuk ketika inferensi biasa menerima OIDC (token mesin Management API bukan kredensial eksekusi). Izin Remote Agents yang sudah ada, akses Agent, persetujuan ketentuan, pemeriksaan konten, serta kebijakan penyedia dan alat tetap berlaku; konfigurasikan [izin Remote Agents](/docs/features/agents_api#setup) secara terpisah.
+- **Dukungan database:** Respons latar belakang yang disimpan berjalan pada MongoDB standalone dan replica set tanpa transaksi MongoDB (lihat [persyaratan database](/docs/features/agent_channels/deployment#database-requirement)).
+- **Checkpoint untuk jeda manusia:** Jeda persetujuan alat (tool approval) dan jeda Ask user memerlukan penyimpanan checkpoint MongoDB yang tahan lama melalui [`toolApproval`](#toolapproval), Ask user, dan [`checkpointer`](#checkpointer); checkpointer dalam memori tidak dapat melanjutkan eksekusi setelah jeda. Mengaktifkan eksekusi latar belakang tidak otomatis mengaktifkan persetujuan atau melewati aturan penolakan (deny rule); eksekusi tanpa jeda manusia mengikuti jalur normal.
+- **Tautan ulasan (`DOMAIN_CLIENT`):** Atur `DOMAIN_CLIENT` ke URL browser publik yang tepercaya agar tautan ulasan yang dihasilkan mengarah ke deployment Anda, bukan ke header Host yang masuk.
+- **Latensi antrian:** Permintaan latar belakang dimulai sedikit lebih lambat dibandingkan permintaan biasa karena melewati antrian yang tersimpan.
+
+#### Submit, poll, dan tinjau API [#background-review-api]
+
+Kirim permintaan latar belakang dengan `POST /api/agents/v1/responses`:
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+- **Field permintaan:** Setel `background: true` dan hilangkan `store` atau setel `store: true`; permintaan dengan `store: false` atau `stream: true` akan ditolak. Untuk menggunakan Responses sinkron atau streaming biasa, hilangkan `background` atau setel ke `false`. Permintaan yang diterima akan mengembalikan HTTP `202` dengan objek respons dan ID.
+- **Kunci idempotensi:** `Idempotency-Key` bersifat opsional (tidak kosong, maksimal 256 karakter). Gunakan kunci yang sama saat mencoba ulang setelah koneksi terputus untuk menghindari pekerjaan duplikat, dan pilih kunci baru untuk pekerjaan baru.
+- **Polling:** Lakukan polling `GET /api/agents/v1/responses/RESPONSE_ID` dengan kunci API Agent yang sama hingga status akhir tercapai. Server memeriksa ulang kunci awal dan izin saat ini; ID respons saja tidak pernah memberikan akses.
+
+| Status | Arti |
+| --- | --- |
+| `queued`, `in_progress` | Terus lakukan polling. Jika `required_action` ada, arahkan pemilik ke `review_url`. |
+| `completed`, `failed`, `incomplete`, `cancelled` | Status akhir; baca hasil akhir atau error. |
+
+- **Kelanjutan percakapan:** Teruskan ID yang dikembalikan sebagai `previous_response_id` alih-alih mengirim ulang input asli untuk melanjutkan percakapan yang didukung.
+- **Status akhir yang tahan lama:** Respons latar belakang hanya melaporkan status akhir setelah penyedia selesai dan riwayat percakapan tersimpan. Gangguan penyimpanan sementara membuat hasil tetap tertunda tanpa menjalankan penyedia lagi; pastikan worker yang kompatibel tetap tersedia selama peningkatan (upgrade) atau rollback yang bergulir.
+- **Kontras penyimpanan sinkron:** Permintaan sinkron dan streaming biasa tetap dapat berhasil dengan `store: false` jika penyimpanan opsional gagal; periksa nilai yang dikembalikan tersebut sebelum mengandalkan pengambilan atau kelanjutan.
+- **Payload `required_action` publik:** Respons `in_progress` yang menunggu pemiliknya menyertakan `required_action` dengan `type: "librechat_review"`, `kind` (`tool_approval`, `question`, atau `oauth`), `action_id`, `expires_at` (detik Unix), dan `review_url` (`https://<DOMAIN_CLIENT>/responses/<RESPONSE_ID>/review`). Detail persetujuan privat dan URL OAuth penyedia hanya muncul dalam alur tinjauan pemilik yang terautentikasi.
+- **Rute tinjauan browser:** Hanya autentikasi sesi (bukan API key Agent atau management token), dibatasi hanya untuk pemilik respons di tenant yang sesuai:
+
+| Method | Route | Tujuan |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Membaca tampilan tinjauan khusus pemilik |
+| `POST` | `/api/agents/responses/{id}/review` | Mengirimkan keputusan tindakan saat ini |
+| `POST` | `/api/agents/responses/{id}/cancel` | Meminta Stop untuk respons yang dimiliki |
+
+- **Badan keputusan:** Sertakan `actionId` saat ini beserta kolom untuk aksi tersebut. Untuk pertanyaan, kirim `answer`, atau `answers` yang dikunci dengan identitas pertanyaan yang disajikan. Untuk persetujuan alat, kirim `decisions` dengan `tool_call_id` yang tepat dan `decision` yang diizinkan (`approve`, `reject`, `edit`, atau `respond`), termasuk argumen yang telah diedit atau teks respons bila diperlukan.
+- **Penerimaan keputusan:** Keputusan yang diterima mengembalikan HTTP `202` dengan `responseId`, `actionId`, `intentId`, dan `status` (`queued` atau `settled`). Nilai skema tidak pernah memberikan cakupan persetujuan yang tidak tersedia, dan sebelum melanjutkan, server memeriksa ulang akses ke agen, model, alat, proyek, berkas, serta konteks eksekusi yang tersimpan.
+
+#### Batas pemulihan OAuth [#oauth-recovery-limits]
+
+Handler login OAuth MCP berada di memori (berbeda dengan checkpoint pertanyaan dan persetujuan alat yang bersifat durable), sehingga keputusan persetujuan tidak dapat menggantikan callback OAuth, dan restart server selama proses login dapat mencegah permintaan asli dilanjutkan meskipun prompt-nya tetap terlihat.
+
+- **Pada v0.9.0-rc1 tanpa Redis:** Respons yang status eksekusinya hilang atau sudah tidak sesuai tetap berstatus `in_progress` dengan `recovery: "execution_state_unavailable"` dan prompt usang akan dihapus.
+- **Dalam rilis setelah v0.9.0-rc1:** Ketika server yang sedang berjalan tidak lagi aktif, kondisi tersebut bersifat sementara; tanpa Redis, respons akan berakhir sekitar dua menit kemudian dengan status `failed` (atau `cancelled` jika Stop telah diminta), dan dengan Redis, respons yang hilang akan berakhir saat masa berlaku lease job habis.
+- **Rekaman sebelum pembaruan atau server yang masih aktif:** Rekaman yang ditulis sebelum pembaruan tersebut, atau eksekusi yang server-nya masih aktif tanpa Redis, tetap dapat menampilkan `in_progress` dengan `recovery: "execution_state_unavailable"`. Pekerjaan tidak pernah diputar ulang; rekonsiliasi rekaman yang macet dari sebelum pembaruan sebelum mencoba kembali. Lihat [Connect a server](/docs/user_guides/mcp#connect-a-server).
+
+#### Penghentian dan pemulihan [#background-stop-and-recovery]
+
+Klien dengan API key meminta pembatalan menggunakan `POST /api/agents/v1/responses/{id}/cancel`, dan pemilik dapat menggunakan **Stop** di antarmuka review; keduanya bekerja pada respons yang sama dan tahan lama tanpa memulai proses penggantian.
+
+- **Output yang Dipertahankan saat Stop:** Respons yang dibatalkan tetap menyimpan output yang dihasilkan sebelum Stop (`GET` dan balasan pembatalan mengembalikannya dalam `output`, menandai jawaban yang terpotong sebagai `incomplete` dan mempertahankan tool call yang telah selesai). Tool call yang masih berjalan atau masih ditulis dikecualikan, meskipun tool call tersebut mungkin tetap sudah memberikan efek. LibreChat v0.8.9 dan versi sebelumnya mengembalikan `output` yang kosong.
+- **Output yang Dipertahankan saat Gagal dan Kedaluwarsa:** Pada rilis setelah v0.9.0-rc1, respons latar belakang yang gagal tetap menyimpan output parsial dan giliran percakapan dengan cara yang sama (lihat [Respons tersimpan yang gagal](/docs/features/agents_api#failed-stored-responses)). Penghentian server setelah jeda tinjauan tetap menyimpan output yang tersimpan pada saat jeda, dan tinjauan yang kedaluwarsa mencatat `review_expired` dalam obrolan.
+- **Server berhenti di v0.9.0-rc1 tanpa Redis:** Respons latar belakang yang sedang berjalan tetap berstatus `in_progress` selamanya; pembatalan mengembalikan HTTP `200` tanpa mengubah statusnya, dan catatan eksekusi kunci API tetap berstatus `running`.
+- **Server berhenti pada rilis setelah v0.9.0-rc1 tanpa Redis:** Sekitar dua menit setelah server yang sedang berjalan berhenti (atau kehilangan akses database), server lain atau server yang dimulai ulang akan mengakhiri respons yang sedang berjalan sebagai `failed` (`execution_failed`, `"The server stopped before the Agent finished this request."`, alasan run API key `run_process_lost`), atau `cancelled` jika Stop telah diminta.
+- **Eksekusi yang dilanjutkan dan yang menunggu:** Eksekusi yang dilanjutkan setelah persetujuan berakhir dengan cara yang sama dan tetap menyimpan teks yang disimpan sebelum jeda. Respons yang masih menunggu persetujuan atau pertanyaan tidak diakhiri, dan tidak ada yang dijalankan ulang.
+- **Catatan lama:** Catatan respons latar belakang yang ditulis sebelum memperbarui ke rilis dengan perubahan ini tidak menyebutkan proses server dan tetap seperti semula.
+- **Yang harus dilakukan pemanggil:** Terus lakukan polling selama `status` bernilai `in_progress`. Kirim permintaan baru hanya setelah statusnya mencapai `failed`, dan periksa hasil alat eksternal terlebih dahulu.
+- **Dengan Redis:** Respons yang hilang akan berakhir dengan cara yang sama setelah masa sewa pekerjaan Redis-nya kedaluwarsa.
+- **Dengan Agent Host terpisah:** Pada rilis setelah v0.9.0-rc1, respons latar belakang yang masuk antrean dan belum diambil oleh proses run akan menunggu hingga `endpoints.agents.host.startWithinMinutes` (default `60` menit). Respons tersebut dapat dibatalkan selama menunggu, dan akan berakhir dengan `status: "failed"` dan `not_started_in_time` saat jendela waktu habis. Lihat [Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down).
+- **Keamanan fail-closed:** Kunci sumber yang dicabut, perubahan binding channel/akun, otoritas yang hilang, identitas checkpoint yang sudah usang, dan perubahan target kode privileged semuanya gagal secara fail-closed. Tindakan tool yang sudah selesai tidak dibatalkan. Gangguan penyimpanan sementara dapat menunda publikasi status akhir dan pembersihan; jangan menghapus bukti eksekusi secara paksa atau menjalankan ulang tool secara manual untuk mengubah status.
 
 ### remoteApi.a2a
 

@@ -3332,16 +3332,86 @@ Konfiguruje uwierzytelnianie Remote Agent API, obsługę błędów MCP, rekordy 
 
 Włącza opcjonalny [cykl życia odpowiedzi w tle](/docs/features/background_responses). Sam w sobie nie włącza uprawnień Remote Agents ani zatwierdzania przez człowieka.
 
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+        stoppedOutputTimeoutMs: 2000
+```
+
 | Opcja | Typ | Domyślnie | Znaczenie |
 | --- | --- | --- | --- |
-| `enabled` | Boolean | `false` | Akceptuj trwałe żądania Responses w tle |
-| `acknowledgementTimeoutMs` | Integer | `10000` | Limit czasu potwierdzenia przyjęcia przez worker, `100` do `60000` ms (nie limit czasu działania modelu) |
-| `stoppedOutputTimeoutMs` | Integer | `2000` | Dostępne od wersji v0.8.9. Czas oczekiwania podczas zatrzymywania odpowiedzi na zapisanie dotychczasowego wyniku (`100` do `30000` ms); po jego upływie odpowiedź zostaje anulowana z pustym wynikiem |
+| `enabled` | Boolean | `false` | Przyjmuj trwałe żądania Responses w tle |
+| `acknowledgementTimeoutMs` | Integer | `10000` | Limit czasu potwierdzenia przyjęcia przez worker, `100` do `60000` ms (nie całkowity czas wykonywania agenta) |
+| `stoppedOutputTimeoutMs` | Integer | `2000` | Dostępne od wersji v0.9.0-rc1. Czas oczekiwania podczas zatrzymywania odpowiedzi na zapisanie dotychczasowego wyniku (`100` do `30000` ms); jeśli zapis się nie powiedzie lub trwa dłużej, anulowanie następuje z pustym wynikiem. W wydaniach po v0.9.0-rc1 ogranicza również czas oczekiwania na zapis nieudanej tury w tle |
 
-- Wymaga klucza API agenta, zapisanych odpowiedzi oraz wysyłania bez strumieniowania.
-- Wznowienie wymagające działania człowieka wymaga trwałych punktów kontrolnych MongoDB oraz odpowiedniej polityki zatwierdzania lub zadawania pytań.
-- Ustaw `DOMAIN_CLIENT` na zaufany publiczny adres URL (origin) przeglądu właściciela.
-- W wydaniach po v0.9.0-rc1 uruchomiona w tle odpowiedź, której serwer został zatrzymany, kończy się automatycznie (około dwóch minut później bez Redis; po wygaśnięciu dzierżawy przy użyciu Redis). Zobacz [Zatrzymanie i odzyskiwanie](/docs/features/background_responses#stop-and-recovery).
+- **Poświadczenia i uprawnienia:** Wymagany jest **klucz API Agenta**, również wtedy, gdy zwykłe wnioskowanie akceptuje OIDC (token maszynowy API zarządzania nie jest poświadczeniem wykonawczym). Istniejące uprawnienia Remote Agents, dostęp do Agenta, akceptacja warunków, kontrole treści oraz zasady dotyczące dostawców i narzędzi nadal obowiązują; [uprawnienia Remote Agents](/docs/features/agents_api#setup) należy skonfigurować osobno.
+- **Obsługa bazy danych:** Zapisywane w tle odpowiedzi działają na samodzielnych instancjach MongoDB oraz zestawach replik bez transakcji MongoDB (zobacz [wymaganie dotyczące bazy danych](/docs/features/agent_channels/deployment#database-requirement)).
+- **Punkty kontrolne dla wstrzymań wymagających udziału człowieka:** Wstrzymania w oczekiwaniu na zatwierdzenie narzędzia oraz wstrzymania z pytaniem do użytkownika wymagają trwałego magazynu punktów kontrolnych w MongoDB, skonfigurowanego za pomocą [`toolApproval`](#toolapproval), pytania do użytkownika oraz [`checkpointer`](#checkpointer); punkt kontrolny działający w pamięci nie umożliwi wznowienia po wstrzymaniu. Włączenie wykonywania w tle nie włącza automatycznie zatwierdzania ani nie omija reguły odmowy; uruchomienia bez wstrzymania wymagającego udziału człowieka przebiegają standardową ścieżką.
+- **Linki do recenzji (`DOMAIN_CLIENT`):** Ustaw `DOMAIN_CLIENT` na zaufany publiczny adres URL przeglądarki, aby generowane linki do recenzji wskazywały na Twoje wdrożenie, a nie na nagłówki Host przychodzących żądań.
+- **Opóźnienie kolejki:** Żądanie w tle rozpoczyna się nieco później niż zwykłe żądanie, ponieważ przechodzi przez zapisaną kolejkę.
+
+#### Wysyłanie, odpytywanie i przeglądanie API [#background-review-api]
+
+Wysyłaj żądania w tle za pomocą `POST /api/agents/v1/responses`:
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+- **Pola żądania:** Ustaw `background: true` i pomiń `store` lub ustaw `store: true`; żądania z `store: false` lub `stream: true` są odrzucane. Aby używać zwykłych synchronicznych lub strumieniowych odpowiedzi Responses, pomiń `background` lub ustaw go na `false`. Zaakceptowane żądania zwracają odpowiedź HTTP `202` z obiektem odpowiedzi i identyfikatorem.
+- **Klucz idempotentności:** `Idempotency-Key` jest opcjonalny (niepusty, o długości co najwyżej 256 znaków). Użyj tego samego klucza przy ponawianiu żądania po zerwaniu połączenia, aby uniknąć zduplikowanej pracy, a dla nowej pracy wybierz nowy klucz.
+- **Odpytywanie:** Odpytuj `GET /api/agents/v1/responses/RESPONSE_ID` z tym samym kluczem API Agenta, aż odpowiedź osiągnie status końcowy. Serwer ponownie sprawdza początkowy klucz oraz bieżące uprawnienia; sam identyfikator odpowiedzi nigdy nie przyznaje dostępu.
+
+| Status | Znaczenie |
+| --- | --- |
+| `queued`, `in_progress` | Kontynuuj odpytywanie. Jeśli `required_action` jest obecne, skieruj właściciela do `review_url`. |
+| `completed`, `failed`, `incomplete`, `cancelled` | Status końcowy; odczytaj ostateczny wynik lub błąd. |
+
+- **Kontynuacja rozmowy:** Przekaż zwrócony identyfikator jako `previous_response_id` zamiast ponownie wysyłać oryginalne dane wejściowe, aby kontynuować obsługiwaną rozmowę.
+- **Trwały status końcowy:** Odpowiedź działająca w tle zgłasza status końcowy dopiero po zakończeniu pracy dostawcy i zapisaniu historii rozmowy. Tymczasowe awarie pamięci masowej powodują, że wynik pozostaje oczekujący, bez ponownego uruchamiania dostawcy; podczas wdrożeń stopniowych lub wycofywania zmian należy utrzymywać dostępnego kompatybilnego workera.
+- **Kontrast dla przechowywania synchronicznego:** Zwykłe żądania synchroniczne i strumieniowe mogą nadal zakończyć się sukcesem z `store: false`, jeśli opcjonalny zapis się nie powiedzie; przed poleganiem na pobieraniu lub kontynuowaniu sprawdź zwróconą wartość.
+- **Ładunek publiczny `required_action`:** Odpowiedź `in_progress`, która czeka na swojego właściciela, zawiera `required_action` z `type: "librechat_review"`, `kind` (`tool_approval`, `question` lub `oauth`), `action_id`, `expires_at` (sekundy Unix) oraz `review_url` (`https://<DOMAIN_CLIENT>/responses/<RESPONSE_ID>/review`). Prywatne szczegóły zatwierdzenia oraz adresy URL OAuth dostawców pojawiają się wyłącznie w uwierzytelnionym przepływie przeglądu dla właściciela.
+- **Trasy przeglądu w przeglądarce:** Wyłącznie uwierzytelnione sesją (nie klucz API Agenta ani token zarządzania), ograniczone do właściciela odpowiedzi w odpowiednim najemcy:
+
+| Metoda | Ścieżka | Cel |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Odczyt widoku recenzji dostępnego wyłącznie dla właściciela |
+| `POST` | `/api/agents/responses/{id}/review` | Przesłanie bieżącej decyzji dotyczącej akcji |
+| `POST` | `/api/agents/responses/{id}/cancel` | Żądanie zatrzymania dla posiadanej odpowiedzi |
+
+- **Treść decyzji:** Dołącz bieżący `actionId` oraz pola odpowiadające tej akcji. W przypadku pytań wyślij `answer` lub `answers`, kluczowane identyfikatorami przedstawionych pytań. W przypadku zatwierdzeń narzędzi wyślij `decisions` z dokładnym `tool_call_id` oraz dozwolną wartością `decision` (`approve`, `reject`, `edit` lub `respond`), wraz z edytowanymi argumentami lub tekstem odpowiedzi, jeśli jest to potrzebne.
+- **Akceptacja decyzji:** Zaakceptowane decyzje zwracają kod HTTP `202` wraz z `responseId`, `actionId`, `intentId` oraz `status` (`queued` lub `settled`). Wartość w schemacie nigdy nie przyznaje zakresu zatwierdzenia, który jest niedostępny, a przed wznowieniem serwer ponownie sprawdza dostęp do agenta, modelu, narzędzi, projektu, plików oraz zapisanego kontekstu wykonania.
+
+#### Limity odzyskiwania OAuth [#oauth-recovery-limits]
+
+Handlery logowania OAuth MCP są przechowywane w pamięci (w przeciwieństwie do trwałych punktów kontrolnych pytań i zatwierdzeń narzędzi), więc decyzja o zatwierdzeniu nie może zastąpić callbacku OAuth, a restart serwera podczas logowania może uniemożliwić wznowienie pierwotnego żądania, nawet gdy monit pozostaje widoczny.
+
+- **W wersji v0.9.0-rc1 bez Redis:** Odpowiedź, której stan wykonania jest niedostępny lub nie zgadza się już z aktualnym, pozostaje w stanie `in_progress` z `recovery: "execution_state_unavailable"`, a nieaktualne monity są usuwane.
+- **W wydaniach po v0.9.0-rc1:** Gdy działający serwer przestaje istnieć, ten stan ma charakter tymczasowy; bez Redis odpowiedź kończy się około dwie minuty później ze statusem `failed` (lub `cancelled`, jeśli zażądano zatrzymania), a przy Redis utracone odpowiedzi kończą się po wygaśnięciu dzierżawy zadania.
+- **Rekordy sprzed aktualizacji lub działające serwery:** Rekordy zapisane przed tą aktualizacją oraz uruchomienia, których serwer nadal działa bez Redis, mogą nadal wyświetlać status `in_progress` z `recovery: "execution_state_unavailable"`. Praca nigdy nie jest wznawiana; przed ponowieniem próby uzgodnij zablokowane rekordy sprzed aktualizacji. Zobacz [Connect a server](/docs/user_guides/mcp#connect-a-server).
+
+#### Zatrzymywanie i odzyskiwanie [#background-stop-and-recovery]
+
+Klienci korzystający z klucza API mogą anulować żądanie za pomocą `POST /api/agents/v1/responses/{id}/cancel`, a właściciele mogą użyć przycisku **Stop** w interfejsie przeglądu; oba działania odnoszą się do tej samej trwałej odpowiedzi i nie uruchamiają zastępczego przebiegu.
+
+- **Zachowane dane wyjściowe po Stop:** Anulowana odpowiedź zachowuje dane wyjściowe wygenerowane przed naciśnięciem Stop (`GET` oraz odpowiedź na anulowanie zwracają je w `output`, oznaczając przerwane odpowiedzi jako `incomplete` i zachowując zakończone wywołania narzędzi). Wywołanie narzędzia, które nadal działa lub nadal jest zapisywane, zostaje pominięte, choć mogło już wywołać skutek. LibreChat w wersji v0.8.9 i wcześniejszych zwracał puste `output`.
+- **Zachowanie wyniku przy błędach i wygaśnięciu:** W wydaniach po v0.9.0-rc1 nieudane odpowiedzi działające w tle zachowują częściowy wynik oraz turę rozmowy w ten sam sposób (zob. [Nieudane zapisane odpowiedzi](/docs/features/agents_api#failed-stored-responses)). Zatrzymania serwera po pauzie na przegląd zachowują wynik zapisany w momencie pauzy, a wygasłe przeglądy zapisują `review_expired` w czacie.
+- **Zatrzymanie serwera w wersji v0.9.0-rc1 bez Redis:** Działająca w tle odpowiedź pozostawała w stanie `in_progress` na zawsze; anulowanie zwracało HTTP `200` bez zmiany tego stanu, a rekord uruchomienia powiązany z kluczem API pozostawał w stanie `running`.
+- **Zatrzymanie serwera w wydaniach po v0.9.0-rc1 bez Redis:** Około dwóch minut po zatrzymaniu działającego serwera (lub utracie dostępu do bazy danych) inny lub ponownie uruchomiony serwer kończy trwające odpowiedzi jako `failed` (`execution_failed`, `"The server stopped before the Agent finished this request."`, przyczyna uruchomienia klucza API `run_process_lost`) albo jako `cancelled`, jeśli zażądano zatrzymania.
+- **Wznowione i oczekujące przebiegi:** Przebieg wznowiony po zatwierdzeniu kończy się w ten sam sposób i zachowuje tekst zapisany przed wstrzymaniem. Odpowiedź, która nadal czeka na zatwierdzenie lub pytanie, nie jest kończona i nic nie jest uruchamiane ponownie.
+- **Starsze rekordy:** Rekordy odpowiedzi działających w tle, zapisane przed aktualizacją do wydania zawierającego tę zmianę, nie wskazują żadnego procesu serwera i pozostają bez zmian.
+- **Co powinni zrobić wywołujący:** Kontynuuj odpytywanie, dopóki `status` ma wartość `in_progress`. Wyślij nowe żądanie dopiero po osiągnięciu stanu `failed` i najpierw sprawdź wyniki zewnętrznych narzędzi.
+- **Z Redis:** Utracone odpowiedzi kończą się w ten sam sposób, gdy wygaśnie ich dzierżawa zadania w Redis.
+- **Z oddzielnym hostem agentów:** W wersjach nowszych niż v0.9.0-rc1, zakolejkowana odpowiedź działająca w tle, która nie została jeszcze podjęta przez proces uruchomieniowy, czeka do `endpoints.agents.host.startWithinMinutes` (domyślnie `60` minut), może zostać anulowana podczas oczekiwania i kończy się statusem `status: "failed"` oraz `not_started_in_time`, gdy okno czasowe upłynie. Zobacz [Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down).
+- **Bezpieczeństwo z zasadą fail-closed:** Unieważnione klucze źródłowe, zmienione powiązania kanałów lub kont, brak uprawnień, nieaktualne identyfikatory punktów kontrolnych oraz zmienione cele kodu uprzywilejowanego kończą się zamknięciem w trybie fail-closed. Zakończone działania narzędzi nie są cofane. Tymczasowe awarie pamięci masowej mogą opóźnić publikację końcową i czyszczenie; nie należy wymuszać usuwania dowodów wykonania ani ręcznie ponownie uruchamiać narzędzi w celu zmiany statusu.
 
 ### remoteApi.a2a
 

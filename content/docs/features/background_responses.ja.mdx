@@ -4,198 +4,47 @@ description: エージェントへのリクエストをバックグラウンド�
 icon: Workflow
 ---
 
-バックグラウンドレスポンスは、アプリケーションでエージェントのリクエストを開始し、後から進捗を確認したい場合に使用します。リクエストを送信し、返されたレスポンス ID を保存して、その ID を使用して既存の [Agents API](/docs/features/agents_api) で更新情報を確認します。
-
-エージェントが承認、回答、またはサインインを必要とする場合、応答にはオーナー向けのレビューリンクが含まれます。
-
-<Callout type="info" title="オプトイン機能">
-デフォルトではバックグラウンド実行は無効になっています。有効にする前に、バックグラウンドでの Responses をサポートする LibreChat のバージョンを使用してください。
-</Callout>
-
-## バックグラウンド実行を有効にする [#enable-background-execution]
-
-以下のブロックを既存の設定にマージしてください:
-
-```yaml filename="endpoints / agents"
-endpoints:
-  agents:
-    remoteApi:
-      background:
-        enabled: true
-        acknowledgementTimeoutMs: 10000
-        stoppedOutputTimeoutMs: 2000
-```
-
-`enabled` はデフォルトで `false` です。既存の Remote Agents の権限、Agent へのアクセス、利用規約への同意、コンテンツチェック、およびプロバイダー/ツールのポリシーは引き続き適用されます。
-
-バックグラウンドリクエストは、保存されたキューを経由するため、通常のリクエストより少し遅れて開始されます。
-
-`acknowledgementTimeoutMs` は、API がワーカーからのリクエスト受領確認を待つ時間を制御します。デフォルトは `10000` ミリ秒で、`100` から `60000` までの整数を指定できます。エージェントの総実行時間は制限しません。
-
-`stoppedOutputTimeoutMs` は、応答の停止時に、それまでに生成された出力を保存する間、停止処理がどれだけ待機できるかを制御します。デフォルトは `2000` ミリ秒で、`100` から `30000` までの整数を受け付けます。保存が失敗した場合、または時間がかかりすぎた場合は、出力が空の状態で応答がキャンセルされます。
-
-この設定は v0.9.0-rc1 から利用できます。v0.9.0-rc1 以降のリリースでは、失敗したバックグラウンドのターンを保存する際に待機する時間の上限としても機能します。
-
-保存されたバックグラウンドResponsesは、スタンドアロンのMongoDBとレプリカセットのどちらでも動作し、MongoDBのトランザクションを必要としません。検証済みのデータベースについては、[データベースの要件](/docs/features/agent_channels/deployment#database-requirement)を参照してください。
-
-バックグラウンド送信には**Agent APIキー**が必要です。通常の推論でOIDCが受け付けられる場合でも同様です。管理API用のマシントークンは実行用の認証情報ではありません。[リモートエージェントの権限](/docs/features/agents_api#setup)は別途設定してください。
-
-エージェントにツールの承認や「ユーザーに確認」による一時停止が必要な場合は、既存の [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval) 、「ユーザーに確認」、および [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) の設定を通じて、永続的な MongoDB チェックポイントストレージを構成してください。
-
-インメモリのチェックポインターでは、これらのバックグラウンドでの一時停止に対して永続的な再開を提供できません。バックグラウンド実行を有効にしても、承認が自動的に有効になったり、拒否ルールを回避したりすることはありません。人間による一時停止を伴わないリクエストは、通常の実行パスを維持します。
-
-`DOMAIN_CLIENT` には、信頼できる公開ブラウザ用 URL を設定し、生成されるレビューリンクがデプロイ先を指すようにしてください。受信した Host ヘッダーからレビューの遷移先を組み立ててはいけません。
-
-## 送信とポーリング [#submit-and-poll]
-
-同じレスポンスを、送信から完了まで一貫して追跡してください:
-
-1. バックグラウンドリクエストを送信する。
-2. APIから返されたレスポンスIDを保存してください。
-3. そのIDを使って進捗を確認し、必要なアクションを実行してください。
-
-### リクエストを送信する [#send-a-request]
-
-```bash
-curl https://chat.example.com/api/agents/v1/responses \
-  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: report-request-001' \
-  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
-```
-
-APIはバックグラウンドリクエストを受け付けると、レスポンスオブジェクトとともにHTTP `202`を返します。次のステップで使用するため、そのIDを保存してください。
-
-`background: true` を指定したリクエストでは、ストレージが必要です。`store` を省略するか `true` に設定してください。`store: false` と `stream: true` は拒否されます。通常の同期またはストリーミングの Responses を使用するには、`background` を省略するか `false` に設定してください。
-
-接続が切れて応答を受け取れなかった場合は、同じ `Idempotency-Key` を使って同じリクエストを再試行してください。新しい作業には新しいキーを選択してください。
-
-キーは省略可能ですが、省略すると送信ごとに新しいリクエストとして扱われます。ネットワーク結果が不確かな状態でリトライを行うと、重複した処理が開始される可能性があります。指定する場合、キーは空白以外の文字を含み、かつ256文字以内である必要があります。
-
-### 進捗を確認する [#check-progress]
-
-```bash
-curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
-  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
-```
-
-同じレスポンスIDを、最終ステータスに達するまで確認し続けてください:
-
-| ステータス | 対応方法 |
-| --- | --- |
-| `queued`, `in_progress` | 引き続き確認してください。`required_action` が存在する場合は、[それを確認](#review-a-required-action)してください。 |
-| `completed`, `failed`, `incomplete`, `cancelled` | 最終結果またはエラーを読んでください。これらのステータスは終了状態です。 |
-
-サーバーは、リクエストを開始した API キーと現在のアクセス権限を再確認します。レスポンス ID だけでは、そのレスポンスを読み取ったり再開したりする権限は付与されません。
-
-以前にサポートされている会話を続けるには、元の入力を再送信する代わりに、返された ID を `previous_response_id` として渡します。
-
-### ストレージと復旧 [#storage-and-recovery]
-
-バックグラウンドのレスポンスは、プロバイダーの処理が完了し、会話履歴がそのレスポンスとともに保存された後に、最終ステータスを報告します。ストレージが一時的に利用できない場合、結果は保留状態のまま残され、プロバイダーを再度実行することなく、後から復旧できます。
-
-ローリングアップグレードまたはロールバックの実行中は、保留中の結果を完了させるために、互換性のあるワーカーを利用可能な状態に保ってください。
-
-通常の同期リクエストとストリーミングリクエストでは、保存の契約が異なります。オプションの保存に失敗しても、`store: false` の場合は生成された回答が成功として返されることがあります。取得や継続処理に依存する前に、返された値を確認してください。
-
-## 必須アクションのレビュー [#review-a-required-action]
-
-公開レスポンスには、次の内容を含めることができます。
-
-```json
-{
-  "status": "in_progress",
-  "required_action": {
-    "type": "librechat_review",
-    "kind": "tool_approval",
-    "action_id": "ACTION_ID",
-    "expires_at": 1800000000,
-    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
-  }
-}
-```
-
-`in_progress` のレスポンスは、モデルの実行中ではなく、あなたの対応を待っている状態の場合があります。次に必要な操作は `required_action` を確認してください:
-
-- `kind` は `tool_approval`、`question`、`oauth` のいずれかです。
-- `expires_at` は有効期限を表す Unix 秒のタイムスタンプです。アクションが存在し、かつ期限切れでない間のみ有効になります。
-- 認証済みのレビューフローを通じて、非公開の承認の詳細とプロバイダーの OAuth URL を確認できます。この公開レスポンスには含まれていません。
-
-`review_url` をブラウザで開き、正しいテナントでレスポンスの所有者としてサインインしてください。そこから、保留中のツール呼び出しを確認したり、質問に回答したり、MCP OAuth のサインインを続行したりできます。
-
-同じエージェントへのアクセス権を持っているだけでは、他者のリクエストを承認するには不十分です。
-
-ブラウザのライフサイクルでは、Agent APIキーや管理トークンではなく、セッション認証を使用します:
-
-| メソッド | ルート | 目的 |
-| --- | --- | --- |
-| `GET` | `/api/agents/responses/{id}/review` | 所有者のみが閲覧できるレビュー表示を読み取る |
-| `POST` | `/api/agents/responses/{id}/review` | 現在のアクションの決定を送信する |
-| `POST` | `/api/agents/responses/{id}/cancel` | 所有するレスポンスに対して停止を要求する |
-
-決定の送信には、現在の`actionId`と、そのアクションに必要なフィールドを含める必要があります。
-
-- **質問:** `answer` を使用するか、提示された質問の識別子をキーとする `answers` を使用します。
-- **ツールの承認:** 正確な `tool_call_id` と許可された `decision`（`approve`、`reject`、`edit`、`respond` のいずれか）を指定して `decisions` を使用します。必要に応じて、編集した引数や応答テキストを含めます。
-
-提供されたレビューUIを使用して、利用可能な選択肢とスコープを確認してください。API スキーマに記載されている値があっても、利用できない承認スコープを使用する権限が与えられるわけではありません。
-
-決定が承認されると、APIはHTTP `202` を返し、`responseId`、`actionId`、`intentId`、および `status`(`queued` または `settled`)を含みます。その後に何が起きたかは、レビューページまたはレスポンスを再度確認してください。承認されたことは、実行が完了したことを意味しません。
-
-送信結果が不確実な場合は、別の意図で再送信したり、競合後に古いアクションを再利用したりしないでください。再開する前に、サーバーは保存された実行コンテキストとあわせて、エージェント、モデル、ツール、プロジェクト、ファイルへのアクセス権を再確認します。
-
-## OAuth 復旧の制限 [#oauth-recovery-limits]
-
-プロバイダーから提供されるフローを通じて、MCP OAuth サインインを完了してください。プロンプトは期限まで、その所有者のみが利用できます。承認の判断によって、プロバイダーの OAuth コールバックを置き換えることはできません。
-
-成功したサインインにより、そのリクエストのサインインハンドラーがまだ動作している間でも、待機中のリクエストを継続できます。
-
-### サインイン中にサーバーが再起動した場合 [#if-the-server-restarts-during-sign-in]
-
-サインインを待機中のリクエストは、プロンプトが画面に表示されたままでも、サーバーの再起動後に再開されない場合があります。OAuth サインインのハンドラーはメモリ上に保持されます。一方、永続的な質問およびツール承認のチェックポイントは、これとは別の仕組みで管理されています。
-
-v0.9.0-rc1 で Redis を使用していない場合、実行状態が見つからない、または現在の状態と一致しなくなった応答は `in_progress` のまま残り、`recovery: "execution_state_unavailable"` を含み、古いプロンプトは削除されます。
-
-v0.9.0-rc1 以降のリリースでは、実行中のサーバーがいなくなった場合、その状態は一時的なものです。Redis を使用していない場合、応答は約 2 分後に `failed` で終了します(停止が要求されていた場合は `cancelled` で終了します)。Redis を使用している場合、失われた応答は、そのジョブのリースが期限切れになった時点ですでに終了しています。
-
-その更新以前に書き込まれたレコード、または Redis なしでサーバーがまだ稼働している実行では、`in_progress` と `recovery: "execution_state_unavailable"` が表示される場合があります。作業が再実行されることはありません。
-
-サインインすると、元のリクエストを再開せずに認証情報が保存される場合があります。新しいリクエストを送信する前に、
-
-1. 最終的なステータスに達するまでポーリングを続けるか、外部ツールのアクションがすでに完了しているかどうかを確認してください。
-2. `recovery: "execution_state_unavailable"` を含むレスポンスが `in_progress` のまま変わらない場合(例: v0.9.0-rc1 または更新前のレコード)は、まず管理者に調整(reconcile)を依頼してください。
-3. 古い認証URLを再利用したり、サインインし直せばモデルが再起動したと思い込んだりしないでください。
-
-サインインの流れについては、[サーバーに接続する](/docs/user_guides/mcp#connect-a-server)を参照してください。
-
-## 停止と復旧 [#stop-and-recovery]
-
-APIキーを使用するクライアントは、`POST /api/agents/v1/responses/{id}/cancel` を呼び出して取り消しを要求できます。所有者は、レビューUIの **Stop** を使用できます。どちらの方法も同じ永続化されたレスポンスを対象とし、代替の実行を開始することはありません。
-
-Stop をリクエストした後も、レスポンスが `cancelled` などの最終ステータスを返すまで確認を続けてください。プロバイダーが停止し、チェックポイントがクリーンアップされ、最終ステータスが保存されるまでには時間がかかる場合があります。
-
-キャンセルされたレスポンスには、Stop の前に生成された出力が保持されます。キャンセルへの返信と `GET` の両方が、その出力を `output` で返し、途中で打ち切られた回答には `incomplete` が付きます。完了したツール呼び出しは、その結果とともに残ります。まだ実行中、または生成中だったツール呼び出しは除外されます。それらはなお効果を及ぼしている可能性があるためです。LibreChat v0.8.9 以前のバージョンでは、Stop が届いた時点で生成中だった出力は保持されないため、`output` は通常空になります。
-
-v0.9.0-rc1 以降のリリースでは、失敗したバックグラウンドレスポンスも、部分的な出力と会話のターンを同じ方法で保持します。何が保存されるか、およびモデルが回答を返さない場合については、[失敗した保存済みレスポンス](/docs/features/agents_api#failed-stored-responses)を参照してください。
-
-v0.9.0-rc1以降のリリースでは、バックグラウンドでの終了処理2種もより多くのコンテキストを保持するようになりました。レビューのために応答が一時停止した後にサーバープロセスが停止した場合、一時停止時点で保存された出力は失敗した応答とその会話に残ります。レビューの有効期限が切れた場合(`review_expired`)、その理由もチャットに記録されます。
-
-**サーバーが応答を実行中に停止、クラッシュ、または強制終了された場合:**
-
-- **v0.9.0-rc1 で Redis を使用しない場合:** バックグラウンドで実行中のレスポンスが `in_progress` のまま永久に残っていました。キャンセルを実行すると HTTP `200` が返されるものの、状態は変わらず、API キーの実行レコードも `running` のままでした。
-- **v0.9.0-rc1 以降のリリースで Redis を使用しない場合:** 実行中のサーバーが停止してから約2分後に、別のサーバーまたは再起動されたサーバーが、実行中のレスポンスを自動的に終了させます。それまでは、レスポンスの状態は引き続き `in_progress` と表示されます。
-- **最終ステータスとエラー:** 終了したレスポンスは `status: "failed"`、エラーコード `execution_failed`、メッセージ `"The server stopped before the Agent finished this request."` で完了します。呼び出し元がすでにキャンセルを要求していた場合、ステータスは `cancelled` になります。
-- **API キーの実行記録:** API キーの実行記録も終了し、理由は `run_process_lost` となります(レスポンスが `cancelled` として終了した場合は `cancelled`)。
-- 承認後に再開された実行も同じ方法で終了し、一時停止前に保存されたテキストを保持します。承認や質問の回答を待っている応答は終了されず、何も再実行されません。
-- **Redis使用時:** Redisのジョブのリース期限が切れると、失われたレスポンスはすでにこの方法で終了します。
-- **別個のAgent Hostを使用する場合:** v0.9.0-rc1以降のリリースでは、どの実行プロセスalso取得していないキューに入ったバックグラウンドレスポンスは、`endpoints.agents.host.startWithinMinutes`(デフォルトでは`60`分)まで待機し、待機中もキャンセルできます。待機時間が期限切れになると、`status: "failed"`とエラーコード`not_started_in_time`で終了します。詳細は[Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down)を参照してください。
-- **呼び出し側の対応:** ステータスが `in_progress` の間はポーリングを続けてください。ステータスが `failed` になってから新しいリクエストを送信し、その前に外部ツールの結果を確認してください。
-
-**管理者向け:**
-
-- v0.9.0-rc1以降のリリースでRedisを使用していない場合、データベースに2分以上接続できないサーバーでは、実行中のレスポンスが終了されます。
-- 以前のリリースで書き込まれたバックグラウンド応答の記録は、この変更を含むリリースへの更新後も、サーバープロセスの名前を持たないまま、そのまま残ります。
-
-完了したツールの操作は取り消されません。応答がキャンセルされた場合でも、作業を繰り返す前にその結果を確認してください。
-
-取り消されたソースキー、変更されたチャンネル/アカウントの紐付け、権限の欠如、古いチェックポイントID、変更された特権コードの対象は、いずれもフェイルクローズ(安全側に失敗)となります。一時的なストレージの障害により、最終状態の公開やクリーンアップが遅延する場合があります。ステータスを変更するために、実行証跡を強制削除したり、ツールを手動で再実行したりしないでください。
+import { BookOpen, Bot, SlidersHorizontal } from 'lucide-react'
+
+Background Agent Responses を使うと、アプリケーションは [Agents API](/docs/features/agents_api) を通じてエージェントのリクエストを開始し、返された応答 ID を保存して、後から進捗をポーリングできます。エージェントがツールの承認、質問への回答、または MCP へのサインインのために一時停止した場合、応答にはオーナー向けのブラウザレビューリンクが含まれます。
+
+## できることについて [#what-you-can-do-with-it]
+
+- **[非同期で送信してポーリングする](/docs/configuration/librechat_yaml/object_structure/agents#background-review-api):** `background: true`(`store: true` と、任意で `Idempotency-Key` を併せて)を送信し、HTTP `202` を受け取って、終了ステータス(`completed`、`failed`、`incomplete`、または `cancelled`)になるまでポーリングします。
+- **[ブラウザで保留中のアクションを確認する](/docs/user_guides/chatting#review-or-stop-a-background-agent-request):** レスポンスの所有者として `review_url` を開き、`expires_at` までにツール呼び出しの承認、却下、編集、応答、質問への回答、または MCP OAuth サインインの完了を行ってください。 <span id="review-a-required-action" className="scroll-m-28" />
+- **[会話を継続する](/docs/configuration/librechat_yaml/object_structure/agents#background-review-api):** 完了したレスポンスの ID を `previous_response_id` として渡すことで、入力を再送信せずに済みます。
+- **[きれいに停止して復旧する](/docs/configuration/librechat_yaml/object_structure/agents#background-stop-and-recovery):** APIでキャンセルするか、レビューUIで**Stop**を押すと、部分的な出力と完了済みのツール呼び出しを保持したまま停止できます(v0.8.9以降、およびv0.9.0-rc1以降のリリースでは失敗した実行にも対応)。 <span id="stop-and-recovery" className="scroll-m-28" />
+
+## 知っておくと良いこと [#good-to-know]
+
+バックグラウンド送信には、**エージェント API キー**(OIDC や管理用マシントークンではありません)、保存されたレスポンス、およびストリーミングなしのリクエストが必要です。同じエージェントへのアクセス権があっても、他のユーザーがあなたのリクエストを承認することはできません。また、完了した外部ツールのアクションは、停止しても取り消すことはできません。
+
+MongoDB のトランザクションを使用せず、スタンドアロン構成およびレプリカセットの両方で動作します。v0.9.0-rc1 以降のリリースでは、サーバーが停止したバックグラウンドレスポンスは自動的に `failed` として終了します(停止が要求されていた場合は `cancelled`)。これは、Redis を使用しない場合は約 2 分後、Redis を使用する場合はジョブのリース期限切れ時に行われます。OAuth サインインハンドラーはメモリ内に保持されるため、再起動後に再開されない場合があります。
+
+## 必要なもの [#what-it-needs]
+
+**デフォルトでは無効です。** 管理者は、[`endpoints.agents.remoteApi.background.enabled`](/docs/configuration/librechat_yaml/object_structure/agents#remoteapibackground) を有効にし、`DOMAIN_CLIENT` を信頼できる公開レビュー URL のオリジンに設定し、[Remote Agents の権限](/docs/features/agents_api#setup) を構成し、バックグラウンドでの一時停止を使用する場合は、永続的な MongoDB チェックポイント(`checkpointer` と `toolApproval` または Ask user)を構成する必要があります。
+
+## 次のステップ [#next-steps]
+
+<Cards num={3}>
+  <Card
+    title="リクエストの確認または停止"
+    href="/docs/user_guides/chatting#review-or-stop-a-background-agent-request"
+    icon={<BookOpen />}
+    arrow
+  >
+    オーナーのブラウザレビュー、MCPサインインの制限、停止
+  </Card>
+  <Card
+    title="remoteApi.background 設定"
+    href="/docs/configuration/librechat_yaml/object_structure/agents#remoteapibackground"
+    icon={<SlidersHorizontal />}
+    arrow
+  >
+    タイムアウト、APIルート、OAuthの制限、およびクラッシュからの復旧
+  </Card>
+  <Card title="Agents API" href="/docs/features/agents_api" icon={<Bot />} arrow>
+    API キー、同期レスポンス、イベントトリガー
+  </Card>
+</Cards>

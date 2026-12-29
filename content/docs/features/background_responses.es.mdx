@@ -6,198 +6,47 @@ description: >-
 icon: Workflow
 ---
 
-Usa las respuestas en segundo plano cuando tu aplicación necesite iniciar una solicitud de agente y consultar su progreso más tarde. Envía la solicitud, guarda el ID de respuesta devuelto y usa ese ID para comprobar si hay actualizaciones a través de la [API de Agents](/docs/features/agents_api) existente.
-
-Si el agente necesita una aprobación, una respuesta o un inicio de sesión, la respuesta incluye un enlace de revisión para el propietario.
-
-<Callout type="info" title="Función opcional">
-La ejecución en segundo plano está deshabilitada de forma predeterminada. Utiliza una versión de LibreChat que admita respuestas en segundo plano antes de habilitarla.
-</Callout>
-
-## Habilitar la ejecución en segundo plano [#enable-background-execution]
-
-Combina este bloque con tu configuración existente:
-
-```yaml filename="endpoints / agents"
-endpoints:
-  agents:
-    remoteApi:
-      background:
-        enabled: true
-        acknowledgementTimeoutMs: 10000
-        stoppedOutputTimeoutMs: 2000
-```
-
-`enabled` tiene como valor predeterminado `false`. Los permisos existentes de Agentes remotos, el acceso a los Agentes, la aceptación de los términos, las comprobaciones de contenido y las políticas de proveedores y herramientas siguen aplicándose.
-
-Una solicitud en segundo plano comienza un poco más tarde que una solicitud ordinaria, porque pasa por una cola almacenada.
-
-`acknowledgementTimeoutMs` controla cuánto tiempo espera la API a que el worker confirme la solicitud. Su valor predeterminado es `10000` milisegundos y acepta números enteros desde `100` hasta `60000`. No limita el tiempo total de ejecución del agente.
-
-`stoppedOutputTimeoutMs` controla cuánto tiempo puede esperar la detención de una respuesta mientras se guarda el resultado producido hasta ese momento. Su valor predeterminado es `2000` milisegundos y acepta números enteros desde `100` hasta `30000`. Si el guardado falla o tarda más de lo permitido, la respuesta se cancela sin resultado.
-
-Esta configuración está disponible desde v0.9.0-rc1. En versiones posteriores a v0.9.0-rc1, también limita el tiempo que espera el guardado de un turno en segundo plano fallido.
-
-Las ejecuciones de Responses en segundo plano almacenadas funcionan tanto en MongoDB independiente como en conjuntos de réplicas; no necesitan transacciones de MongoDB. Consulta el [requisito de base de datos](/docs/features/agent_channels/deployment#database-requirement) para conocer las bases de datos que han sido validadas.
-
-La envío en segundo plano requiere una **clave de API de agente**, incluso cuando la inferencia ordinaria también acepta OIDC. Un token de máquina de la API de gestión no es una credencial de ejecución. Configure los [permisos de agentes remotos](/docs/features/agents_api#setup) por separado.
-
-Si tu agente necesita aprobación de herramientas o pausas de Ask user, configura el almacenamiento de checkpoints duradero en MongoDB mediante las opciones existentes [`toolApproval`](/docs/configuration/librechat_yaml/object_structure/agents#toolapproval), Ask user y [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer).
-
-Un checkpointer en memoria no puede proporcionar una reanudación duradera para estas pausas en segundo plano. Habilitar la ejecución en segundo plano no habilita la aprobación automáticamente ni omite una regla de denegación. Las solicitudes sin una pausa humana mantienen su ruta de ejecución normal.
-
-Configura `DOMAIN_CLIENT` con la URL pública de confianza en el navegador para que los enlaces de revisión generados apunten a tu despliegue. No construyas los destinos de revisión a partir de los encabezados Host entrantes.
-
-## Enviar y consultar [#submit-and-poll]
-
-Siga la misma respuesta desde el envío hasta su finalización:
-
-1. Enviar una solicitud en segundo plano.
-2. Guarde el ID de respuesta devuelto por la API.
-3. Usa ese ID para comprobar el progreso y gestionar cualquier acción requerida.
-
-### Enviar una solicitud [#send-a-request]
-
-```bash
-curl https://chat.example.com/api/agents/v1/responses \
-  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: report-request-001' \
-  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
-```
-
-La API devuelve HTTP `202` con un objeto de respuesta cuando acepta la solicitud en segundo plano. Guarde su ID para el siguiente paso.
-
-Las solicitudes con `background: true` requieren almacenamiento: omite `store` o establécelo en `true`. Estas solicitudes rechazan `store: false` y `stream: true`. Para usar respuestas síncronas o en streaming habituales, omite `background` o establécelo en `false`.
-
-Si la conexión se interrumpe antes de recibir una respuesta, vuelve a enviar la misma solicitud con la misma `Idempotency-Key`. Elige una nueva clave para trabajo nuevo.
-
-La clave es opcional, pero si se omite, cada envío se convierte en una nueva solicitud. Un reintento tras un resultado de red incierto puede entonces iniciar trabajo duplicado. Cuando se proporciona, la clave no debe estar en blanco y debe tener como máximo 256 caracteres.
-
-### Verificar el progreso [#check-progress]
-
-```bash
-curl https://chat.example.com/api/agents/v1/responses/RESPONSE_ID \
-  -H 'Authorization: Bearer YOUR_AGENT_API_KEY'
-```
-
-Siga verificando el mismo ID de respuesta hasta que alcance un estado final:
-
-| Estado | Qué hacer |
-| --- | --- |
-| `queued`, `in_progress` | Sigue comprobando. Si `required_action` está presente, [revísalo](#review-a-required-action). |
-| `completed`, `failed`, `incomplete`, `cancelled` | Lee el resultado final o el error. Estos estados son terminales. |
-
-El servidor vuelve a verificar la clave de API que inició la solicitud y los permisos de acceso vigentes. Un ID de respuesta por sí solo no concede acceso para leerla o reanudarla.
-
-Para continuar una conversación compatible, pasa el ID devuelto como `previous_response_id` en lugar de volver a enviar la entrada original.
-
-### Almacenamiento y recuperación [#storage-and-recovery]
-
-Una respuesta en segundo plano informa un estado final después de que el proveedor ha terminado y el historial de la conversación se ha guardado junto con la respuesta. Si el almacenamiento no está disponible temporalmente, el resultado permanece pendiente para su recuperación sin volver a ejecutar el proveedor.
-
-Durante una actualización o reversión progresiva (rolling upgrade o rollback), mantenga disponible un worker compatible para completar los resultados pendientes.
-
-Las solicitudes síncronas y de streaming ordinarias tienen un contrato de almacenamiento diferente: si el guardado opcional falla, la respuesta generada aún puede completarse correctamente con `store: false`. Verifica ese valor devuelto antes de depender de la recuperación o de la continuación.
-
-## Revisar una acción requerida [#review-a-required-action]
-
-A public response can include:
-
-```json
-{
-  "status": "in_progress",
-  "required_action": {
-    "type": "librechat_review",
-    "kind": "tool_approval",
-    "action_id": "ACTION_ID",
-    "expires_at": 1800000000,
-    "review_url": "https://chat.example.com/responses/RESPONSE_ID/review"
-  }
-}
-```
-
-Una respuesta con estado `in_progress` puede estar esperando tu acción, en lugar de estar ejecutando el modelo. Revisa `required_action` para conocer el siguiente paso:
-
-- `kind` es `tool_approval`, `question` u `oauth`.
-- `expires_at` es la hora de vencimiento, expresada en segundos Unix. Actúa solo mientras la acción siga presente y no haya vencido.
-- Los detalles de aprobación privados y las URLs de OAuth de los proveedores están disponibles a través del flujo de revisión autenticado, en lugar de esta respuesta pública.
-
-Abre `review_url` en un navegador e inicia sesión como propietario de la respuesta en el inquilino correcto. Desde ahí, puedes inspeccionar la llamada a herramienta pendiente, responder a una pregunta o continuar con el inicio de sesión OAuth de MCP.
-
-El acceso al mismo agente no basta para aprobar la solicitud de otra persona.
-
-El ciclo de vida del navegador utiliza autenticación de sesión, no una clave de API de Agente ni un token de gestión:
-
-| Método | Ruta | Propósito |
-| --- | --- | --- |
-| `GET` | `/api/agents/responses/{id}/review` | Leer la vista de revisión, solo para el propietario |
-| `POST` | `/api/agents/responses/{id}/review` | Enviar la decisión de acción actual |
-| `POST` | `/api/agents/responses/{id}/cancel` | Solicitar la detención de una respuesta propia |
-
-Las presentaciones de decisiones deben incluir el `actionId` actual y los campos correspondientes a esa acción:
-
-- **Preguntas:** use `answer`, o `answers` indexado por las identidades de las preguntas presentadas.
-- **Aprobaciones de herramientas:** usa `decisions` con el `tool_call_id` exacto y una `decision` permitida (`approve`, `reject`, `edit` o `respond`). Incluye los argumentos editados o el texto de respuesta cuando sea necesario.
-
-Use la interfaz de revisión proporcionada para ver qué opciones y ámbitos están disponibles. Un valor que aparece en el esquema de la API no concede permiso para usar un ámbito de aprobación no disponible.
-
-Después de que una decisión es aceptada, la API devuelve HTTP `202` con `responseId`, `actionId`, `intentId` y `status` (`queued` o `settled`). Revisa la página de revisión o vuelve a consultar la respuesta para ver qué sucedió después; la aceptación no significa que la ejecución haya terminado.
-
-Si el resultado del envío es incierto, no lo reenvíes con una intención distinta ni reutilices una acción obsoleta después de un conflicto. Antes de reanudar, el servidor vuelve a comprobar el acceso al agente, al modelo, a las herramientas, al proyecto y a los archivos, junto con el contexto de ejecución guardado.
-
-## Límites de recuperación de OAuth [#oauth-recovery-limits]
-
-Completa el inicio de sesión OAuth de MCP a través del flujo del proveedor proporcionado. El prompt permanece disponible únicamente para su propietario hasta su fecha límite. Una decisión de aprobación no puede reemplazar el callback OAuth del proveedor.
-
-Un inicio de sesión exitoso puede continuar la solicitud en espera mientras el controlador de inicio de sesión de esa solicitud sigue activo.
-
-### Si el servidor se reinicia durante el inicio de sesión [#if-the-server-restarts-during-sign-in]
-
-Una solicitud que espera el inicio de sesión puede no reanudarse después de reiniciar el servidor, incluso si su mensaje sigue visible. Los manejadores de inicio de sesión OAuth se mantienen en memoria; los puntos de control duraderos de preguntas y aprobaciones de herramientas utilizan un mecanismo diferente.
-
-En v0.9.0-rc1 sin Redis, una respuesta cuyo estado de ejecución no está disponible o ya no coincide permanece en `in_progress`, incluye `recovery: "execution_state_unavailable"` y elimina los prompts obsoletos.
-
-En las versiones posteriores a v0.9.0-rc1, ese estado es temporal cuando el servidor en ejecución ya no está disponible. Sin Redis, la respuesta termina unos dos minutos después con el estado `failed` (o `cancelled` si se solicitó Stop). Con Redis, las respuestas perdidas ya terminan una vez que caduca su concesión de trabajo (job lease).
-
-Los registros escritos antes de esa actualización, o las ejecuciones cuyo servidor sigue activo sin Redis, pueden seguir mostrando `in_progress` con `recovery: "execution_state_unavailable"`. El trabajo nunca se vuelve a ejecutar.
-
-Iniciar sesión puede guardar tus credenciales sin reanudar la solicitud original. Antes de enviar una nueva solicitud:
-
-1. Siga consultando hasta que la respuesta alcance un estado final, o verifique si las acciones de las herramientas externas ya finalizaron.
-2. Si la respuesta permanece en `in_progress` con `recovery: "execution_state_unavailable"` (por ejemplo, en v0.9.0-rc1 o en un registro anterior a la actualización), pida a un administrador que la concilie primero.
-3. Evite reutilizar una URL de autorización antigua o asumir que el inicio de sesión reinició el modelo.
-
-Consulte [Conectar un servidor](/docs/user_guides/mcp#connect-a-server) para ver el flujo de inicio de sesión.
-
-## Parada y recuperación [#stop-and-recovery]
-
-Los clientes con clave de API pueden solicitar la cancelación mediante `POST /api/agents/v1/responses/{id}/cancel`. Los propietarios pueden usar **Stop** en la interfaz de revisión. Ambas vías operan sobre la misma respuesta duradera; ninguna inicia una ejecución de reemplazo.
-
-Después de solicitar la detención, sigue comprobando hasta que la respuesta indique `cancelled` u otro estado final. Puede tardar un tiempo hasta que el proveedor se detenga, se limpien los puntos de control y se guarde el estado final.
-
-Una respuesta cancelada conserva la salida producida antes del Stop. Tanto la respuesta de cancelación como `GET` la devuelven en `output`, y una respuesta cortada a mitad se marca como `incomplete`. Las llamadas a herramientas terminadas conservan sus resultados. Una llamada a herramienta que seguía en ejecución, o que aún se estaba escribiendo, se omite; es posible que aun así haya tenido algún efecto. LibreChat v0.8.9 y anteriores no conservan la salida que se estaba generando cuando llegó el Stop, por lo que `output` suele estar vacío.
-
-En las versiones posteriores a v0.9.0-rc1, una respuesta en segundo plano que falla conserva su salida parcial y su turno de conversación de la misma manera. Consulta [Respuestas almacenadas fallidas](/docs/features/agents_api#failed-stored-responses) para ver qué se guarda y cuándo un modelo no da respuesta.
-
-Dos finales en segundo plano también conservan más contexto en las versiones posteriores a v0.9.0-rc1. Si el proceso del servidor se detiene después de que una respuesta quedó en pausa para revisión, el resultado guardado en el momento de la pausa permanece en la respuesta fallida y en su conversación. Cuando una revisión caduca (`review_expired`), el motivo también se registra en el chat.
-
-**Si el servidor que ejecuta una respuesta se detiene, falla o es finalizado:**
-
-- **En v0.9.0-rc1 sin Redis:** Una respuesta en segundo plano que se estaba ejecutando permanecía en `in_progress` indefinidamente. Cancelar devolvía HTTP `200` sin cambiarla, y el registro de ejecución de la clave de API seguía en `running`.
-- **En versiones posteriores a v0.9.0-rc1 sin Redis:** Unos dos minutos después de que el servidor en ejecución deja de estar disponible, otro servidor o un servidor reiniciado finaliza automáticamente sus respuestas en curso. Hasta entonces, la respuesta sigue mostrando `in_progress`.
-- **Estado final y error:** Las respuestas finalizadas terminan con `status: "failed"`, código de error `execution_failed` y el mensaje `"The server stopped before the Agent finished this request."` Si el cliente ya solicitó la cancelación, el estado pasa a ser `cancelled`.
-- **Registro de ejecución de la clave de API:** El registro de ejecución de la clave de API también finaliza, con el motivo `run_process_lost` (o `cancelled` cuando la respuesta terminó como `cancelled`).
-- **Ejecuciones pausadas y reanudadas:** Una ejecución que se reanudó tras una aprobación se finaliza de la misma manera y conserva el texto guardado antes de la pausa. Una respuesta que sigue esperando una aprobación o una pregunta no se finaliza, y nada se vuelve a ejecutar.
-- **Con Redis:** Las respuestas perdidas ya terminan de esta forma una vez que vence su concesión de trabajo en Redis.
-- **Con un Agent Host separado:** En las versiones posteriores a v0.9.0-rc1, una respuesta en segundo plano en cola que aún no ha sido tomada por ningún proceso de ejecución espera hasta `endpoints.agents.host.startWithinMinutes` (`60` minutos por defecto) y puede seguir cancelándose mientras espera. Si la ventana expira, termina con `status: "failed"` y el código de error `not_started_in_time`. Consulta [Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down).
-- **Qué deben hacer quienes realizan la llamada:** Siga consultando mientras el estado sea `in_progress`. Envíe una nueva solicitud solo después de que alcance `failed`, y revise primero los resultados de las herramientas externas.
-
-**Para administradores:**
-
-- En las versiones posteriores a v0.9.0-rc1 sin Redis, un servidor que no puede acceder a la base de datos durante más de dos minutos finaliza sus respuestas en curso.
-- Los registros de respuestas en segundo plano escritos antes de actualizar a una versión que incluya este cambio no tienen ningún proceso de servidor asociado y se mantienen tal como están.
-
-Las acciones de herramientas completadas no se deshacen. Revisa sus resultados antes de repetir el trabajo, incluso si la respuesta fue cancelada.
-
-Las claves de origen revocadas, los cambios en los enlaces de canal o cuenta, la ausencia de autoridad, las identidades de punto de control obsoletas y los cambios en los destinos de código privilegiado fallan en modo seguro (fail closed). Las interrupciones temporales del almacenamiento pueden retrasar la publicación terminal y la limpieza; no elimine a la fuerza las pruebas de ejecución ni repita manualmente las herramientas para forzar el cambio de estado.
+import { BookOpen, Bot, SlidersHorizontal } from 'lucide-react'
+
+Las Respuestas de Agentes en Segundo Plano permiten que una aplicación inicie una solicitud de agente a través de la [API de Agentes](/docs/features/agents_api), guarde el ID de respuesta devuelto y consulte el progreso más adelante. Si el agente se pausa para una aprobación de herramienta, una pregunta o un inicio de sesión de MCP, la respuesta devuelve un enlace de revisión en el navegador para el propietario.
+
+## Qué puedes hacer con ello [#what-you-can-do-with-it]
+
+- **[Enviar y consultar de forma asíncrona](/docs/configuration/librechat_yaml/object_structure/agents#background-review-api):** Envía `background: true` (con `store: true` y un `Idempotency-Key` opcional), recibe HTTP `202` y consulta hasta alcanzar un estado final (`completed`, `failed`, `incomplete` o `cancelled`).
+- **[Revisar las acciones pendientes en el navegador](/docs/user_guides/chatting#review-or-stop-a-background-agent-request):** Abra `review_url` como propietario de la respuesta para aprobar, rechazar, editar o responder a las llamadas a herramientas, responder preguntas o completar el inicio de sesión OAuth de MCP antes de `expires_at`. <span id="review-a-required-action" className="scroll-m-28" />
+- **[Continuar conversaciones](/docs/configuration/librechat_yaml/object_structure/agents#background-review-api):** Pasa un ID de respuesta completada como `previous_response_id` en lugar de volver a enviar la entrada.
+- **[Detener y recuperar correctamente](/docs/configuration/librechat_yaml/object_structure/agents#background-stop-and-recovery):** Cancela mediante la API o con **Detener** en la interfaz de revisión, conservando la salida parcial y las llamadas a herramientas finalizadas (después de v0.8.9, y en ejecuciones fallidas en versiones posteriores a v0.9.0-rc1). <span id="stop-and-recovery" className="scroll-m-28" />
+
+## Es bueno saberlo [#good-to-know]
+
+La envío en segundo plano requiere una **clave de API del agente** (no OIDC ni un token de máquina de administración), respuestas almacenadas y solicitudes sin streaming. El acceso al mismo agente no permite que otro usuario apruebe tu solicitud, y las acciones de herramientas externas completadas no pueden deshacerse al pulsar Detener.
+
+Funciona con MongoDB independiente y con conjuntos de réplicas sin transacciones de MongoDB. En las versiones posteriores a v0.9.0-rc1, las respuestas en segundo plano que se están ejecutando cuando el servidor se detiene terminan automáticamente como `failed` (o como `cancelled` si se solicitó detenerlas), aproximadamente dos minutos después sin Redis, o al expirar el arrendamiento del trabajo con Redis. Los manejadores de inicio de sesión OAuth permanecen en memoria y pueden no reanudarse tras los reinicios.
+
+## Qué necesita [#what-it-needs]
+
+**Desactivado por defecto.** Los administradores pueden habilitar [`endpoints.agents.remoteApi.background.enabled`](/docs/configuration/librechat_yaml/object_structure/agents#remoteapibackground), establecer `DOMAIN_CLIENT` en el origen de URL público de revisión de confianza, configurar los [permisos de Remote Agents](/docs/features/agents_api#setup) y configurar puntos de control de MongoDB duraderos (`checkpointer` más `toolApproval` o Ask user) cuando se utilicen pausas en segundo plano.
+
+## Próximos pasos [#next-steps]
+
+<Cards num={3}>
+  <Card
+    title="Revisar o detener una solicitud"
+    href="/docs/user_guides/chatting#review-or-stop-a-background-agent-request"
+    icon={<BookOpen />}
+    arrow
+  >
+    Revisión del navegador del propietario, límites de inicio de sesión de MCP y Stop
+  </Card>
+  <Card
+    title="remoteApi.background config"
+    href="/docs/configuration/librechat_yaml/object_structure/agents#remoteapibackground"
+    icon={<SlidersHorizontal />}
+    arrow
+  >
+    Tiempos de espera, rutas de API, límites de OAuth y recuperación ante fallos
+  </Card>
+  <Card title="Agents API" href="/docs/features/agents_api" icon={<Bot />} arrow>
+    Claves de API, Respuestas síncronas y disparadores de eventos
+  </Card>
+</Cards>
