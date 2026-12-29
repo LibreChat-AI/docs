@@ -3346,16 +3346,86 @@ Configures Remote Agent API authentication, MCP failure handling, run records, b
 
 Enables the opt-in [background Responses lifecycle](/docs/features/background_responses). Does not enable Remote Agents permissions or human approval by itself.
 
+```yaml filename="endpoints / agents"
+endpoints:
+  agents:
+    remoteApi:
+      background:
+        enabled: true
+        acknowledgementTimeoutMs: 10000
+        stoppedOutputTimeoutMs: 2000
+```
+
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | Boolean | `false` | Accept durable background Responses requests |
-| `acknowledgementTimeoutMs` | Integer | `10000` | Worker admission acknowledgement timeout, `100` to `60000` ms (not the model run timeout) |
-| `stoppedOutputTimeoutMs` | Integer | `2000` | Available after v0.8.9. Wait while stopping a response saves output so far (`100` to `30000` ms); past it, cancels with empty output |
+| `acknowledgementTimeoutMs` | Integer | `10000` | Worker admission acknowledgement timeout, `100` to `60000` ms (not the agent's total execution time) |
+| `stoppedOutputTimeoutMs` | Integer | `2000` | Available from v0.9.0-rc1. Wait while stopping a response saves output so far (`100` to `30000` ms); if saving fails or takes longer, cancels with empty output. In releases after v0.9.0-rc1, also limits how long saving a failed background turn waits |
 
-- Requires an Agent API key, stored responses, and non-streaming submission.
-- Human-action resume requires durable MongoDB checkpoints and the matching approval or question policy.
-- Set `DOMAIN_CLIENT` to the trusted public owner-review URL origin.
-- In releases after v0.9.0-rc1, a running background response whose server stops ends automatically (about two minutes later without Redis; on lease expiry with Redis). See [Stop and recovery](/docs/features/background_responses#stop-and-recovery).
+- **Credentials and permissions:** Requires an **Agent API key**, including when ordinary inference accepts OIDC (a management API machine token is not an execution credential). Existing Remote Agents permissions, Agent access, terms acceptance, content checks, and provider/tool policies still apply; configure [Remote Agents permissions](/docs/features/agents_api#setup) separately.
+- **Database support:** Stored background Responses run on standalone MongoDB and replica sets without MongoDB transactions (see [database requirement](/docs/features/agent_channels/deployment#database-requirement)).
+- **Checkpoints for human pauses:** Tool approval and Ask user pauses require durable MongoDB checkpoint storage through [`toolApproval`](#toolapproval), Ask user, and [`checkpointer`](#checkpointer); an in-memory checkpointer cannot resume across pauses. Enabling background execution does not enable approval automatically or bypass a deny rule; runs without a human pause follow the normal path.
+- **Review links (`DOMAIN_CLIENT`):** Set `DOMAIN_CLIENT` to the trusted public browser URL so generated review links point to your deployment rather than incoming Host headers.
+- **Queue latency:** A background request starts a little later than an ordinary one because it goes through a stored queue.
+
+#### Submit, poll, and review API [#background-review-api]
+
+Submit background requests with `POST /api/agents/v1/responses`:
+
+```bash
+curl https://chat.example.com/api/agents/v1/responses \
+  -H 'Authorization: Bearer YOUR_AGENT_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-request-001' \
+  -d '{"model":"AGENT_ID","input":"Summarize the latest report.","background":true,"store":true}'
+```
+
+- **Request fields:** Set `background: true` and omit `store` or set `store: true`; requests with `store: false` or `stream: true` are rejected. To use ordinary synchronous or streaming Responses, omit `background` or set it to `false`. Accepted requests return HTTP `202` with a response object and ID.
+- **Idempotency key:** `Idempotency-Key` is optional (nonblank, at most 256 characters). Reuse the same key when retrying after a dropped connection to avoid duplicate work, and choose a new key for new work.
+- **Polling:** Poll `GET /api/agents/v1/responses/RESPONSE_ID` with the same Agent API key until it reaches a terminal status. The server rechecks the starting key and current permissions; a response ID alone never grants access.
+
+| Status | Meaning |
+| --- | --- |
+| `queued`, `in_progress` | Keep polling. If `required_action` is present, direct the owner to `review_url`. |
+| `completed`, `failed`, `incomplete`, `cancelled` | Terminal status; read the final result or error. |
+
+- **Conversation continuation:** Pass the returned ID as `previous_response_id` instead of resending the original input to continue a supported conversation.
+- **Durable final status:** A background response reports a final status only after the provider finishes and conversation history is saved. Temporary storage outages keep the result pending without running the provider again; keep a compatible worker available during rolling upgrades or rollbacks.
+- **Synchronous storage contrast:** Ordinary synchronous and streaming requests can still succeed with `store: false` if optional saving fails; check that returned value before relying on retrieval or continuation.
+- **Public `required_action` payload:** An `in_progress` response waiting on its owner includes `required_action` with `type: "librechat_review"`, `kind` (`tool_approval`, `question`, or `oauth`), `action_id`, `expires_at` (Unix seconds), and `review_url` (`https://<DOMAIN_CLIENT>/responses/<RESPONSE_ID>/review`). Private approval details and provider OAuth URLs appear only in the authenticated owner review flow.
+- **Browser review routes:** Session-authenticated only (not an Agent API key or management token), restricted to the response owner in the matching tenant:
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/agents/responses/{id}/review` | Read the owner-only review view |
+| `POST` | `/api/agents/responses/{id}/review` | Submit the current action decision |
+| `POST` | `/api/agents/responses/{id}/cancel` | Request Stop for an owned response |
+
+- **Decision body:** Include the current `actionId` plus the fields for that action. For questions, send `answer`, or `answers` keyed by the presented question identities. For tool approvals, send `decisions` with the exact `tool_call_id` and an allowed `decision` (`approve`, `reject`, `edit`, or `respond`), including edited arguments or response text when needed.
+- **Decision acceptance:** Accepted decisions return HTTP `202` with `responseId`, `actionId`, `intentId`, and `status` (`queued` or `settled`). A schema value never grants an unavailable approval scope, and before resuming the server rechecks access to the agent, model, tools, project, files, and saved execution context.
+
+#### OAuth recovery limits
+
+MCP OAuth sign-in handlers live in memory (unlike durable question and tool-approval checkpoints), so an approval decision cannot replace the OAuth callback and a server restart during sign-in may prevent the original request from resuming even when its prompt stays visible:
+
+- **In v0.9.0-rc1 without Redis:** A response whose execution state is missing or no longer matches stays `in_progress` with `recovery: "execution_state_unavailable"` and removes stale prompts.
+- **In releases after v0.9.0-rc1:** When the running server is gone, that state is temporary; without Redis the response ends about two minutes later as `failed` (or `cancelled` if Stop was requested), and with Redis lost responses end on job lease expiry.
+- **Pre-update or live-server records:** Records written before that update, or runs whose server is still alive without Redis, can still show `in_progress` with `recovery: "execution_state_unavailable"`. Work is never replayed; reconcile stuck pre-update records before retrying. See [Connect a server](/docs/user_guides/mcp#connect-a-server).
+
+#### Stop and recovery [#background-stop-and-recovery]
+
+API-key clients request cancellation with `POST /api/agents/v1/responses/{id}/cancel`, and owners can use **Stop** in the review UI; both act on the same durable response without starting a replacement run.
+
+- **Output kept on Stop:** A cancelled response keeps output produced before Stop (`GET` and the cancel reply return it in `output`, marking cut-off answers `incomplete` and keeping finished tool calls). A tool call still running or still being written is left out, though it may still have had an effect. LibreChat v0.8.9 and earlier returned empty `output`.
+- **Output kept on failure and expiry:** In releases after v0.9.0-rc1, failed background responses keep partial output and the conversation turn the same way (see [Failed stored responses](/docs/features/agents_api#failed-stored-responses)). Server stops after a review pause keep the output saved at the pause, and expired reviews record `review_expired` in the chat.
+- **Server stop in v0.9.0-rc1 without Redis:** A running background response stayed `in_progress` forever; cancel returned HTTP `200` without changing it, and the API key's run record stayed `running`.
+- **Server stop in releases after v0.9.0-rc1 without Redis:** About two minutes after the running server stops (or loses database access), another or restarted server ends its running responses as `failed` (`execution_failed`, `"The server stopped before the Agent finished this request."`, API key run reason `run_process_lost`), or `cancelled` if Stop was requested.
+- **Resumed and waiting runs:** A run resumed after an approval ends the same way and keeps text saved before the pause. A response still waiting for an approval or a question is not ended, and nothing is run again.
+- **Older records:** Background response records written before updating to a release with this change name no server process and stay as they are.
+- **What callers should do:** Keep polling while `status` is `in_progress`. Send a new request only after it reaches `failed`, and check external tool results first.
+- **With Redis:** Lost responses end the same way once their Redis job lease expires.
+- **With a separate Agent Host:** In releases after v0.9.0-rc1, a queued background response not yet picked up by a run process waits up to `endpoints.agents.host.startWithinMinutes` (`60` minutes by default), can be cancelled while waiting, and ends with `status: "failed"` and `not_started_in_time` when the window expires. See [Agent Host](/docs/configuration/agent_host#what-users-see-when-the-agent-host-is-down).
+- **Fail-closed safety:** Revoked source keys, changed channel/account bindings, missing authority, stale checkpoint identities, and changed privileged code targets fail closed. Completed tool actions are not undone. Temporary storage outages can delay terminal publication and cleanup; do not force-delete execution proof or manually replay tools to change status.
 
 ### remoteApi.a2a
 
