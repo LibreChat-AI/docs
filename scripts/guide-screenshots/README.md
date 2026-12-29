@@ -18,6 +18,7 @@ pnpm guide-shots files
 pnpm guide-shots code-and-artifacts
 pnpm guide-shots agents
 pnpm guide-shots automations
+pnpm guide-shots azure-ai-search
 pnpm guide-shots banner
 pnpm guide-shots image-gen
 pnpm guide-shots adaptive-skills
