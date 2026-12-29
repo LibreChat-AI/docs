@@ -1,0 +1,267 @@
+---
+title: Automated Moderation
+seoTitle: LibreChat Rate Limit and Ban Settings
+icon: Shield
+description: Environment variables for LibreChat's rate limits, violation scores and bans, and for checking messages with OpenAI's text moderation endpoint.
+---
+
+LibreChat watches for rate-limit and access violations, records each one as a violation score against the user, and temporarily bans accounts and IP addresses whose score crosses the ban threshold. It is built to slow down individual bad actors rather than traffic floods; place a reverse proxy or DDoS protection such as Cloudflare in front of a public instance.
+
+These settings are environment variables in your `.env` file. Login and registration limits always apply, and [`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) also enables banning and the concurrent and per-IP message limits. Upload, speech, import, IPv6 range, email change, two-factor management, agent run, agent event, prompt resolution, and MCP app limits can also be set in [`rateLimits`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/config#ratelimits) in `librechat.yaml` (and their matching [environment variables](/v0.9.0/docs/configuration/dotenv#moderation)).
+
+## What counts as a violation
+
+Most violations come from rate limits; requests over a limit receive a "too many requests" error and add to the user's score:
+
+- **Sign-in and registration:** Per IP; repeated failed sign-ins show `"Too many attempts. Try again in a few minutes."`
+- **Messages:** Concurrent responses per user (`"Only one message can run at a time. Wait for the current response to finish."`, or `"Only <N> messages can run at once. Wait for the other responses to finish."` when `CONCURRENT_MESSAGE_MAX` is greater than `1`) and messages per minute per IP (and optionally per user).
+- **Account flows:** Password reset and email verification requests and link submissions, two-factor code attempts, and passkey enrollment.
+- **Data and media actions:** Conversation imports (100 per IP and 50 per user every 15 minutes), forks (30 per IP and 7 per user per minute), shared link views (per IP and per user), file uploads, text-to-speech, speech-to-text, and tool calls.
+- **Non-rate-limit violations:** Requests not coming from a browser, requests for a model an endpoint does not offer, and attempts to open a conversation the user does not own.
+
+Each violation type has its own score. Non-browser requests count heavily by default (`20`), while several types default to `0` in `.env.example` so requests over the limit are blocked without moving the user toward a ban.
+
+## Bans
+
+A ban triggers each time a user's score reaches a multiple of `BAN_INTERVAL` (`20` by default). The user's sessions end immediately, and both the account and IP are locked out for `BAN_DURATION` (2 hours by default). On the sign-in screen, the user sees `"This account is suspended."`; inside chat, a ban notice shows `"Your account is temporarily banned for violating the terms of service."`
+
+- **Expiry and score decay:** Bans expire on their own after `BAN_DURATION`. Scores reset after one hour without new violations by default (`VIOLATION_SCORE_TTL`), and each new violation restarts that timer.
+- **Storage and lifting early:** Bans are stored in the `logs` collection in MongoDB; to lift one early, remove its entry there. Violation scores live in `data/violations.json` (or Redis when `USE_REDIS` is enabled so every replica shares scores), and per-user violation history lives in `data/logs.json` (up to [`violationLog.maxEntries`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/config#violationlog), default `100`).
+- **Signed-in pages and API routes:** A block on an account or IP applies to every signed-in page and API route, including the Admin Panel, until it expires or is lifted. Once lifted or expired, the next request works again on every server.
+- **Shared IP addresses:** Because signed-in routes check both account and IP, anyone sharing a blocked IP (such as an office network) is refused on signed-in pages until the block ends or is lifted, including administrators.
+- **Signing out and public pages:** Signing out still works while blocked. Startup settings, banners, public shared links, and public pictures stay available as to a visitor, and accounts being deleted are treated the same way.
+
+Whoever runs the server can ban an account directly with `npm run ban-user`. Pass the email and a whole duration in milliseconds (for example `7200000` for two hours); without arguments, the script asks for the email and a duration in minutes.
+
+<Tabs items={['docker-compose.yml', 'deploy-compose.yml', 'Local']}>
+  <Tabs.Tab>
+
+```bash
+docker compose exec api npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+docker exec -it LibreChat-API /bin/sh -c "cd .. && npm run ban-user <email> <duration>"
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+</Tabs>
+
+- `BAN_VIOLATIONS` must be enabled; otherwise the script changes nothing and says so.
+- Every account with that email is banned (one in each tenant that has it), and its sessions are ended.
+- The script bans the account only, not an IP address. It does not use `BAN_INTERVAL` and does not stop answers already being generated.
+
+## Setup
+
+### Violation, Interval, Duration
+
+<OptionTable
+  options={[
+    ['BAN_VIOLATIONS', 'boolean', 'Whether or not to enable banning users for violations (they will still be logged). Defaults to false when unset; .env.example sets true.','BAN_VIOLATIONS=true'],
+    ['BAN_DURATION', 'integer', 'How long the user and associated IP are banned for (in milliseconds).','BAN_DURATION=1000 * 60 * 60 * 2'],
+    ['BAN_INTERVAL', 'integer', 'The user will be banned every time their score reaches/crosses over the interval threshold.','BAN_INTERVAL=20'],
+    ['VIOLATION_SCORE_TTL', 'integer', 'How long (in milliseconds) a violation score is kept without new violations. Each new violation restarts the countdown. 0 keeps scores forever (the old behavior). Default: one hour.','VIOLATION_SCORE_TTL=1000 * 60 * 60'],
+  ]}
+/>
+
+### The score for each violation
+
+<OptionTable
+  options={[    
+    ['LOGIN_VIOLATION_SCORE', 'integer', 'Score for login violations.','LOGIN_VIOLATION_SCORE=1'],
+    ['REGISTRATION_VIOLATION_SCORE', 'integer', 'Score for registration violations.','REGISTRATION_VIOLATION_SCORE=1'],
+    ['CONCURRENT_VIOLATION_SCORE', 'integer', 'Score for concurrent violations.','CONCURRENT_VIOLATION_SCORE=1'],
+    ['MESSAGE_VIOLATION_SCORE', 'integer', 'Score for message violations.','MESSAGE_VIOLATION_SCORE=1'],
+    ['NON_BROWSER_VIOLATION_SCORE', 'integer', 'Score for non-browser violations.','NON_BROWSER_VIOLATION_SCORE=20'],
+    ['IMPORT_VIOLATION_SCORE', 'integer', 'Score for import conversation violations.','IMPORT_VIOLATION_SCORE=0'],
+    ['FORK_VIOLATION_SCORE', 'integer', 'Score for conversation fork violations.','FORK_VIOLATION_SCORE=0'],
+    ['TTS_VIOLATION_SCORE', 'integer', 'Score for text-to-speech violations.','TTS_VIOLATION_SCORE=0'],
+    ['STT_VIOLATION_SCORE', 'integer', 'Score for speech-to-text violations.','STT_VIOLATION_SCORE=0'],
+    ['FILE_UPLOAD_VIOLATION_SCORE', 'integer', 'Score for file upload violations.','FILE_UPLOAD_VIOLATION_SCORE=0'],
+    ['SHARE_VIOLATION_SCORE', 'integer', 'Score for going over the shared link view limit. Default: 0.','SHARE_VIOLATION_SCORE=0'],
+    ['RESET_PASSWORD_VIOLATION_SCORE', 'integer', 'Score for going over the password reset request limit. Default: 1.','RESET_PASSWORD_VIOLATION_SCORE=1'],
+    ['RESET_PASSWORD_SUBMISSION_VIOLATION_SCORE', 'integer', 'Score for going over the password reset link submission limit. Default: 1.','RESET_PASSWORD_SUBMISSION_VIOLATION_SCORE=1'],
+    ['VERIFY_EMAIL_VIOLATION_SCORE', 'integer', 'Score for going over the email verification request limit. Default: 1.','VERIFY_EMAIL_VIOLATION_SCORE=1'],
+    ['VERIFY_EMAIL_SUBMISSION_VIOLATION_SCORE', 'integer', 'Score for going over the email verification link submission limit. Default: 1.','VERIFY_EMAIL_SUBMISSION_VIOLATION_SCORE=1'],
+    ['TOOL_CALL_VIOLATION_SCORE', 'integer', 'Score for tool call violations.','TOOL_CALL_VIOLATION_SCORE=0'],
+    ['CONVO_ACCESS_VIOLATION_SCORE', 'integer', 'Score for conversation access violations.','CONVO_ACCESS_VIOLATION_SCORE=0'],
+  ]}
+/>
+
+When a score variable is unset, that violation counts as 1, except non-browser requests (20) and conversation access and shared link views (0). `.env.example` sets several of the others to 0, so going over those limits is blocked but does not move the user toward a ban.
+
+### Login and registration rate limiting
+
+<OptionTable
+  options={[    
+    ['LOGIN_MAX', 'number', 'The max amount of logins allowed per IP per LOGIN_WINDOW. Default: 7.'],
+    ['LOGIN_WINDOW', 'number', 'In minutes, determines the window of time for LOGIN_MAX logins. Default: 5.'],
+    ['REGISTER_MAX', 'number', 'The max amount of registrations allowed per IP per REGISTER_WINDOW. Default: 5.'],
+    ['REGISTER_WINDOW', 'number', 'In minutes, determines the window of time for REGISTER_MAX registrations. Default: 60.'],
+  ]}
+/>
+
+### Two-factor and passkey rate limiting
+
+<OptionTable
+  options={[
+    ['TWO_FACTOR_TEMP_MAX', 'number', 'Two-factor code attempts (sign-in challenge and enrollment confirmation) per TWO_FACTOR_TEMP_WINDOW. Defaults to LOGIN_MAX.'],
+    ['TWO_FACTOR_TEMP_WINDOW', 'number', 'In minutes, the window for TWO_FACTOR_TEMP_MAX. Defaults to LOGIN_WINDOW.'],
+    ['TWO_FACTOR_SETUP_MAX', 'number', 'Two-factor enrollment steps that check no guessable code. Defaults to 20.'],
+    ['TWO_FACTOR_SETUP_WINDOW', 'number', 'In minutes, the window for TWO_FACTOR_SETUP_MAX. Defaults to TWO_FACTOR_TEMP_WINDOW.'],
+    ['PASSKEY_MAX', 'number', 'Passkey sign-in requests per IP per PASSKEY_WINDOW (one sign-in uses two requests). Requests over the limit get HTTP 429 but are not scored as violations, since no user is signed in yet. Defaults to 20.'],
+    ['PASSKEY_WINDOW', 'number', 'In minutes, the window for PASSKEY_MAX. Defaults to 5.'],
+    ['PASSKEY_STEPUP_MAX', 'number', 'Password-confirmed passkey add or remove attempts per user per PASSKEY_STEPUP_WINDOW. Not logged as a violation. Defaults to 20.'],
+    ['PASSKEY_STEPUP_WINDOW', 'number', 'In minutes, the window for PASSKEY_STEPUP_MAX. Defaults to 15.'],
+  ]}
+/>
+
+The two-factor violation scores are `TWO_FACTOR_TEMP_VIOLATION_SCORE`, which falls back to `LOGIN_VIOLATION_SCORE`, and `TWO_FACTOR_SETUP_VIOLATION_SCORE`, which falls back to `TWO_FACTOR_TEMP_VIOLATION_SCORE` and then `LOGIN_VIOLATION_SCORE`. See [Required Two-Factor Authentication](/v0.9.0/docs/configuration/authentication#required-two-factor-authentication) and [Passkeys](/v0.9.0/docs/configuration/authentication/passkeys).
+
+### Email change rate limiting
+
+<OptionTable
+  options={[
+    ['EMAIL_CHANGE_USER_MAX', 'number', 'Email change requests per user per EMAIL_CHANGE_USER_WINDOW. Defaults to 3.'],
+    ['EMAIL_CHANGE_USER_WINDOW', 'number', 'In minutes, the window for EMAIL_CHANGE_USER_MAX. Defaults to 2.'],
+    ['EMAIL_CHANGE_CONFIRM_IP_MAX', 'number', 'Verification link openings per IP per EMAIL_CHANGE_CONFIRM_IP_WINDOW. Defaults to 20.'],
+    ['EMAIL_CHANGE_CONFIRM_IP_WINDOW', 'number', 'In minutes, the window for EMAIL_CHANGE_CONFIRM_IP_MAX. Defaults to 2.'],
+    ['EMAIL_CHANGE_CONFIRM_USER_MAX', 'number', 'Verification link openings per IP and account. Defaults to VERIFY_EMAIL_MAX, then 2.'],
+    ['EMAIL_CHANGE_CONFIRM_USER_WINDOW', 'number', 'In minutes, the window for EMAIL_CHANGE_CONFIRM_USER_MAX. Defaults to VERIFY_EMAIL_WINDOW, then 2.'],
+  ]}
+/>
+
+These can also be set under [`rateLimits.emailChange` and `rateLimits.emailChangeConfirm`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/config#ratelimits) in `librechat.yaml`, which take precedence over the environment variables. Exceeding the request limit is scored with `EMAIL_CHANGE_VIOLATION_SCORE` (default `1`). The verification link limits only return HTTP 429: whoever opens the link is not signed in, so there is no account to score.
+
+### Message rate limiting
+
+<OptionTable
+  options={[    
+    ['LIMIT_CONCURRENT_MESSAGES', 'boolean', 'Whether to limit how many messages a user can have running at the same time. Defaults to false when unset; .env.example sets true.','LIMIT_CONCURRENT_MESSAGES=true'],
+    ['CONCURRENT_MESSAGE_MAX', 'integer', 'Maximum simultaneous in-flight messages per user. Default: 2.','CONCURRENT_MESSAGE_MAX=2'],
+  ]}
+/>
+
+Automatic event trigger runs use their own concurrency limits under [`endpoints.agents.events.runs`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/agents#eventsruns) and do not take chat places; **Run now** on an event trigger or schedule still counts toward chat places when `LIMIT_CONCURRENT_MESSAGES` is on.
+
+> Note: You can utilize both limiters, but default is to limit by IP only.
+
+#### Message rate limiting (per IP)
+
+<OptionTable
+  options={[    
+    ['LIMIT_MESSAGE_IP', 'boolean', 'Whether to limit the amount of messages an IP can send per MESSAGE_IP_WINDOW. Defaults to false when unset; .env.example sets true.','LIMIT_MESSAGE_IP=true'],
+    ['MESSAGE_IP_MAX', 'integer', 'The max amount of messages an IP can send per MESSAGE_IP_WINDOW.','MESSAGE_IP_MAX=40'],
+    ['MESSAGE_IP_WINDOW', 'integer', 'In minutes, determines the window of time for MESSAGE_IP_MAX messages.','MESSAGE_IP_WINDOW=1'],
+  ]}
+/>
+
+#### Message rate limiting (per User)
+<OptionTable
+  options={[    
+    ['LIMIT_MESSAGE_USER', 'boolean', 'Whether to limit the amount of messages a user can send per MESSAGE_USER_WINDOW. Default: false.','LIMIT_MESSAGE_USER=false'],
+    ['MESSAGE_USER_MAX', 'integer', 'The max amount of messages a user can send per MESSAGE_USER_WINDOW.','MESSAGE_USER_MAX=40'],
+    ['MESSAGE_USER_WINDOW', 'integer', 'In minutes, determines the window of time for MESSAGE_USER_MAX messages.','MESSAGE_USER_WINDOW=1'],
+  ]}
+/>
+
+### Import conversation rate limiting
+
+Both limiters always apply; there is no switch to turn either off.
+
+<OptionTable
+  options={[
+    ['IMPORT_IP_MAX', 'integer', 'Conversation imports allowed per IP per IMPORT_IP_WINDOW. Default: 100.', 'IMPORT_IP_MAX=100'],
+    ['IMPORT_IP_WINDOW', 'integer', 'Window in minutes for IMPORT_IP_MAX. Default: 15.', 'IMPORT_IP_WINDOW=15'],
+    ['IMPORT_USER_MAX', 'integer', 'Conversation imports allowed per user per IMPORT_USER_WINDOW. Default: 50.', 'IMPORT_USER_MAX=50'],
+    ['IMPORT_USER_WINDOW', 'integer', 'Window in minutes for IMPORT_USER_MAX. Default: 15.', 'IMPORT_USER_WINDOW=15'],
+  ]}
+/>
+
+### Conversation forking rate limiting
+
+Both limiters always apply; there is no switch to turn either off.
+
+<OptionTable
+  options={[
+    ['FORK_IP_MAX', 'integer', 'Conversation forks allowed per IP per FORK_IP_WINDOW. Default: 30.', 'FORK_IP_MAX=30'],
+    ['FORK_IP_WINDOW', 'integer', 'Window in minutes for FORK_IP_MAX. Default: 1.', 'FORK_IP_WINDOW=1'],
+    ['FORK_USER_MAX', 'integer', 'Conversation forks allowed per user per FORK_USER_WINDOW. Default: 7.', 'FORK_USER_MAX=7'],
+    ['FORK_USER_WINDOW', 'integer', 'Window in minutes for FORK_USER_MAX. Default: 1.', 'FORK_USER_WINDOW=1'],
+  ]}
+/>
+
+### Shared link rate limiting
+
+Viewing a shared link does not require signing in, so it is limited per IP and, for signed-in viewers, per user.
+
+<OptionTable
+  options={[
+    ['SHARE_IP_MAX', 'integer', 'Shared link views allowed per IP per SHARE_IP_WINDOW. Default: 100.', 'SHARE_IP_MAX=100'],
+    ['SHARE_IP_WINDOW', 'integer', 'Window in minutes for SHARE_IP_MAX. Default: 1.', 'SHARE_IP_WINDOW=1'],
+    ['SHARE_USER_MAX', 'integer', 'Shared link views allowed per user per SHARE_USER_WINDOW. Default: 60.', 'SHARE_USER_MAX=60'],
+    ['SHARE_USER_WINDOW', 'integer', 'Window in minutes for SHARE_USER_MAX. Default: 1.', 'SHARE_USER_WINDOW=1'],
+  ]}
+/>
+
+### File usage rate limiting
+
+Agent messages waiting in a queue keep their attachments alive by calling a lightweight file usage endpoint. That endpoint has its own per-user limit and scores violations with `FILE_UPLOAD_VIOLATION_SCORE`.
+
+<OptionTable
+  options={[
+    ['FILE_USAGE_USER_MAX', 'integer', 'File usage requests allowed per user per FILE_USAGE_USER_WINDOW. Default: 120.', 'FILE_USAGE_USER_MAX=120'],
+    ['FILE_USAGE_USER_WINDOW', 'integer', 'Window in minutes for FILE_USAGE_USER_MAX. Default: 15.', 'FILE_USAGE_USER_WINDOW=15'],
+  ]}
+/>
+
+### Password reset and email verification rate limiting
+
+Requests for an email and submissions of the link from that email are limited separately. The submission values default to the matching request values.
+
+<OptionTable
+  options={[
+    ['RESET_PASSWORD_MAX', 'integer', 'Password reset emails that can be requested per RESET_PASSWORD_WINDOW. Default: 2.', 'RESET_PASSWORD_MAX=2'],
+    ['RESET_PASSWORD_WINDOW', 'integer', 'Window in minutes for RESET_PASSWORD_MAX. Default: 2.', 'RESET_PASSWORD_WINDOW=2'],
+    ['RESET_PASSWORD_SUBMISSION_MAX', 'integer', 'Password reset link submissions allowed per RESET_PASSWORD_SUBMISSION_WINDOW.', 'RESET_PASSWORD_SUBMISSION_MAX=2'],
+    ['RESET_PASSWORD_SUBMISSION_WINDOW', 'integer', 'Window in minutes for RESET_PASSWORD_SUBMISSION_MAX.', 'RESET_PASSWORD_SUBMISSION_WINDOW=2'],
+    ['VERIFY_EMAIL_MAX', 'integer', 'Verification emails that can be requested per VERIFY_EMAIL_WINDOW. Default: 2.', 'VERIFY_EMAIL_MAX=2'],
+    ['VERIFY_EMAIL_WINDOW', 'integer', 'Window in minutes for VERIFY_EMAIL_MAX. Default: 2.', 'VERIFY_EMAIL_WINDOW=2'],
+    ['VERIFY_EMAIL_SUBMISSION_MAX', 'integer', 'Verification link submissions allowed per VERIFY_EMAIL_SUBMISSION_WINDOW.', 'VERIFY_EMAIL_SUBMISSION_MAX=2'],
+    ['VERIFY_EMAIL_SUBMISSION_WINDOW', 'integer', 'Window in minutes for VERIFY_EMAIL_SUBMISSION_MAX.', 'VERIFY_EMAIL_SUBMISSION_WINDOW=2'],
+  ]}
+/>
+
+### Illegal model requests
+
+A request for a model the endpoint does not offer almost always comes from a script rather than the UI, so give it a relatively high score, 5 or more. When unset it counts as 1.
+
+<OptionTable
+  options={[
+    ['ILLEGAL_MODEL_REQ_SCORE', 'integer', 'Score for illegal model requests.','ILLEGAL_MODEL_REQ_SCORE=5'],
+  ]}
+/>
+
+## OpenAI text moderation
+
+<span id="message-moderation" className="scroll-m-28" />
+
+When enabled, chat messages (including quoted text, resumed answers, and steered or queued turns) are checked with the OpenAI moderation API before they reach the model. Flagged messages are not sent, and the user sees `"This message was flagged by the moderation system, so it was not sent. Edit the message or start a new conversation."` Remote Agents API requests are also checked and return HTTP `400` with `"This request was refused by the moderation check."` Moderation requests time out after [`timeouts.moderationMs`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/config#timeouts) (default `10000` ms).
+
+<OptionTable
+  options={[
+    ['OPENAI_MODERATION', 'boolean', 'Check chat messages with the OpenAI moderation API before sending them.','OPENAI_MODERATION=false'],
+    ['OPENAI_MODERATION_API_KEY', 'string', 'OpenAI API key used for moderation requests.','OPENAI_MODERATION_API_KEY='],
+    ['OPENAI_MODERATION_REVERSE_PROXY', 'string', 'Full URL to send moderation requests to instead of https://api.openai.com/v1/moderations. Commented out by default; not every reverse proxy supports this endpoint.','# OPENAI_MODERATION_REVERSE_PROXY='],
+  ]}
+/>
