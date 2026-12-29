@@ -50,7 +50,7 @@ export default async function tokenUsage({
                refillIntervalUnit: 'days',
                refillAmount: 10000,
                refillMode: 'add',
-               lastRefill: new Date('2026-12-01T00:00:00Z'),
+               lastRefill: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
              },
            },
            { upsert: true },
