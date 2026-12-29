@@ -1792,7 +1792,7 @@ const withExtras = typeof EXTRAS !== 'undefined' && EXTRAS === '1'
 const CHATS = [
   {
     endpoint: 'openAI',
-    model: 'gpt-4o',
+    model: 'gpt-6-luna',
     title: 'Plan a team offsite',
     user: 'Help me plan a one-day offsite for a team of eight.',
     assistant:
@@ -1800,35 +1800,35 @@ const CHATS = [
   },
   {
     endpoint: 'anthropic',
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-6',
     title: 'Summarize meeting notes',
     user: 'Summarize these notes in three bullet points.',
     assistant: 'Sure. Paste the notes and I will keep it to three bullets.',
   },
   {
     endpoint: 'google',
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.8-flash',
     title: 'Draft a welcome email',
     user: 'Draft a short welcome email for a new teammate.',
     assistant: 'Welcome aboard! We are glad you are here...',
   },
   {
     endpoint: 'openAI',
-    model: 'gpt-4o',
+    model: 'gpt-6-luna',
     title: 'Explain SQL joins',
     user: 'Explain inner and left joins with an example.',
     assistant: 'An inner join keeps only matching rows...',
   },
   {
     endpoint: 'anthropic',
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-6',
     title: 'Weekly meal plan',
     user: 'Suggest a simple vegetarian meal plan for the week.',
     assistant: 'Here is a balanced plan for seven days...',
   },
   {
     endpoint: 'google',
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.8-flash',
     title: 'Ideas for a blog post',
     user: 'Give me five blog post ideas about remote work.',
     assistant: '1. Building rituals across time zones...',
@@ -1838,14 +1838,14 @@ const CHATS = [
 const ARCHIVED = [
   {
     endpoint: 'openAI',
-    model: 'gpt-4o',
+    model: 'gpt-6-luna',
     title: 'Trip packing list',
     user: 'Make a packing list for a three-day hiking trip.',
     assistant: 'Here is a compact list, grouped by category...',
   },
   {
     endpoint: 'anthropic',
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-6',
     title: 'Book club questions',
     user: 'Suggest five discussion questions for a book club.',
     assistant: '1. Which character changed the most, and why?...',

@@ -559,7 +559,7 @@ async function agentChatStart({ page, shoot }: GuideContext): Promise<void> {
       .hover()
     await page.waitForTimeout(500)
     await page
-      .getByRole('option', { name: /^gpt-4o( |$)/ })
+      .getByRole('option', { name: /^gpt-6-luna( |$)/ })
       .first()
       .click()
     await page.waitForTimeout(600)
@@ -679,7 +679,7 @@ export default async function agents(ctx: GuideContext) {
     await page.waitForTimeout(600)
     await snapshot(page, 'model-picker')
     await page
-      .getByRole('option', { name: /^gpt-4o( |$)/ })
+      .getByRole('option', { name: /^gpt-6-luna( |$)/ })
       .first()
       .click()
     await page.waitForTimeout(1200)

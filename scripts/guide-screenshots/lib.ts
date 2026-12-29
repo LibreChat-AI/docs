@@ -337,7 +337,8 @@ export class ModelStandIn {
       )
       return
     }
-    if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+    const isResponses = req.method === 'POST' && Boolean(req.url?.endsWith('/responses'))
+    if (req.method !== 'POST' || (!req.url?.endsWith('/chat/completions') && !isResponses)) {
       const data = (this.options.models ?? []).map((id) => ({
         id,
         object: 'model',
@@ -351,22 +352,55 @@ export class ModelStandIn {
       return
     }
     const body = JSON.parse(raw || '{}')
-    const messages: ChatMessage[] = body.messages ?? []
-    const model = String(body.model ?? 'gpt-4o')
-    const all = messages.map(messageText).join('\n')
+    const inputItems: Array<Record<string, unknown>> = isResponses
+      ? Array.isArray(body.input)
+        ? body.input
+        : typeof body.input === 'string'
+          ? [{ role: 'user', content: body.input }]
+          : []
+      : []
+    const messages: ChatMessage[] = isResponses
+      ? inputItems
+          .filter((item) => typeof item.role === 'string')
+          .map((item) => ({ role: String(item.role), content: item.content }))
+      : (body.messages ?? [])
+    const model = String(body.model ?? 'gpt-6-luna')
+    const all = [
+      ...(typeof body.instructions === 'string' ? [body.instructions] : []),
+      ...messages.map(messageText),
+    ].join('\n')
+
+    const sendResponse = (
+      content: string,
+      tools?: { name: string; args: string }[],
+      wordDelayMs?: number,
+      dropAfterWords?: number,
+    ) =>
+      isResponses
+        ? this.completeResponses(
+            res,
+            body.stream,
+            model,
+            content,
+            tools,
+            wordDelayMs,
+            dropAfterWords,
+          )
+        : this.complete(res, body.stream, model, content, tools, wordDelayMs, dropAfterWords)
 
     // Title requests carry the whole conversation in one prompt.
     if (/concise.*title|title.*5 words/i.test(all)) {
       const reply = this.find(all)
       if (body.tools?.length) {
-        const name = body.tools[0].function?.name ?? 'extract'
+        const name = body.tools[0].function?.name ?? body.tools[0].name ?? 'extract'
         const args = JSON.stringify({ language: 'English', title: reply.title })
-        return this.complete(res, body.stream, model, '', [{ name, args }])
+        return sendResponse('', [{ name, args }])
       }
-      const content = body.response_format
-        ? JSON.stringify({ language: 'English', title: reply.title })
-        : reply.title
-      return this.complete(res, body.stream, model, content)
+      const content =
+        body.response_format || body.text?.format
+          ? JSON.stringify({ language: 'English', title: reply.title })
+          : reply.title
+      return sendResponse(content)
     }
 
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
@@ -394,11 +428,14 @@ export class ModelStandIn {
       res.end(JSON.stringify({ error: { message: 'The model refused the request.' } }))
       return
     }
-    const afterTool = messages[messages.length - 1]?.role === 'tool'
+    const afterTool = isResponses
+      ? inputItems[inputItems.length - 1]?.type === 'function_call_output'
+      : messages[messages.length - 1]?.role === 'tool'
     const requestedTools = reply.toolCalls ?? (reply.toolCall ? [reply.toolCall] : [])
     if (requestedTools.length > 0 && !afterTool) {
       const offered: string[] = (body.tools ?? []).map(
-        (tool: { function?: { name?: string } }) => tool.function?.name ?? '',
+        (tool: { name?: string; function?: { name?: string } }) =>
+          tool.function?.name ?? tool.name ?? '',
       )
       const matched = requestedTools
         .map((requested) => {
@@ -411,7 +448,7 @@ export class ModelStandIn {
         })
         .filter((one): one is { name: string; args: string } => one != null)
       if (matched.length > 0) {
-        return this.complete(res, body.stream, model, reply.toolCall?.preface ?? '', matched)
+        return sendResponse(reply.toolCall?.preface ?? '', matched)
       }
     }
     this.served.set(reply, attempt + 1)
@@ -420,7 +457,181 @@ export class ModelStandIn {
       typeof reply.dropAfterWords === 'function'
         ? reply.dropAfterWords(attempt)
         : reply.dropAfterWords
-    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs, dropAfter)
+    return sendResponse(answer, undefined, reply.wordDelayMs, dropAfter)
+  }
+
+  private async completeResponses(
+    res: ServerResponse,
+    stream: boolean | undefined,
+    model: string,
+    content: string,
+    tools?: { name: string; args: string }[],
+    wordDelayMs = 25,
+    dropAfterWords?: number,
+  ): Promise<void> {
+    const respId = `resp_guide_${Date.now()}`
+    const itemId = `msg_guide_${Date.now()}`
+    const usage = { input_tokens: 20, output_tokens: 40, total_tokens: 60 }
+    const outputItems: Record<string, unknown>[] = []
+    if (content) {
+      outputItems.push({
+        id: itemId,
+        type: 'message',
+        status: 'completed',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: content, annotations: [] }],
+      })
+    }
+    for (const [index, tool] of (tools ?? []).entries()) {
+      outputItems.push({
+        id: `fc_guide_${Date.now()}_${index}`,
+        call_id: `call_guide_${Date.now()}_${index}`,
+        type: 'function_call',
+        status: 'completed',
+        name: tool.name,
+        arguments: tool.args,
+      })
+    }
+    if (stream === false) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: respId,
+          object: 'response',
+          status: 'completed',
+          model,
+          output: outputItems,
+          usage,
+        }),
+      )
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+    res.flushHeaders()
+    const ev = (name: string, data: Record<string, unknown>) =>
+      res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+    ev('response.created', {
+      type: 'response.created',
+      response: { id: respId, object: 'response', status: 'in_progress', model, output: [] },
+    })
+    let outputIndex = 0
+    if (content || !tools?.length) {
+      ev('response.output_item.added', {
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: {
+          id: itemId,
+          type: 'message',
+          status: 'in_progress',
+          role: 'assistant',
+          content: [],
+        },
+      })
+      ev('response.content_part.added', {
+        type: 'response.content_part.added',
+        item_id: itemId,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: '', annotations: [] },
+      })
+      let sentWords = 0
+      for (const word of content.match(/\S+\s*/g) ?? []) {
+        if (res.destroyed) return
+        ev('response.output_text.delta', {
+          type: 'response.output_text.delta',
+          item_id: itemId,
+          output_index: outputIndex,
+          content_index: 0,
+          delta: word,
+        })
+        sentWords += 1
+        if (dropAfterWords != null && sentWords >= dropAfterWords) {
+          await new Promise((r) => setTimeout(r, 800))
+          res.destroy()
+          return
+        }
+        await new Promise((r) => setTimeout(r, wordDelayMs))
+      }
+      ev('response.output_text.done', {
+        type: 'response.output_text.done',
+        item_id: itemId,
+        output_index: outputIndex,
+        content_index: 0,
+        text: content,
+      })
+      ev('response.content_part.done', {
+        type: 'response.content_part.done',
+        item_id: itemId,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: content, annotations: [] },
+      })
+      ev('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item: {
+          id: itemId,
+          type: 'message',
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: content, annotations: [] }],
+        },
+      })
+      outputIndex += 1
+    }
+    for (const [index, tool] of (tools ?? []).entries()) {
+      const fcId = `fc_guide_${Date.now()}_${index}`
+      const callId = `call_guide_${Date.now()}_${index}`
+      ev('response.output_item.added', {
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: {
+          id: fcId,
+          call_id: callId,
+          type: 'function_call',
+          status: 'in_progress',
+          name: tool.name,
+          arguments: '',
+        },
+      })
+      ev('response.function_call_arguments.delta', {
+        type: 'response.function_call_arguments.delta',
+        item_id: fcId,
+        output_index: outputIndex,
+        delta: tool.args,
+      })
+      ev('response.function_call_arguments.done', {
+        type: 'response.function_call_arguments.done',
+        item_id: fcId,
+        output_index: outputIndex,
+        arguments: tool.args,
+      })
+      ev('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item: {
+          id: fcId,
+          call_id: callId,
+          type: 'function_call',
+          status: 'completed',
+          name: tool.name,
+          arguments: tool.args,
+        },
+      })
+      outputIndex += 1
+    }
+    ev('response.completed', {
+      type: 'response.completed',
+      response: {
+        id: respId,
+        object: 'response',
+        status: 'completed',
+        model,
+        output: outputItems,
+        usage,
+      },
+    })
+    res.end()
   }
 
   private async complete(

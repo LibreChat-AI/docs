@@ -528,7 +528,7 @@ async function failedAnswersFiles({
             body: {
               error: {
                 message:
-                  "This model's maximum context length is 128000 tokens. However, your messages resulted in 134200 tokens.",
+                  "This model's maximum context length is 1050000 tokens. However, your messages resulted in 1084200 tokens.",
                 type: 'invalid_request_error',
                 code: 'context_length_exceeded',
               },
@@ -846,16 +846,16 @@ export default async function chatting(ctx: GuideContext) {
     const picker = page.getByRole('button', { name: 'Select a model' }).first()
     await picker.click()
     const popover = page.locator(`[id="${await picker.getAttribute('aria-controls')}"]`)
-    await popover.getByText('GPT-4o (Everyday)', { exact: true }).first().click()
+    await popover.getByText('GPT-6 Luna (Everyday)', { exact: true }).first().click()
     await page.waitForTimeout(400)
 
     await page.getByRole('button', { name: 'Add multi-conversation', exact: true }).click()
-    await page.getByText('+ GPT-4o (Everyday)').waitFor({ timeout: 15_000 })
+    await page.getByText('+ GPT-6 Luna (Everyday)').waitFor({ timeout: 15_000 })
     await page.waitForTimeout(300)
 
     await picker.click()
     const nextPopover = page.locator(`[id="${await picker.getAttribute('aria-controls')}"]`)
-    await nextPopover.getByText('GPT-4.1 (Coding)', { exact: true }).first().click()
+    await nextPopover.getByText('GPT-6.2 Sol (Coding)', { exact: true }).first().click()
     await page.waitForTimeout(500)
     await settle(page, 600)
     await shoot('compare-models-bar')
