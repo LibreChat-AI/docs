@@ -11,17 +11,27 @@ This reference is for LibreChat administrators configuring conversation summariz
 
 The top-level `summarization` block controls conversation summarization and context pruning globally. It replaces the removed per-endpoint `summarize` and `summaryModel` fields on custom and Azure OpenAI endpoints.
 
-When a conversation exceeds the model's context window, LibreChat compresses older messages into a checkpoint summary. Summaries are lossy and can omit details, so check the original transcript when exact wording or a prior tool result matters.
+### When a long chat reaches the context limit
 
-This block also configures **context pruning**, which trims or clears large tool results in older messages before summarization runs.
+1. Instructions, tool definitions, the previous summary, messages and tool results all count toward the agent's input budget.
+2. Before a model call, [early compaction](#compaction) can summarize older messages once per run at 85% usage by default. This check is separate from `trigger`.
+3. To fit the request, LibreChat sets aside `reserveRatio` of the budget. It can shorten large tool calls and results, then leave out older messages to make room for newer ones.
+4. Only if messages were left out does LibreChat check [`trigger`](#trigger). If it passes, LibreChat can summarize the older part of the history that still fits. [`retainRecent`](#retainrecent) keeps recent turns outside the summary. If nothing older remains, LibreChat skips the summary.
+5. If the summary fails or comes back empty, the previous context stays in place. If a new summary leaves too little room for messages, LibreChat trims the request again. If no message fits even after stricter trimming, the run can end with an error.
+
+**Example.** With `compaction.threshold: false` and a 10,000-token input budget, `reserveRatio: 0.1` leaves 9,000 tokens. A `token_ratio` of `0.8` alone does nothing at 8,000 tokens if everything fits. At 9,200 tokens, if pruning leaves out a message, the ratio is 9,200 / 10,000 = 0.92, so the trigger passes.
+
+Earlier messages stay in the transcript. Summaries can omit details, so check the original chat for exact wording or a prior tool result.
 
 After a summarization turn, the context usage gauge counts the saved summary baseline plus post-summary turns instead of discarded history. Cumulative usage and cost totals still include the full branch spend.
 
 ## Manual Context Compaction
 
-When `summarization.enabled` is not set to `false`, Agent conversations expose **Compact context** from the conversation controls. It starts a summarize-only turn at the current branch leaf: LibreChat summarizes the eligible history, stores the new summary checkpoint, and ends without asking the primary Agent or any Subagent to produce an answer.
+Unless `summarization.enabled` is `false`, **Compact context** in the conversation controls starts a summary at the end of the current branch. It does not ask the primary agent or any subagent for an answer. While a reply is streaming, the request waits for the next safe point.
 
-Earlier messages remain visible in the transcript, but later model calls use the compacted summary plus content retained by [`retainRecent`](#retainrecent). The resulting marker identifies a user-initiated compaction and opens to show the [conversation summary](/docs/user_guides/chatting#conversation-summary). Token usage from the summarizer is recorded separately. Compaction is unavailable for a new conversation, an active generation, a branch that has nothing eligible to summarize, or a deployment where summarization is disabled. If the summarizer fails or produces no summary, LibreChat leaves the prior context unchanged and reports the reason.
+The marker opens the [conversation summary](/docs/user_guides/chatting#conversation-summary) and shows that you requested it. Later calls use the saved summary and retained messages. LibreChat records the summarizer's token usage separately.
+
+A new chat or a branch with no eligible history has nothing to compact. If manual compaction fails or produces no summary, LibreChat reports the reason and leaves the previous context unchanged.
 
 ## Example
 
@@ -37,12 +47,6 @@ summarization:
   retainRecent:
     turns: 2
     tokens: 2000
-  contextPruning:
-    enabled: true
-    keepLastAssistants: 3
-    softTrimRatio: 0.3
-    hardClearRatio: 0.5
-    minPrunableToolChars: 50000
 ```
 
 ## enabled
@@ -146,6 +150,8 @@ Values must be strings, numbers, booleans, or `null`.
 
 ## prompt
 
+The Agents SDK defines [both default prompts](https://github.com/danny-avila/agents/blob/v4.2.45/src/summarization/shared.ts#L36-L89).
+
 <OptionTable
   options={[
     [
@@ -194,7 +200,7 @@ Values must be strings, numbers, booleans, or `null`.
     [
       'reserveRatio',
       'Number',
-      'Fraction of the token budget reserved as headroom (0 to 1). Prevents context from filling to capacity.',
+      'Fraction of the input budget set aside during pruning. Values between 0 and 1 reserve space. Both 0 and 1 reserve nothing.',
       'reserveRatio: 0.05',
     ],
   ]}
@@ -209,7 +215,7 @@ Values must be strings, numbers, booleans, or `null`.
     [
       'trigger',
       'Object',
-      'Defines when summarization activates. If omitted, summarization fires whenever message pruning drops any messages.',
+      'Optional check after pruning leaves messages out of the request. Omit it to try summarizing whenever that happens.',
       '',
     ],
   ]}
@@ -236,12 +242,14 @@ Values must be strings, numbers, booleans, or `null`.
 
 ### Trigger Types
 
-| Type                 | Value            | Fires When                                                                    |
-| -------------------- | ---------------- | ----------------------------------------------------------------------------- |
-| `token_ratio`        | `0.0-1.0`        | The fraction of context tokens used reaches or exceeds the value              |
-| `remaining_tokens`   | Positive integer | The remaining context tokens drops to or below the value                      |
-| `messages_to_refine` | Positive integer | The count of messages eligible for summarization reaches or exceeds the value |
-| _(not set)_          | None             | Whenever pruning drops any messages (default behavior)                        |
+Both token checks use the estimate before messages are left out and the full input budget before `reserveRatio` is subtracted.
+
+| Type | Value | When the check passes |
+| --- | --- | --- |
+| `token_ratio` | `0.0-1.0` | The fraction of the budget used reaches or exceeds the value. |
+| `remaining_tokens` | Positive integer | The number of tokens left falls to or below the value. |
+| `messages_to_refine` | Positive integer | Pruning leaves out at least this many messages. |
+| _(not set)_ | None | Pruning leaves out any messages. |
 
 **Example:**
 
@@ -280,7 +288,9 @@ summarization:
     tokens: 2000
 ```
 
-Both fields are optional. Omit `retainRecent` to use the Agents SDK's default compaction behavior.
+Both fields are optional. Omit `retainRecent` to keep up to two recent turns, with a target of 16% of the input budget or 16,000 tokens, whichever is smaller. A turn starts with a user message and includes the replies and tool results that follow.
+
+The newest turn can exceed the target. In a long turn, LibreChat can summarize earlier tool calls together with their results. Early and queued compaction keep at least part of the newest turn even with `turns: 0`.
 
 ## compaction
 
@@ -310,11 +320,14 @@ summarization:
     overflowRecovery: true
 ```
 
+Early compaction gives a queued user request priority. It skips the automatic attempt when instructions and tool definitions alone reach the threshold.
+
 How `overflowRecovery` works:
 
 - Some providers, often models behind an OpenAI-compatible gateway, accept less than the context window LibreChat assigns. They may return a generic error such as `The provided request is not valid`.
 - Overflow recovery applies when such a rejection arrives at or above 80% of the context budget. The run compacts and retries once; a second rejection is reported as usual.
-- The same rule lets compaction at 100% usage, including manual **Compact context**, shrink its own input until it fits. It trims tool output first, then the retained tail.
+
+When the input to the summarizer is too large, LibreChat can shorten tool results and leave recent turns out of the summary request. Those turns stay available to the agent. Early and queued compaction can also omit the oldest messages. If the input still cannot fit, the attempt fails.
 
 ## contextPruning
 
@@ -329,16 +342,16 @@ How `overflowRecovery` works:
   ]}
 />
 
-Context pruning is opt-in and runs independently of summarization. It targets large tool results in older messages in two progressive stages:
+Position-based pruning applies only when summarization is off and `contextPruning.enabled` is `true`. It affects large tool results in older messages in two stages.
 
 1. **Soft trim:** Keeps only the start and end of a tool result, with an ellipsis in between.
 2. **Hard clear:** Replaces the full tool result with a short placeholder.
 
 Both stages are position-based, so messages closer to the start of the conversation are pruned first.
 
-When Agent context pruning is enabled, LibreChat saves each agent's adaptive fading tier and seeds it into later runs. That keeps the provider-only projection stable across turns, human-in-the-loop resumes, stops, branches, and replica handoffs, improving Anthropic prompt-cache reuse.
+Separately, LibreChat can shorten tool results as space runs low, even with summarization on. It can save the trimming level for each agent and reuse it across turns, approval pauses, stops, branches and handoffs between servers. This helps Anthropic reuse cached prompts.
 
-Stored messages and tool results remain complete; LibreChat never overwrites canonical history with the faded projection.
+These changes affect what the model receives. The stored messages and tool results remain complete.
 
 ### contextPruning Sub-keys
 
@@ -380,6 +393,7 @@ Only the keys listed above are accepted; extra keys, such as `softTrim` or `hard
 
 ```yaml filename="summarization / contextPruning"
 summarization:
+  enabled: false
   contextPruning:
     enabled: true
     keepLastAssistants: 5
@@ -405,12 +419,6 @@ summarization:
   retainRecent:
     turns: 2
     tokens: 2000
-  contextPruning:
-    enabled: true
-    keepLastAssistants: 3
-    softTrimRatio: 0.3
-    hardClearRatio: 0.5
-    minPrunableToolChars: 50000
 ```
 
 ## Migration from Per-Endpoint Settings
@@ -437,6 +445,6 @@ summarization:
 
 - **Global scope:** `summarization` applies globally rather than per endpoint. Restart LibreChat after editing `librechat.yaml`.
 - **Protected turns:** `keepLastAssistants` protects recent assistant turns from pruning regardless of `softTrimRatio` and `hardClearRatio`.
-- **Tool size floor:** Context pruning affects only tool results exceeding `minPrunableToolChars`; smaller results are never pruned.
+- **Tool size floor:** Position-based pruning applies to tool results with at least `minPrunableToolChars` characters.
 - **Custom prompts:** `prompt` and `updatePrompt` completely replace the built-in prompts, so test custom templates carefully.
 - **Debug logging:** Set `AGENT_DEBUG_LOGGING=true` in `.env` for verbose token counts and context pruning diagnostics.
