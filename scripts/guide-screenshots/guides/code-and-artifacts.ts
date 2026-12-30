@@ -359,7 +359,7 @@ async function toolsOnAnAgent({ page, baseURL, shoot }: GuideContext): Promise<v
     .first()
     .hover()
   await page
-    .getByRole('option', { name: /^gpt-4o( |$)/ })
+    .getByRole('option', { name: /^gpt-6-luna( |$)/ })
     .first()
     .click()
   await page.waitForTimeout(1000)
@@ -564,7 +564,7 @@ async function artifactMarkupAndNotes({
     name: 'Design Assistant',
     description: 'Builds and refines web pages in the Artifact Library',
     provider: 'openAI',
-    model: 'gpt-4o',
+    model: 'gpt-6-luna',
     instructions: 'Build clean, responsive HTML pages.',
     tools: ['artifact_tools'],
   })

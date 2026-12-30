@@ -27,7 +27,7 @@ export default async function toolApproval(ctx: GuideContext): Promise<void> {
         description: 'Answers and updates helpdesk tickets',
         instructions: 'Help the support team manage tickets.',
         provider: 'openAI',
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
         tools: ['update_ticket_mcp_helpdesk'],
       }),
     })

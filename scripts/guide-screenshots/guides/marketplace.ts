@@ -243,7 +243,7 @@ async function createAgent(api: Api, agent: DemoAgent, skills: string[] = []): P
     description: agent.card.summary,
     instructions: agent.instructions,
     provider: 'openAI',
-    model: 'gpt-4o',
+    model: 'gpt-6-luna',
     category: agent.category ?? 'general',
     ...(agent.conversation_starters && { conversation_starters: agent.conversation_starters }),
     ...(skills.length > 0 && { skills, skills_enabled: true, skills_scope: 'selected' }),

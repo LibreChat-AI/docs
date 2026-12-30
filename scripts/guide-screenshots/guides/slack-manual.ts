@@ -77,7 +77,7 @@ export default async function slackManual({ page, baseURL, mongoURI, mail, shoot
         description: 'Answers product questions from Slack.',
         instructions: 'Answer clearly and link to documentation when helpful.',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
       }),
     })
     if (!res.ok) {

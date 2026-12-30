@@ -15,9 +15,9 @@ const OUTPUT_DIR = 'public/images/quick_start'
 
 const OPENROUTER_MODELS = [
   'meta-llama/llama-3.3-70b-instruct',
-  'anthropic/claude-sonnet-4-5',
-  'openai/gpt-4o',
-  'google/gemini-2.5-pro',
+  'anthropic/claude-sonnet-5-6',
+  'openai/gpt-6-luna',
+  'google/gemini-3.8-flash',
 ]
 
 const pickerMenu = (page: Page): Locator =>

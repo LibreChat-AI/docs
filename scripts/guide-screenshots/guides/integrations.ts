@@ -441,7 +441,7 @@ async function routeDemoData(
     const id = new URL(route.request().url()).pathname.split('/').pop() ?? ''
     if (!agentNames[id]) return route.fulfill({ status: 404, json: {} })
     return route.fulfill({
-      json: { id, name: agentNames[id], provider: 'openAI', model: 'gpt-4o' },
+      json: { id, name: agentNames[id], provider: 'openAI', model: 'gpt-6-luna' },
     })
   })
 
@@ -853,7 +853,7 @@ export default async function integrations(ctx: GuideContext) {
         description: 'Answers questions from the support channel.',
         instructions: 'Answer briefly and link to the help center.',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
       }),
     })
     return (await res.json()) as { id: string }

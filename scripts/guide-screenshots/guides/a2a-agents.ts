@@ -33,7 +33,7 @@ export default async function a2aAgents({ page, baseURL, mongoURI, shoot }: Guid
           name: 'Release Assistant',
           description: 'Checks release readiness and summarizes open items.',
           provider: 'openAI',
-          model: 'gpt-4o',
+          model: 'gpt-6-luna',
           instructions: 'Help teams prepare releases.',
         }),
       })

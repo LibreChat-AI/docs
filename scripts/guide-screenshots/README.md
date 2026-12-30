@@ -97,7 +97,7 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
    | --------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------- |
    | `mcpServers.helpdesk`                   | a stdio MCP server with one `update_ticket` tool                               | The tool the agent calls                            |
    | `endpoints.agents.toolApproval`         | `enabled: true`, `allow: ['mcp:helpdesk:*']`, one hook whose module is missing | Only the failed hook asks, so its reason shows      |
-   | `OPENAI_REVERSE_PROXY`, `OPENAI_MODELS` | an OpenAI-compatible stub, `gpt-4o-mini`                                       | Answers the first turn with an `update_ticket` call |
+   | `OPENAI_REVERSE_PROXY`, `OPENAI_MODELS` | an OpenAI-compatible stub, `gpt-6-luna`                                        | Answers the first turn with an `update_ticket` call |
 
    `fixtures/tool-approval/` has all three: `librechat.yaml` (replace `${HELPDESK_MCP_SCRIPT}` with the absolute path of `mcp-helpdesk.mjs`, copied into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`), `mcp-helpdesk.mjs`, and `mock-openai.mjs` (`MOCK_PORT=4999 node mock-openai.mjs`, then `OPENAI_REVERSE_PROXY=http://127.0.0.1:4999/v1`).
 
