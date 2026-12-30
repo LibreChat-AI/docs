@@ -148,7 +148,7 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 
 ## The `models` guide
 
-`pnpm guide-shots models` and `pnpm guide-shots model-providers` shoot the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with `OPENAI_MODELS=gpt-6-luna,gpt-6.2-sol` so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
+The `models` guide (`pnpm guide-shots models` and `pnpm guide-shots model-providers`) shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with `OPENAI_MODELS=gpt-6-luna,gpt-6.2-sol` so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
 
 ## The `files` guide
 
