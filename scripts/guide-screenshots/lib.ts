@@ -469,11 +469,21 @@ export class ModelStandIn {
     wordDelayMs = 25,
     dropAfterWords?: number,
   ): Promise<void> {
-    const respId = `resp_guide_${Date.now()}`
-    const itemId = `msg_guide_${Date.now()}`
+    const now = Date.now()
+    const respId = `resp_guide_${now}`
+    const itemId = `msg_guide_${now}`
     const usage = { input_tokens: 20, output_tokens: 40, total_tokens: 60 }
+    const includeMessage = Boolean(content) || !tools?.length
+    const toolItems = (tools ?? []).map((tool, index) => ({
+      id: `fc_guide_${now}_${index}`,
+      call_id: `call_guide_${now}_${index}`,
+      type: 'function_call' as const,
+      status: 'completed' as const,
+      name: tool.name,
+      arguments: tool.args,
+    }))
     const outputItems: Record<string, unknown>[] = []
-    if (content) {
+    if (includeMessage) {
       outputItems.push({
         id: itemId,
         type: 'message',
@@ -482,17 +492,8 @@ export class ModelStandIn {
         content: [{ type: 'output_text', text: content, annotations: [] }],
       })
     }
-    for (const [index, tool] of (tools ?? []).entries()) {
-      outputItems.push({
-        id: `fc_guide_${Date.now()}_${index}`,
-        call_id: `call_guide_${Date.now()}_${index}`,
-        type: 'function_call',
-        status: 'completed',
-        name: tool.name,
-        arguments: tool.args,
-      })
-    }
-    if (stream === false) {
+    outputItems.push(...toolItems)
+    if (!stream) {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(
         JSON.stringify({
@@ -515,7 +516,7 @@ export class ModelStandIn {
       response: { id: respId, object: 'response', status: 'in_progress', model, output: [] },
     })
     let outputIndex = 0
-    if (content || !tools?.length) {
+    if (includeMessage) {
       ev('response.output_item.added', {
         type: 'response.output_item.added',
         output_index: outputIndex,
@@ -579,44 +580,32 @@ export class ModelStandIn {
       })
       outputIndex += 1
     }
-    for (const [index, tool] of (tools ?? []).entries()) {
-      const fcId = `fc_guide_${Date.now()}_${index}`
-      const callId = `call_guide_${Date.now()}_${index}`
+    for (const toolItem of toolItems) {
       ev('response.output_item.added', {
         type: 'response.output_item.added',
         output_index: outputIndex,
         item: {
-          id: fcId,
-          call_id: callId,
-          type: 'function_call',
+          ...toolItem,
           status: 'in_progress',
-          name: tool.name,
           arguments: '',
         },
       })
       ev('response.function_call_arguments.delta', {
         type: 'response.function_call_arguments.delta',
-        item_id: fcId,
+        item_id: toolItem.id,
         output_index: outputIndex,
-        delta: tool.args,
+        delta: toolItem.arguments,
       })
       ev('response.function_call_arguments.done', {
         type: 'response.function_call_arguments.done',
-        item_id: fcId,
+        item_id: toolItem.id,
         output_index: outputIndex,
-        arguments: tool.args,
+        arguments: toolItem.arguments,
       })
       ev('response.output_item.done', {
         type: 'response.output_item.done',
         output_index: outputIndex,
-        item: {
-          id: fcId,
-          call_id: callId,
-          type: 'function_call',
-          status: 'completed',
-          name: tool.name,
-          arguments: tool.args,
-        },
+        item: toolItem,
       })
       outputIndex += 1
     }
