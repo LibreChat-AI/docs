@@ -1,0 +1,113 @@
+---
+title: MCP Servers with Company Sign-in
+seoTitle: Use MCP Servers as the Signed-in User (Entra On-Behalf-Of)
+icon: UserCheck
+description: Let MCP servers act as the person who is signed in to LibreChat, in chats, schedules, channels and API calls, with Microsoft Entra ID and obo.
+---
+
+An MCP server can act as the person who is signed in to LibreChat, without asking them to sign in to that server as well. For each tool call, LibreChat exchanges the person's OpenID access token at your identity provider for a token that is valid only for that MCP server. This is the OAuth 2.0 On-Behalf-Of flow (OBO). The MCP server never receives the token of the LibreChat sign-in itself.
+
+`obo` sends the request that Microsoft Entra ID expects. Providers that offer only the standard token exchange (RFC 8693) do not work with `obo`.
+
+This page describes LibreChat v0.9.0 and later.
+
+## Before you start
+
+- [Sign-in with Entra ID](/docs/configuration/authentication/OAuth2-OIDC/azure) works.
+- The MCP server uses `streamable-http` or `sse`, and accepts Entra access tokens issued for its own app registration.
+- You can change both app registrations, or know the administrator who can.
+
+## 1. Set up Entra ID
+
+<Callout type="warning" title="Not tested by us against a live tenant">
+These steps follow Microsoft's documentation and the setup LibreChat needs. We have not run them against a live Entra tenant yet. Compare them with [Microsoft's description of the flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow).
+</Callout>
+
+You need two app registrations: one for LibreChat, which you already have, and one for the MCP server.
+
+**In the app registration of LibreChat**, give it an API scope of its own. Entra exchanges only a token that was issued for LibreChat's own app.
+
+1. Open **Expose an API** and set the **Application ID URI** to `api://<librechat-client-id>`.
+2. Select **Add a scope**, name it `access_as_user` and save it.
+3. Open **API permissions**, select **Add a permission** > **APIs my organization uses**, pick your LibreChat app and add `access_as_user` as a delegated permission.
+
+**In the app registration of the MCP server**, expose the scope its tools need, for example `api://<mcp-server-id>/Mcp.Tools.ReadWrite`.
+
+**Allow LibreChat to ask for it.** Back in LibreChat's app registration, add the MCP server's scope under **API permissions** as a delegated permission, then select **Grant admin consent**. Nobody can be asked for consent during a tool call, so it has to be there before.
+
+## 2. Configure LibreChat
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email offline_access api://<librechat-client-id>/access_as_user"
+OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED=true
+```
+
+- `OPENID_REUSE_TOKENS` keeps the person's OpenID tokens for the session. See [Token Reuse](/docs/configuration/authentication/OAuth2-OIDC/token-reuse).
+- `OPENID_SCOPE` must contain LibreChat's own scope. With only `openid profile email`, Entra issues a token for Microsoft Graph, which cannot be exchanged. `offline_access` lets LibreChat renew the token.
+- `OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED` is needed because the token is then no longer valid for the userinfo endpoint.
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      scopes: 'api://<mcp-server-id>/Mcp.Tools.ReadWrite'
+```
+
+Each server has its own `scopes`, so you can add several. Don't add `oauth` to a server with `obo`: `obo` is used, and nobody is asked to sign in to the server. See [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo) for the reference.
+
+Restart LibreChat. People who were signed in have to sign out and in again once, because their current token was issued without the new scope.
+
+## 3. Turn on runs without the person
+
+In a chat, the token comes from the browser session. Schedules, events, Slack, Discord and API keys have no such session. For them, each person leaves a separate [background sign-in](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in), which LibreChat stores encrypted and renews:
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['channels', 'automations']
+```
+
+| Where the agent runs | Which sign-in it uses | What you need |
+| --- | --- | --- |
+| Chat in the browser, with subagents | The browser session | Nothing more |
+| Follow-up queued in a chat | The browser session it was sent from | Nothing more |
+| [Schedules](/docs/features/scheduled_chats) and [events](/docs/features/agents_api#agent-events) | The owner's background sign-in | `automations` in `runs` |
+| Slack and Discord, per-user accounts | The background sign-in of the person who wrote | `channels` in `runs` |
+| [Agents API](/docs/features/agents_api) with an API key | The key owner's background sign-in | `apiKeys` in `runs` (not on by default) |
+| Agents API with the caller's own OpenID token | The token the caller sent | Nothing more. LibreChat cannot renew it |
+
+<Callout type="warning" title="Everyone needs one for the runs you list">
+Once `backgroundSignIn` is on, every OpenID user needs a stored sign-in for the kinds of run in `runs`, even if their agents use no such server. Tell people before you turn it on. With `apiKeys`, all API keys of a person stop working until that person has signed in this way.
+</Callout>
+
+People sign in under **Settings > Integrations > Background sign-in**, and again when it ends: after `maxAgeDays` (30 by default), or after `idleDays` (14 by default) without a run.
+
+## Limits your provider sets
+
+- **Sign-in rules of your company.** If a policy asks people to sign in again after some hours, or to confirm with a second factor, a run without the person cannot do that. The run fails, and the person signs in again.
+- **Tokens that were already issued.** Removing the background sign-in or signing out stops new exchanges. A token that an MCP server already received stays valid until it expires.
+
+## Check that it works
+
+1. Sign out of LibreChat and in again.
+2. Start a chat with an agent that uses the server, and ask it to call a tool.
+3. If you turned on `automations`, leave the background sign-in, create a schedule with that agent and select **Run now**.
+
+## Troubleshooting
+
+| What you see | Usual cause |
+| --- | --- |
+| "The identity provider rejected the OBO token exchange." | `OPENID_SCOPE` lacks LibreChat's own scope, the person has not signed in again since you added it, `obo.scopes` is wrong, or LibreChat has no consent for the MCP server's scope. Entra's sign-in logs name the reason |
+| "Your sign-in session expired and could not be refreshed. Please sign in again." | The provider ended the session, or `offline_access` is missing from `OPENID_SCOPE` |
+| The background sign-in "was not saved" | A different account was used than the one signed in to LibreChat, or the provider gave no refresh token (`offline_access`) |
+| A schedule was turned off and asks for a sign-in | The owner has no background sign-in, or it has ended. After signing in, they turn the schedule on again |
+| A schedule says that an administrator must set up background sign-in | `backgroundSignIn` is off, or `automations` is not in `runs` |
+| An API key gets `401` with `background_sign_in_required` | `apiKeys` is in `runs`, and the key's owner has no stored sign-in |
+| The MCP server answers `401` although the exchange worked | The server does not accept the token: check the audience and scopes it expects |
+
+## Servers that people add themselves
+
+By default, only administrators can configure `obo` on a server they add in the app. The permission is [`CONFIGURE_OBO`](/docs/configuration/access_control). LibreChat checks at every use that the person who added the server still has it.
