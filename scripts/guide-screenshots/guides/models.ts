@@ -10,7 +10,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Locator, Page } from 'playwright'
-import { DEMO_USER, mongosh } from '../lib'
+import { DEMO_USER, DESKTOP, mongosh } from '../lib'
 import type { ScriptedReply } from '../lib'
 import type { GuideContext } from './types'
 import { SEED_SCRIPT, blurActive } from './account'
@@ -189,6 +189,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
     return
   }
 
+  await page.setViewportSize({ width: DESKTOP.width, height: 920 })
   const menu = await openPicker(page)
   const openai = await openEndpoint(page, 'OpenAI')
   await snapshot(page, 'picker')
@@ -198,6 +199,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await shoot('model-picker', {
     clip: [page.getByTestId('model-selector-button'), menu, openai],
     padding: 24,
+    paddingBottom: 14,
   })
 
   // --- Pin a model ----------------------------------------------------------
@@ -205,10 +207,15 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await row.hover()
   await page.waitForTimeout(400)
   await snapshot(page, 'pin')
-  await shoot('pin-model', { clip: [menu, openai], padding: 24 })
+  await shoot('pin-model', {
+    clip: [page.getByTestId('model-selector-button'), menu, openai],
+    padding: 24,
+    paddingBottom: 14,
+  })
   await row.getByRole('button', { name: 'Pin' }).click()
   await page.waitForTimeout(600)
   await closeMenus(page)
+  await page.setViewportSize(DESKTOP)
 
   // --- Agents in the picker -------------------------------------------------
   await openPicker(page)
@@ -347,12 +354,18 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await page.reload()
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
   await page.waitForTimeout(1500)
+  await page.setViewportSize({ width: DESKTOP.width, height: 920 })
   const reopened = await openPresets(page)
   await reopened.getByText(/^Default:/).waitFor()
   await firstRow.hover()
   await page.waitForTimeout(400)
   await snapshot(page, 'presets-menu')
-  await shoot('presets-menu', { clip: [page.getByTestId('presets-button'), reopened], padding: 24 })
+  await shoot('presets-menu', {
+    clip: [page.getByTestId('presets-button'), reopened],
+    padding: 24,
+    paddingBottom: 14,
+  })
+  await page.setViewportSize(DESKTOP)
 
   await firstRow.getByRole('button', { name: 'Edit' }).click()
   const edit = page.getByRole('dialog').last()

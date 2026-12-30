@@ -1,5 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { ModelStandIn, base32Decode, extractLink, totp } from './lib'
+import {
+  BROWSER_ARGS,
+  ModelStandIn,
+  base32Decode,
+  browserLaunchOptions,
+  extractLink,
+  totp,
+} from './lib'
+
+describe('browserLaunchOptions', () => {
+  it('always includes font hinting flags and deduplicates custom args', () => {
+    const opts = browserLaunchOptions({
+      executablePath: '/usr/bin/chromium',
+      args: ['--font-render-hinting=none', '--ignore-certificate-errors'],
+    })
+    expect(opts.executablePath).toBe('/usr/bin/chromium')
+    expect(opts.args).toEqual([...BROWSER_ARGS, '--ignore-certificate-errors'])
+  })
+})
 
 describe('totp', () => {
   // RFC 6238 appendix B, SHA-1 secret "12345678901234567890".

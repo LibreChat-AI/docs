@@ -6,7 +6,7 @@ import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { resolve } from 'node:path'
-import type { Locator, Page } from 'playwright'
+import type { LaunchOptions, Locator, Page } from 'playwright'
 import sharp from 'sharp'
 
 export type Theme = 'light' | 'dark'
@@ -14,6 +14,18 @@ export const THEMES: Theme[] = ['light', 'dark']
 
 export const DESKTOP = { width: 1280, height: 800 }
 export const DEVICE_SCALE_FACTOR = 2
+/**
+ * Disables FreeType grid-fitting so Linux headless Chromium preserves subpixel
+ * glyph positioning for Inter and other webfonts instead of snapping advances
+ * to integer pixels.
+ */
+export const BROWSER_ARGS = ['--font-render-hinting=none'] as const
+
+/** Merges guide-specific Chromium launch options with the default font rendering flags. */
+export function browserLaunchOptions(options: LaunchOptions = {}): LaunchOptions {
+  const args = Array.from(new Set([...BROWSER_ARGS, ...(options.args ?? [])]))
+  return { ...options, args }
+}
 /** WebP keeps UI text crisp at this quality while staying well under 100 KB per shot. */
 const WEBP_QUALITY = 82
 
@@ -735,6 +747,8 @@ export interface ShotOptions {
   clip?: Locator | Locator[]
   /** CSS pixels of page around `clip`. */
   padding?: number
+  /** Optional bottom padding override (defaults to `padding`). */
+  paddingBottom?: number
   /** Cuts the shot off this many CSS pixels below its top, to drop empty space. */
   maxHeight?: number
   /** Directory relative to repo root, overriding `public/images/user_guides/<guide>`. */
@@ -774,6 +788,7 @@ export function createShooter(page: Page, guide: string) {
   const written: string[] = []
 
   async function shoot(name: string, options: ShotOptions = {}): Promise<void> {
+    await page.evaluate(() => document.fonts.ready).catch(() => {})
     // SplitText animates letter opacity with react-spring regardless of prefers-reduced-motion.
     await page
       .waitForFunction(
@@ -789,6 +804,7 @@ export function createShooter(page: Page, guide: string) {
       )
       .catch(() => {})
     const padding = options.padding ?? 40
+    const paddingBottom = options.paddingBottom ?? padding
     for (const theme of THEMES) {
       await applyTheme(page, theme)
       let png: Buffer
@@ -802,6 +818,7 @@ export function createShooter(page: Page, guide: string) {
         const viewport = page.viewportSize() ?? DESKTOP
         const x = Math.max(0, box.x - padding)
         const y = Math.max(0, box.y - padding)
+        const topPad = box.y - y
         png = await page.screenshot({
           clip: {
             x,
@@ -809,7 +826,7 @@ export function createShooter(page: Page, guide: string) {
             width: Math.min(viewport.width - x, box.width + padding * 2),
             height: Math.min(
               viewport.height - y,
-              box.height + padding * 2,
+              topPad + box.height + paddingBottom,
               options.maxHeight ?? Number.POSITIVE_INFINITY,
             ),
           },
