@@ -14,6 +14,7 @@ import {
   DEVICE_SCALE_FACTOR,
   MailSink,
   ModelStandIn,
+  browserLaunchOptions,
   createShooter,
   hideDevOverlays,
 } from './lib'
@@ -128,7 +129,9 @@ async function main() {
   await mail.start(smtpPort)
 
   const executablePath = process.env.GUIDE_BROWSER_PATH?.trim() || undefined
-  const browser = await chromium.launch({ ...LAUNCH_OPTIONS[guide], executablePath })
+  const browser = await chromium.launch(
+    browserLaunchOptions({ ...LAUNCH_OPTIONS[guide], executablePath }),
+  )
   const context = await browser.newContext({
     viewport: DESKTOP,
     deviceScaleFactor: DEVICE_SCALE_FACTOR,

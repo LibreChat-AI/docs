@@ -219,7 +219,7 @@ async function createAgent(
     description,
     instructions: 'Write short, structured answers with clear next steps.',
     provider: 'openAI',
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     tools,
     ...extra,
   })

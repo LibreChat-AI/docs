@@ -87,7 +87,7 @@ export default async function discord({ page, baseURL, mongoURI, shoot }: GuideC
         description: 'Answers product and account questions for the support team.',
         instructions: 'Answer briefly and cite the relevant help article.',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
       }),
     })
     if (!res.ok) {

@@ -4,13 +4,13 @@
  * control, and presets (empty menu, save, default, edit).
  *
  * Uses the same server as the `chatting` guide: the OpenAI endpoint points at the model
- * stand-in, and `OPENAI_MODELS` adds `o4-mini` so a reasoning model is in the list (see the
- * README).
+ * stand-in, and `OPENAI_MODELS` lists `gpt-6-luna,gpt-6.2-sol` so a reasoning model is in the list
+ * (see the README).
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Locator, Page } from 'playwright'
-import { DEMO_USER, mongosh } from '../lib'
+import { DEMO_USER, DESKTOP, mongosh } from '../lib'
 import type { ScriptedReply } from '../lib'
 import type { GuideContext } from './types'
 import { SEED_SCRIPT, blurActive } from './account'
@@ -117,7 +117,7 @@ async function createAgent(page: Page): Promise<void> {
         description: 'Gives friendly feedback on drafts',
         instructions: 'Give short, friendly feedback on writing.',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         tools: [],
       }),
     })
@@ -175,7 +175,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   if (process.env.GUIDE_STEPS?.trim() === 'pinned-sidebar') {
     await openPicker(page)
     const openai = await openEndpoint(page, 'OpenAI')
-    const row = openai.getByRole('option', { name: /^gpt-4\.1/ })
+    const row = openai.getByRole('option', { name: /^gpt-6\.2-sol/ })
     await row.hover()
     await page.waitForTimeout(400)
     await row.getByRole('button', { name: 'Pin' }).click()
@@ -189,6 +189,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
     return
   }
 
+  await page.setViewportSize({ width: DESKTOP.width, height: 920 })
   const menu = await openPicker(page)
   const openai = await openEndpoint(page, 'OpenAI')
   await snapshot(page, 'picker')
@@ -198,17 +199,23 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await shoot('model-picker', {
     clip: [page.getByTestId('model-selector-button'), menu, openai],
     padding: 24,
+    paddingBottom: 14,
   })
 
   // --- Pin a model ----------------------------------------------------------
-  const row = openai.getByRole('option', { name: /^gpt-4\.1/ })
+  const row = openai.getByRole('option', { name: /^gpt-6\.2-sol/ })
   await row.hover()
   await page.waitForTimeout(400)
   await snapshot(page, 'pin')
-  await shoot('pin-model', { clip: [menu, openai], padding: 24 })
+  await shoot('pin-model', {
+    clip: [page.getByTestId('model-selector-button'), menu, openai],
+    padding: 24,
+    paddingBottom: 14,
+  })
   await row.getByRole('button', { name: 'Pin' }).click()
   await page.waitForTimeout(600)
   await closeMenus(page)
+  await page.setViewportSize(DESKTOP)
 
   // --- Agents in the picker -------------------------------------------------
   await openPicker(page)
@@ -222,7 +229,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
 
   // --- Search and its empty state -------------------------------------------
   await openPicker(page)
-  await page.keyboard.type('gpt-4')
+  await page.keyboard.type('gpt-6')
   await page.waitForTimeout(800)
   await settle(page, 300)
   await snapshot(page, 'search')
@@ -252,7 +259,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await send(page, 'Write a product description for an insulated water bottle.')
   await waitForReply(page)
   await page.getByText('Water bottle description').first().waitFor({ timeout: 30_000 })
-  await pickModel(page, 'OpenAI', 'gpt-4.1')
+  await pickModel(page, 'OpenAI', 'gpt-6.2-sol')
   await send(page, 'Make it shorter.')
   await page.getByText('Cold for 24 hours, leak-proof').waitFor({ timeout: 60_000 })
   await waitForReply(page)
@@ -262,7 +269,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
 
   // --- Parameters --------------------------------------------------------------
   await newChat(page, baseURL)
-  await pickModel(page, 'OpenAI', 'gpt-4o')
+  await pickModel(page, 'OpenAI', 'gpt-6-luna')
   await page.getByRole('button', { name: 'Parameters' }).first().click()
   const temperature = page.getByRole('slider').first()
   await temperature.waitFor()
@@ -288,7 +295,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
 
   // --- Thinking control for a reasoning model -----------------------------------
   await newChat(page, baseURL)
-  await pickModel(page, 'OpenAI', 'o4-mini')
+  await pickModel(page, 'OpenAI', 'gpt-6.2-sol')
   const thinking = page.getByRole('button', { name: /^Thinking/ }).first()
   await thinking.waitFor({ timeout: 15_000 })
   await thinking.click()
@@ -304,6 +311,7 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
 
   // --- Switch with @ in the message box ------------------------------------------
   await newChat(page, baseURL)
+  await pickModel(page, 'OpenAI', 'gpt-6-luna')
   await page.getByTestId('text-input').click()
   await page.keyboard.type('@gpt')
   await page.waitForTimeout(1000)
@@ -326,9 +334,9 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   })
   await closeMenus(page)
 
-  await pickModel(page, 'OpenAI', 'gpt-4o')
+  await pickModel(page, 'OpenAI', 'gpt-6-luna')
   await savePreset(page, 'Product copywriter', 'save-preset', shoot)
-  await pickModel(page, 'OpenAI', 'gpt-4.1')
+  await pickModel(page, 'OpenAI', 'gpt-6.2-sol')
   await savePreset(page, 'Code reviewer')
 
   await openPresets(page)
@@ -346,12 +354,18 @@ export default async function models({ page, baseURL, mongoURI, shoot, startMode
   await page.reload()
   await page.getByTestId('text-input').waitFor({ timeout: 30_000 })
   await page.waitForTimeout(1500)
+  await page.setViewportSize({ width: DESKTOP.width, height: 920 })
   const reopened = await openPresets(page)
   await reopened.getByText(/^Default:/).waitFor()
   await firstRow.hover()
   await page.waitForTimeout(400)
   await snapshot(page, 'presets-menu')
-  await shoot('presets-menu', { clip: [page.getByTestId('presets-button'), reopened], padding: 24 })
+  await shoot('presets-menu', {
+    clip: [page.getByTestId('presets-button'), reopened],
+    padding: 24,
+    paddingBottom: 14,
+  })
+  await page.setViewportSize(DESKTOP)
 
   await firstRow.getByRole('button', { name: 'Edit' }).click()
   const edit = page.getByRole('dialog').last()

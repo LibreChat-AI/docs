@@ -37,7 +37,7 @@ export default async function subagents({ page, baseURL, mongoURI, shoot }: Guid
             description,
             instructions,
             provider: 'openAI',
-            model: 'gpt-4o',
+            model: 'gpt-6-luna',
           }),
         })
         if (!res.ok) throw new Error(`Creating agent "${name}" failed: ${res.status}`)

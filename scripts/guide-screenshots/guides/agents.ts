@@ -237,7 +237,7 @@ async function toolRatingDoubt({ page, baseURL, mongoURI, shoot }: GuideContext)
         name: 'Build Helper',
         description: 'Inspects recent CI runs and build logs',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         instructions: 'Check recent builds and explain test failures.',
       }),
     })
@@ -285,7 +285,7 @@ async function toolCallNoResult({ page, baseURL, shoot }: GuideContext): Promise
         name: 'Trip Planner',
         description: 'Checks weather, bookings, and calendars for upcoming trips',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         instructions: 'Check the trip tools and summarize what came back.',
         tools: ['list_bookings_mcp_notes', 'fetch_weather_mcp_notes', 'archive_notes_mcp_notes'],
         tool_options: {
@@ -340,7 +340,7 @@ async function askUserQuestions({ page, baseURL, shoot }: GuideContext): Promise
         name: 'Release Assistant',
         description: 'Asks clarifying questions before running a release',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         instructions: 'Ask the user for details before deploying.',
         tools: ['ask_user_question'],
       }),
@@ -399,7 +399,7 @@ async function agentSecrets({ page, baseURL, mongoURI, shoot }: GuideContext): P
         name: 'Release Helper',
         description: 'Checks package registries and gathers release notes',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         instructions: 'Check package status and search release docs when asked.',
         tools: ['execute_code', 'tavily_search_results_json', 'sys__all__sys_mcp_city_weather'],
       }),
@@ -559,7 +559,7 @@ async function agentChatStart({ page, shoot }: GuideContext): Promise<void> {
       .hover()
     await page.waitForTimeout(500)
     await page
-      .getByRole('option', { name: /^gpt-4o( |$)/ })
+      .getByRole('option', { name: /^gpt-6-luna( |$)/ })
       .first()
       .click()
     await page.waitForTimeout(600)
@@ -679,7 +679,7 @@ export default async function agents(ctx: GuideContext) {
     await page.waitForTimeout(600)
     await snapshot(page, 'model-picker')
     await page
-      .getByRole('option', { name: /^gpt-4o( |$)/ })
+      .getByRole('option', { name: /^gpt-6-luna( |$)/ })
       .first()
       .click()
     await page.waitForTimeout(1200)

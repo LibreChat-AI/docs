@@ -316,7 +316,7 @@ async function createAreaEditAgent(page: Page): Promise<string> {
         description: 'Creates and edits illustrations and photos',
         instructions: 'Help the user edit images with OpenAI Image Tools.',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         tools: ['image_gen_oai'],
       }),
     })
