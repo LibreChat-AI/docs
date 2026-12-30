@@ -114,7 +114,7 @@ async function createImageAgent(page: GuideContext['page']): Promise<string> {
         description: 'Creates and edits illustrations and posters',
         instructions: 'Help the user create posters and images using your image generation tool.',
         provider: 'openAI',
-        model: 'gpt-4o',
+        model: 'gpt-6-luna',
         tools: ['image_gen_oai'],
       }),
     })

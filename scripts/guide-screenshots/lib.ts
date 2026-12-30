@@ -6,7 +6,7 @@ import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { resolve } from 'node:path'
-import type { Locator, Page } from 'playwright'
+import type { LaunchOptions, Locator, Page } from 'playwright'
 import sharp from 'sharp'
 
 export type Theme = 'light' | 'dark'
@@ -14,6 +14,18 @@ export const THEMES: Theme[] = ['light', 'dark']
 
 export const DESKTOP = { width: 1280, height: 800 }
 export const DEVICE_SCALE_FACTOR = 2
+/**
+ * Disables FreeType grid-fitting so Linux headless Chromium preserves subpixel
+ * glyph positioning for Inter and other webfonts instead of snapping advances
+ * to integer pixels.
+ */
+export const BROWSER_ARGS = ['--font-render-hinting=none'] as const
+
+/** Merges guide-specific Chromium launch options with the default font rendering flags. */
+export function browserLaunchOptions(options: LaunchOptions = {}): LaunchOptions {
+  const args = Array.from(new Set([...BROWSER_ARGS, ...(options.args ?? [])]))
+  return { ...options, args }
+}
 /** WebP keeps UI text crisp at this quality while staying well under 100 KB per shot. */
 const WEBP_QUALITY = 82
 
@@ -337,7 +349,8 @@ export class ModelStandIn {
       )
       return
     }
-    if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+    const isResponses = req.method === 'POST' && Boolean(req.url?.endsWith('/responses'))
+    if (req.method !== 'POST' || (!req.url?.endsWith('/chat/completions') && !isResponses)) {
       const data = (this.options.models ?? []).map((id) => ({
         id,
         object: 'model',
@@ -351,22 +364,55 @@ export class ModelStandIn {
       return
     }
     const body = JSON.parse(raw || '{}')
-    const messages: ChatMessage[] = body.messages ?? []
-    const model = String(body.model ?? 'gpt-4o')
-    const all = messages.map(messageText).join('\n')
+    const inputItems: Array<Record<string, unknown>> = isResponses
+      ? Array.isArray(body.input)
+        ? body.input
+        : typeof body.input === 'string'
+          ? [{ role: 'user', content: body.input }]
+          : []
+      : []
+    const messages: ChatMessage[] = isResponses
+      ? inputItems
+          .filter((item) => typeof item.role === 'string')
+          .map((item) => ({ role: String(item.role), content: item.content }))
+      : (body.messages ?? [])
+    const model = String(body.model ?? 'gpt-6-luna')
+    const all = [
+      ...(typeof body.instructions === 'string' ? [body.instructions] : []),
+      ...messages.map(messageText),
+    ].join('\n')
+
+    const sendResponse = (
+      content: string,
+      tools?: { name: string; args: string }[],
+      wordDelayMs?: number,
+      dropAfterWords?: number,
+    ) =>
+      isResponses
+        ? this.completeResponses(
+            res,
+            body.stream,
+            model,
+            content,
+            tools,
+            wordDelayMs,
+            dropAfterWords,
+          )
+        : this.complete(res, body.stream, model, content, tools, wordDelayMs, dropAfterWords)
 
     // Title requests carry the whole conversation in one prompt.
     if (/concise.*title|title.*5 words/i.test(all)) {
       const reply = this.find(all)
       if (body.tools?.length) {
-        const name = body.tools[0].function?.name ?? 'extract'
+        const name = body.tools[0].function?.name ?? body.tools[0].name ?? 'extract'
         const args = JSON.stringify({ language: 'English', title: reply.title })
-        return this.complete(res, body.stream, model, '', [{ name, args }])
+        return sendResponse('', [{ name, args }])
       }
-      const content = body.response_format
-        ? JSON.stringify({ language: 'English', title: reply.title })
-        : reply.title
-      return this.complete(res, body.stream, model, content)
+      const content =
+        body.response_format || body.text?.format
+          ? JSON.stringify({ language: 'English', title: reply.title })
+          : reply.title
+      return sendResponse(content)
     }
 
     const lastUser = [...messages].reverse().find((m) => m.role === 'user')
@@ -394,11 +440,14 @@ export class ModelStandIn {
       res.end(JSON.stringify({ error: { message: 'The model refused the request.' } }))
       return
     }
-    const afterTool = messages[messages.length - 1]?.role === 'tool'
+    const afterTool = isResponses
+      ? inputItems[inputItems.length - 1]?.type === 'function_call_output'
+      : messages[messages.length - 1]?.role === 'tool'
     const requestedTools = reply.toolCalls ?? (reply.toolCall ? [reply.toolCall] : [])
     if (requestedTools.length > 0 && !afterTool) {
       const offered: string[] = (body.tools ?? []).map(
-        (tool: { function?: { name?: string } }) => tool.function?.name ?? '',
+        (tool: { name?: string; function?: { name?: string } }) =>
+          tool.function?.name ?? tool.name ?? '',
       )
       const matched = requestedTools
         .map((requested) => {
@@ -411,7 +460,7 @@ export class ModelStandIn {
         })
         .filter((one): one is { name: string; args: string } => one != null)
       if (matched.length > 0) {
-        return this.complete(res, body.stream, model, reply.toolCall?.preface ?? '', matched)
+        return sendResponse(reply.toolCall?.preface ?? '', matched)
       }
     }
     this.served.set(reply, attempt + 1)
@@ -420,7 +469,170 @@ export class ModelStandIn {
       typeof reply.dropAfterWords === 'function'
         ? reply.dropAfterWords(attempt)
         : reply.dropAfterWords
-    return this.complete(res, body.stream, model, answer, undefined, reply.wordDelayMs, dropAfter)
+    return sendResponse(answer, undefined, reply.wordDelayMs, dropAfter)
+  }
+
+  private async completeResponses(
+    res: ServerResponse,
+    stream: boolean | undefined,
+    model: string,
+    content: string,
+    tools?: { name: string; args: string }[],
+    wordDelayMs = 25,
+    dropAfterWords?: number,
+  ): Promise<void> {
+    const now = Date.now()
+    const respId = `resp_guide_${now}`
+    const itemId = `msg_guide_${now}`
+    const usage = { input_tokens: 20, output_tokens: 40, total_tokens: 60 }
+    const includeMessage = Boolean(content) || !tools?.length
+    const toolItems = (tools ?? []).map((tool, index) => ({
+      id: `fc_guide_${now}_${index}`,
+      call_id: `call_guide_${now}_${index}`,
+      type: 'function_call' as const,
+      status: 'completed' as const,
+      name: tool.name,
+      arguments: tool.args,
+    }))
+    const outputItems: Record<string, unknown>[] = []
+    if (includeMessage) {
+      outputItems.push({
+        id: itemId,
+        type: 'message',
+        status: 'completed',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: content, annotations: [] }],
+      })
+    }
+    outputItems.push(...toolItems)
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: respId,
+          object: 'response',
+          status: 'completed',
+          model,
+          output: outputItems,
+          usage,
+        }),
+      )
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+    res.flushHeaders()
+    const ev = (name: string, data: Record<string, unknown>) =>
+      res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+    ev('response.created', {
+      type: 'response.created',
+      response: { id: respId, object: 'response', status: 'in_progress', model, output: [] },
+    })
+    let outputIndex = 0
+    if (includeMessage) {
+      ev('response.output_item.added', {
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: {
+          id: itemId,
+          type: 'message',
+          status: 'in_progress',
+          role: 'assistant',
+          content: [],
+        },
+      })
+      ev('response.content_part.added', {
+        type: 'response.content_part.added',
+        item_id: itemId,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: '', annotations: [] },
+      })
+      let sentWords = 0
+      for (const word of content.match(/\S+\s*/g) ?? []) {
+        if (res.destroyed) return
+        ev('response.output_text.delta', {
+          type: 'response.output_text.delta',
+          item_id: itemId,
+          output_index: outputIndex,
+          content_index: 0,
+          delta: word,
+        })
+        sentWords += 1
+        if (dropAfterWords != null && sentWords >= dropAfterWords) {
+          await new Promise((r) => setTimeout(r, 800))
+          res.destroy()
+          return
+        }
+        await new Promise((r) => setTimeout(r, wordDelayMs))
+      }
+      ev('response.output_text.done', {
+        type: 'response.output_text.done',
+        item_id: itemId,
+        output_index: outputIndex,
+        content_index: 0,
+        text: content,
+      })
+      ev('response.content_part.done', {
+        type: 'response.content_part.done',
+        item_id: itemId,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: content, annotations: [] },
+      })
+      ev('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item: {
+          id: itemId,
+          type: 'message',
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: content, annotations: [] }],
+        },
+      })
+      outputIndex += 1
+    }
+    for (const toolItem of toolItems) {
+      ev('response.output_item.added', {
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: {
+          ...toolItem,
+          status: 'in_progress',
+          arguments: '',
+        },
+      })
+      ev('response.function_call_arguments.delta', {
+        type: 'response.function_call_arguments.delta',
+        item_id: toolItem.id,
+        output_index: outputIndex,
+        delta: toolItem.arguments,
+      })
+      ev('response.function_call_arguments.done', {
+        type: 'response.function_call_arguments.done',
+        item_id: toolItem.id,
+        output_index: outputIndex,
+        arguments: toolItem.arguments,
+      })
+      ev('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item: toolItem,
+      })
+      outputIndex += 1
+    }
+    ev('response.completed', {
+      type: 'response.completed',
+      response: {
+        id: respId,
+        object: 'response',
+        status: 'completed',
+        model,
+        output: outputItems,
+        usage,
+      },
+    })
+    res.end()
   }
 
   private async complete(
@@ -535,6 +747,8 @@ export interface ShotOptions {
   clip?: Locator | Locator[]
   /** CSS pixels of page around `clip`. */
   padding?: number
+  /** Optional bottom padding override (defaults to `padding`). */
+  paddingBottom?: number
   /** Cuts the shot off this many CSS pixels below its top, to drop empty space. */
   maxHeight?: number
   /** Directory relative to repo root, overriding `public/images/user_guides/<guide>`. */
@@ -574,6 +788,7 @@ export function createShooter(page: Page, guide: string) {
   const written: string[] = []
 
   async function shoot(name: string, options: ShotOptions = {}): Promise<void> {
+    await page.evaluate(() => document.fonts.ready).catch(() => {})
     // SplitText animates letter opacity with react-spring regardless of prefers-reduced-motion.
     await page
       .waitForFunction(
@@ -589,6 +804,7 @@ export function createShooter(page: Page, guide: string) {
       )
       .catch(() => {})
     const padding = options.padding ?? 40
+    const paddingBottom = options.paddingBottom ?? padding
     for (const theme of THEMES) {
       await applyTheme(page, theme)
       let png: Buffer
@@ -602,6 +818,7 @@ export function createShooter(page: Page, guide: string) {
         const viewport = page.viewportSize() ?? DESKTOP
         const x = Math.max(0, box.x - padding)
         const y = Math.max(0, box.y - padding)
+        const topPad = box.y - y
         png = await page.screenshot({
           clip: {
             x,
@@ -609,7 +826,7 @@ export function createShooter(page: Page, guide: string) {
             width: Math.min(viewport.width - x, box.width + padding * 2),
             height: Math.min(
               viewport.height - y,
-              box.height + padding * 2,
+              topPad + box.height + paddingBottom,
               options.maxHeight ?? Number.POSITIVE_INFINITY,
             ),
           },

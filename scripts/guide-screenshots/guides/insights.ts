@@ -73,7 +73,7 @@ export default async function insights({ page, baseURL, mongoURI, shoot }: Guide
       description,
       instructions: `Assist the team as ${name}.`,
       provider: 'openAI',
-      model: 'gpt-4o',
+      model: 'gpt-6-luna',
     }).then((res) => res.id)
 
   const createPrompt = (name: string, oneliner: string, text: string) =>

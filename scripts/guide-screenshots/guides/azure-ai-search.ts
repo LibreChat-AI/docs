@@ -24,7 +24,7 @@ export default async function azureAiSearch(ctx: GuideContext): Promise<void> {
         description: 'Searches the demo hotel catalog in Azure AI Search.',
         instructions: 'Use Azure AI Search to answer hotel questions.',
         provider: 'openAI',
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
         tools: ['azure-ai-search'],
       }),
     })

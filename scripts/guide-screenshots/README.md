@@ -52,18 +52,18 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
 
 1. **A LibreChat dev instance** on current `dev`, started the usual way (`lc` in a LibreChat worktree), with these server settings on top of the defaults:
 
-   | Setting                                             | Value                                | Why                                                                  |
-   | --------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------- |
-   | `ALLOW_REGISTRATION`                                | `true`                               | The guide signs up through the UI                                    |
-   | `ALLOW_EMAIL_LOGIN`                                 | `true`                               | Email and password sign-in                                           |
-   | `ALLOW_SOCIAL_LOGIN`                                | `false`                              | Keeps sign-in shots free of provider buttons                         |
-   | `EMAIL_HOST` / `EMAIL_PORT`                         | `127.0.0.1` / `2525`                 | Sends verification and reset mail to the script's built-in mail sink |
-   | `EMAIL_FROM`                                        | `noreply@example.com`                | Required for email to be enabled                                     |
-   | `ENFORCE_TWO_FACTOR_AUTHENTICATION`                 | `true`                               | Shows the two-factor setup screens on first sign-in                  |
-   | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_KEY` | `user_provided`                      | Lists the providers in the model picker without real keys            |
-   | `OPENAI_MODELS`                                     | `gpt-4o,gpt-4o-mini,gpt-4.1`         | Public model names only                                              |
-   | `ANTHROPIC_MODELS`                                  | `claude-sonnet-4-5,claude-haiku-4-5` | Public model names only                                              |
-   | `GOOGLE_MODELS`                                     | `gemini-2.5-flash,gemini-2.5-pro`    | Public model names only                                              |
+   | Setting                                             | Value                    | Why                                                                  |
+   | --------------------------------------------------- | ------------------------ | -------------------------------------------------------------------- |
+   | `ALLOW_REGISTRATION`                                | `true`                   | The guide signs up through the UI                                    |
+   | `ALLOW_EMAIL_LOGIN`                                 | `true`                   | Email and password sign-in                                           |
+   | `ALLOW_SOCIAL_LOGIN`                                | `false`                  | Keeps sign-in shots free of provider buttons                         |
+   | `EMAIL_HOST` / `EMAIL_PORT`                         | `127.0.0.1` / `2525`     | Sends verification and reset mail to the script's built-in mail sink |
+   | `EMAIL_FROM`                                        | `noreply@example.com`    | Required for email to be enabled                                     |
+   | `ENFORCE_TWO_FACTOR_AUTHENTICATION`                 | `true`                   | Shows the two-factor setup screens on first sign-in                  |
+   | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_KEY` | `user_provided`          | Lists the providers in the model picker without real keys            |
+   | `OPENAI_MODELS`                                     | `gpt-6-luna,gpt-6.2-sol` | Public model names only                                              |
+   | `ANTHROPIC_MODELS`                                  | `claude-sonnet-5-6`      | Public model names only                                              |
+   | `GOOGLE_MODELS`                                     | `gemini-3.8-flash`       | Public model names only                                              |
 
    No `librechat.yaml` is needed. Leave the account theme on its default (System): the script switches light and dark through the browser's color scheme.
 
@@ -97,7 +97,7 @@ The script drives a real LibreChat in Chromium. It creates a neutral demo accoun
    | --------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------- |
    | `mcpServers.helpdesk`                   | a stdio MCP server with one `update_ticket` tool                               | The tool the agent calls                            |
    | `endpoints.agents.toolApproval`         | `enabled: true`, `allow: ['mcp:helpdesk:*']`, one hook whose module is missing | Only the failed hook asks, so its reason shows      |
-   | `OPENAI_REVERSE_PROXY`, `OPENAI_MODELS` | an OpenAI-compatible stub, `gpt-4o-mini`                                       | Answers the first turn with an `update_ticket` call |
+   | `OPENAI_REVERSE_PROXY`, `OPENAI_MODELS` | an OpenAI-compatible stub, `gpt-6-luna`                                        | Answers the first turn with an `update_ticket` call |
 
    `fixtures/tool-approval/` has all three: `librechat.yaml` (replace `${HELPDESK_MCP_SCRIPT}` with the absolute path of `mcp-helpdesk.mjs`, copied into the LibreChat checkout so it can import `@modelcontextprotocol/sdk`), `mcp-helpdesk.mjs`, and `mock-openai.mjs` (`MOCK_PORT=4999 node mock-openai.mjs`, then `OPENAI_REVERSE_PROXY=http://127.0.0.1:4999/v1`).
 
@@ -137,7 +137,7 @@ Every run starts by deleting the demo account, so it can be repeated. Run it aga
 | `ALLOW_SOCIAL_LOGIN`                       | `false`                            | No provider buttons                                          |
 | `OPENAI_API_KEY`                           | any placeholder, such as `sk-demo` | The stand-in accepts any key                                 |
 | `OPENAI_REVERSE_PROXY`                     | `http://127.0.0.1:4010/v1`         | Sends OpenAI requests to the stand-in                        |
-| `OPENAI_MODELS`                            | `gpt-4o,gpt-4o-mini,gpt-4.1`       | Public model names only; the guide chats with `gpt-4o`       |
+| `OPENAI_MODELS`                            | `gpt-6-luna,gpt-6.2-sol`           | Public model names only; the guide chats with `gpt-6-luna`   |
 | `SEARCH`, `MEILI_HOST`, `MEILI_MASTER_KEY` | `true`, a local Meilisearch        | Message search; without it the search step has no search box |
 
 Set `interface.contextCost: true` in `librechat.yaml` so the context popover shows **Last response** and **Cost so far**. Leave email unset, so new accounts need no verification, and leave two-factor authentication optional. The Anthropic and Google settings above can stay as they are. The run also seeds one generic Slack-origin conversation (`#general` in `acme-demo`) directly in MongoDB to capture the sidebar Slack mark, header chip, and **Open in Slack** button. With built client assets (`client/dist/index.html`) served directly by the backend and `interface.updateNotice: true` (default), it also simulates a newer `x-app-revision` response header to capture the sidebar update line and the collapsed rail update popover (`GUIDE_STEPS=update-notice`).
@@ -148,8 +148,8 @@ Set `interface.contextCost: true` in `librechat.yaml` so the context popover sho
 
 ## The `models` guide
 
-`pnpm guide-shots models
-pnpm guide-shots model-providers` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with one change: add `o4-mini` to `OPENAI_MODELS` (`gpt-4o,gpt-4o-mini,gpt-4.1,o4-mini`), so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
+`pnpm guide-shots models`
+`pnpm guide-shots model-providers` shoots the model picker, pinned models, a mid-chat model switch, the Parameters panel, the Thinking control, and presets. It uses the same server and model stand-in as the `chatting` guide, with `OPENAI_MODELS=gpt-6-luna,gpt-6.2-sol` so a model with a thinking control is in the list. Keep the Anthropic and Google keys `user_provided` so those endpoints show their **Set API key** gear. The run creates a **Writing Coach** agent and two presets through the app, and needs no search service.
 
 ## The `files` guide
 

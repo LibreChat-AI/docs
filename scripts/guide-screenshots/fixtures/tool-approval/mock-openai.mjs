@@ -12,7 +12,7 @@ http
     req.on('end', () => {
       console.log('[mock]', req.method, req.url)
       if (req.url.endsWith('/models'))
-        return send(res, { object: 'list', data: [{ id: 'gpt-4o-mini', object: 'model' }] })
+        return send(res, { object: 'list', data: [{ id: 'gpt-6-luna', object: 'model' }] })
       if (!req.url.endsWith('/chat/completions')) {
         res.writeHead(404)
         return res.end('{}')
