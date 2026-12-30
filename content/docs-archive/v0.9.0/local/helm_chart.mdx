@@ -1,0 +1,293 @@
+---
+title: Helm Chart
+seoTitle: Deploy LibreChat on Kubernetes with Helm
+icon: Ship
+description: 'Deploy LibreChat on Kubernetes with its Helm chart: create the secrets, set your values, configure ingress TLS and the Admin Panel URL, and upgrade safely.'
+---
+
+This guide covers deploying LibreChat on Kubernetes using the official Helm chart. Adjust the values below for your cluster.
+
+Community-contributed charts are listed under [Community Helm Charts](#community-helm-charts).
+
+## Prerequisites
+
+- A running Kubernetes cluster
+- Local installations of `kubectl` and `helm`
+
+## Configuration
+
+**1. Create the credentials Secret**
+
+Use the [Credentials Generator](/v0.9.0/docs/toolkit/credentials-generator) to create values for `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, and `MEILI_MASTER_KEY`.
+
+Save them in a Kubernetes **Secret** (an object that stores sensitive data) in your target namespace. If you change the Secret name, update your Helm values to match:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: librechat-credentials-env
+  namespace: <librechat-chart-namespace>
+type: Opaque
+stringData:
+  CREDS_KEY: <generated value>
+  CREDS_IV: <generated value>
+  JWT_SECRET: <generated value>
+  JWT_REFRESH_SECRET: <generated value>
+  MEILI_MASTER_KEY: <generated value>
+```
+
+Use permanent values and mount the same Secret into every replica. Do not rely on pod-local or ephemeral filesystem credentials in Kubernetes. Changing these values can invalidate sessions and make existing encrypted records unreadable.
+
+The Secret named by `global.librechat.existingSecretName` must exist before LibreChat starts. A missing or misspelled Secret blocks pod startup instead of falling back to temporary pod-local credentials.
+
+The chart does not validate the keys inside that Secret, so confirm it includes `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET`, and `JWT_REFRESH_SECRET`.
+
+Set `global.librechat.existingSecretName: ""` only when every LibreChat credential is supplied another way:
+
+- **`librechat.configEnv`:** accepts plain string values for a **ConfigMap** (an object for non-sensitive settings).
+- **`global.librechat.env`:** accepts Kubernetes environment entries such as `valueFrom.secretKeyRef`. Prefer Secret references in production.
+
+Bundled Meilisearch reads `meilisearch.auth.existingMasterKeySecret` separately. It defaults to `librechat-credentials-env` and must hold the same `MEILI_MASTER_KEY` given to LibreChat.
+
+Clearing `global.librechat.existingSecretName` does not clear this Meilisearch reference. If you disable bundled Meilisearch, configure your external search service and its credentials separately.
+
+When bundled Meilisearch is enabled, the chart sets `SEARCH=true` so search and index sync work automatically. Any `SEARCH` value you set in `librechat.configEnv` or `global.librechat.env` takes precedence.
+
+**2. Add LLM provider API keys**
+
+Add any required provider API keys to the same Secret:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: librechat-credentials-env
+  namespace: <librechat-chart-namespace>
+type: Opaque
+stringData:
+  CREDS_KEY: <same generated value as above>
+  CREDS_IV: <same generated value as above>
+  JWT_SECRET: <same generated value as above>
+  JWT_REFRESH_SECRET: <same generated value as above>
+  MEILI_MASTER_KEY: <same generated value as above>
+  OPENAI_API_KEY: <your secret value>
+```
+
+**3. Apply the Secret to the cluster**
+
+Save the full Secret manifest as `librechat-credentials.yaml` with your target namespace, then apply it:
+
+```bash
+kubectl apply -f librechat-credentials.yaml
+```
+
+**4. Check the health probes**
+
+Kubernetes uses **probes** (periodic HTTP checks) to see whether a pod is alive and ready for traffic:
+
+- **Readiness probe (`/readyz`):** returns `503` during startup, while Redis is enabled but disconnected, and during shutdown, so traffic reaches only ready pods.
+- **Liveness probe (`/health`):** checks whether the process is alive without depending on Redis.
+
+Charts before 3.2.4 used `/health` for readiness too. If you run an older chart or override probes, set them like this (`/livez` is also available for liveness):
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+```
+
+See [Redis health checks](/v0.9.0/docs/configuration/redis#health-checks) for what each endpoint reports.
+
+**5. Allow time for a graceful shutdown**
+
+When a pod receives `SIGTERM`, LibreChat shuts down in stages:
+
+- Marks itself not ready and stops admitting new chats (new chat starts on a draining pod receive a retryable `503`; Stop keeps working).
+- Waits for active provider streams to finish draining. Idle HTTP connections from open pages close every 500 ms without interrupting active requests. Pods stop once active work finishes.
+- Claims and finalizes remaining runs, promotes queued steers, and force-exits after 60 seconds.
+
+`terminationGracePeriodSeconds` defaults to `75` so Kubernetes waits past that 60-second budget. A `preStop` hook in `lifecycle` runs before `SIGTERM` and shares this grace period, so add its duration on top.
+
+Setting `terminationGracePeriodSeconds` to `null` falls back to Kubernetes's 30-second default. If Kubernetes kills the pod early, its runs go unclaimed. With Redis, another replica recovers them only after the stale reap (about 20 minutes); without Redis, queued steers are lost.
+
+### Trust proxy
+
+The **ingress** (the cluster's HTTP router) puts a proxy in front of LibreChat, and the chart does not set `TRUST_PROXY`.
+
+With one ingress controller and no other proxy in front, set `TRUST_PROXY` to `"1"`. Keep the quotes because ConfigMap values are strings:
+
+```yaml
+librechat:
+  configEnv:
+    TRUST_PROXY: "1"
+```
+
+Without it, LibreChat sees the ingress controller's IP for every request. Per-IP rate limits and bans then affect all users at once.
+
+See [Trust proxy](/v0.9.0/docs/configuration/dotenv#trust-proxy) for multi-proxy chains and protecting against spoofed headers. If you expose LibreChat through a Service with no proxy in front, leave it unset (the default is `0` since v0.9.0).
+
+### Service and RAG API options
+
+The ingress is enabled by default. To expose LibreChat through a `LoadBalancer` Service instead, set `service.type: LoadBalancer`.
+
+You can also set `service.loadBalancerClass` to target a specific controller (such as `tailscale` or `io.cilium/l2-announcer`). The chart omits that field unless `service.type` is `LoadBalancer` and the class is non-empty.
+
+The `librechat-rag-api` subchart leaves the RAG API pod's **ServiceAccount** (the pod's cluster identity) unset by default. To attach workload identity (such as EKS Pod Identity, IRSA, or GKE Workload Identity), set `serviceAccount` under `librechat-rag-api` (or at the root when deploying `helm/librechat-rag-api` standalone):
+
+```yaml
+librechat-rag-api:
+  enabled: true
+  serviceAccount:
+    create: true
+    automount: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/rag-api
+    # Optional: override the generated name, or set create: false with
+    # name: <existing-sa> to bind an existing ServiceAccount.
+    name: ""
+```
+
+Since v0.9.0, larger deployments can run agent runs and `stdio` MCP servers in a separate Deployment by setting `agentHost.enabled: true`. See [Agent Host](/v0.9.0/docs/configuration/agent_host#setup-with-helm-kubernetes).
+
+## Install Helm Chart
+
+Install the official chart with default values:
+
+```bash
+helm install <deployment-name> oci://ghcr.io/librechat-ai/librechat-chart/librechat
+```
+
+<details>
+  <summary>Development version</summary>
+
+From the LibreChat repository root, run:
+
+```bash
+helm install <deployment-name> ./helm/librechat
+```
+
+</details>
+
+To customize settings, check the default [values file](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml) and create your own `values.yaml` with only the keys you want to override.
+
+Then install the chart with your overrides:
+
+```bash
+helm install librechat oci://ghcr.io/librechat-ai/librechat-chart/librechat --values <values-override-file>
+```
+
+Once the release is up and reachable, follow [Your First Chat](/v0.9.0/docs/quick_start/first_chat) to create an account, add a model API key, and send your first message.
+
+## Uninstall the Helm Chart
+
+To remove a release, run:
+
+```bash
+helm uninstall <deployment-name>
+```
+
+For example:
+
+```bash
+helm uninstall librechat
+```
+
+## Upgrading to chart 3.x
+
+Chart 3.0.0 turns authentication on by default for the bundled MongoDB and Redis subcharts.
+
+Generated passwords stay in the subchart Secrets and reach LibreChat through `secretKeyRef` (`MONGODB_ROOT_PASSWORD`, `REDIS_PASSWORD`). The Deployment builds `MONGO_URI` automatically.
+
+Custom MongoDB root passwords must be URL-safe because they are embedded in `MONGO_URI`.
+
+Use these overrides when your setup differs from the bundled defaults:
+
+- **External database:** set `librechat.configEnv.MONGO_URI` or `librechat.configEnv.REDIS_URI`.
+- **Restore unauthenticated bundled databases:** set `mongodb.auth.enabled=false` or `redis.auth.enabled=false` only when you need the old behavior.
+- **Database URIs in `global.librechat.existingSecretName`:** set `librechat.injectBundledCredentials.mongodb=false` (for `MONGO_URI`) or `librechat.injectBundledCredentials.redis=false` (for `REDIS_URI` or `REDIS_PASSWORD`). The chart cannot inspect your Secret, so generated values would otherwise override it. These two flags are independent.
+- **Matching bundled passwords:** if you still run bundled MongoDB or Redis alongside your own Secret, point `mongodb.auth.existingSecret` or `redis.auth.existingSecret` at it, or set the matching `auth` password. Otherwise the database keeps its generated password and LibreChat fails to authenticate.
+
+Pods read credentials only at startup. After rotating a database password, restart every Deployment that reads it:
+
+```bash
+kubectl rollout restart deployment/<release>-librechat
+```
+
+### Keeping the generated passwords across upgrades
+
+With the defaults, the subcharts generate passwords on first install. Later `helm upgrade` runs fail with `PASSWORDS ERROR` unless you repeat those passwords or point `mongodb.auth.existingSecret` and `redis.auth.existingSecret` at Secrets you manage.
+
+Read the current MongoDB password and pass it on each upgrade:
+
+```bash
+kubectl get secret <release>-mongodb -o jsonpath='{.data.mongodb-root-password}' | base64 -d
+helm upgrade <release> ... --set-string mongodb.auth.rootPassword=<password>
+```
+
+Do the same for Redis using `redis-password` from the `<release>-redis` Secret and `--set-string redis.auth.password=<password>`.
+
+With `mongodb.architecture=replicaset`, also read `mongodb-replica-set-key` from the `<release>-mongodb` Secret and pass `--set-string mongodb.auth.replicaSetKey=<key>`.
+
+### Upgrading from an unauthenticated bundled MongoDB
+
+Releases installed before authentication became the default have a data volume with no root user. Upgrading does not re-initialize existing data, so LibreChat cannot authenticate after `helm upgrade`.
+
+Choose one path before upgrading:
+
+1. **Keep the old unauthenticated setup:** pass `--set mongodb.auth.enabled=false`.
+2. **Create the root user first:** on the running pre-upgrade MongoDB pod, run `mongosh admin --eval 'db.createUser({user: "<rootUser>", pwd: "<password>", roles: ["root"]})'`. Here `<rootUser>` is `mongodb.auth.rootUser` (`root` by default), and `<password>` must be URL-safe.
+
+If you choose path 2, upgrade with `--set-string mongodb.auth.rootPassword=<password>` (and the same `mongodb.auth.rootUser` if changed), and repeat that password on every later upgrade. Upgrading without `mongodb.auth.rootPassword` fails with `PASSWORDS ERROR` because no Secret exists yet.
+
+The chart cannot detect an unauthenticated volume at render time, so `NOTES.txt` prints a reminder on every upgrade with authentication enabled.
+
+### Ingress TLS
+
+The ingress is enabled by default. Set `ingress.tls` (with `secretName` and `hosts`) on any non-local install.
+
+`helm install` prints a warning for every ingress host not covered by an `ingress.tls` entry, because plain HTTP exposes credentials and session cookies.
+
+### Admin panel URL
+
+Set `librechat.adminPanelUrl` to the Admin Panel base URL used for OAuth/SSO redirects. It may include a path, but must not end with a trailing `/`. See [Admin Panel](/v0.9.0/docs/features/admin_panel).
+
+```yaml
+librechat:
+  adminPanelUrl: https://admin.example.com/admin
+```
+
+### Reusing values from older releases
+
+`helm upgrade --reuse-values` to the chart of v0.9.0 (`3.2.7`, RAG API chart `0.5.5`) works when the release was installed with the chart from v0.8.9: settings missing from the older values receive the chart defaults, and default values themselves did not change.
+
+In `values.yaml`, the `agentHost` settings and `terminationGracePeriodSeconds` (`75`) are now comments applied by the templates, so `helm show values` shows them only as comments.
+
+## Migrate 1.x -> 2.x
+
+If you used the chart before version 2.x, update your `values.yaml` structure:
+
+1. Move environment settings under `librechat.configEnv`:
+
+```diff
+- env:
+-     ALLOW_EMAIL_LOGIN: "true"
+-     ALLOW_REGISTRATION: "true"
++ librechat:
++   configEnv:
++     ALLOW_REGISTRATION: "true"
++     ALLOW_EMAIL_LOGIN: "true"
+```
+
+2. Combine all Secret values into a single Secret as shown in [Configuration Step 1](#configuration).
+3. To use an external MongoDB instance, check the chart's [values file](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml), disable bundled MongoDB, and set the external MongoDB FQDN. This is recommended when data already exists in an externally managed MongoDB.
+
+## Community Helm Charts
+
+- [Blue Atlas Helm Charts](https://charts.blue-atlas.de/) (deprecated now that LibreChat provides an official chart)
+- Submitted by [@dimaby](https://github.com/dimaby) on GitHub: [PR #2879](https://github.com/LibreChat-AI/LibreChat/pull/2879)

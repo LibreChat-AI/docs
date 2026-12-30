@@ -28,7 +28,7 @@ Running agent runs in their own process requires:
 | MongoDB login | `librechat` (`readWrite` on LibreChat DB, plus `collMod` on `run_users`) | `agent-host` (per-collection rights only; reads users via `run_users`; cannot create or drop collections or indexes) |
 | Web-only secrets | Yes | None (refuses to start if any is present) |
 | Shared secrets | `AGENT_SIGNING_KEY` and service token (`tokenFile` or `AGENT_HOST_TOKEN`) | `AGENT_SIGNING_KEY` and service token (`AGENT_HOST_TOKEN` or `tokenFile`) |
-| Network | Default network and `agents` (Compose); Ingress and cluster Services (Helm) | `agents` network only (Compose); internal ClusterIP Service and optional NetworkPolicy (Helm) |
+| Network | Default network and `agents`, plus `extraction` in releases after v0.9.0 (Compose); Ingress and cluster Services (Helm) | `agents` network, plus `extraction` in releases after v0.9.0 (Compose); internal ClusterIP Service and optional NetworkPolicy (Helm) |
 | Published port | Yes (for example `3080`) | None (internal port `3081` by default) |
 | ServiceAccount (Helm) | Chart default | Dedicated ServiceAccount with `automountServiceAccountToken: false` |
 | Node binary (Docker/Helm) | Standard `node` | `/usr/local/libexec/librechat/node` (execute-only mode `0111`) |
@@ -46,6 +46,8 @@ The web process holds every credential used for sign-in, encryption at rest, inb
 When a run needs a user's stored API key, plugin or MCP credential, or OAuth or OpenID token, it asks the web process. It also asks for short-lived RAG or sandbox tokens and personal computer status, using a signed per-run ticket.
 
 With `filters.messages.pii.action: redact`, each user has a key of their own for redacted message originals. LibreChat stores it in `usertextkeys`, encrypted under `CREDS_KEY`, where the agent host database login cannot read it. The agent host receives one user's key only with a message where text was replaced.
+
+In releases after v0.9.0, the agent host can also ask for a key derived from that one, for the reasoning, files, and queued requests that the Agents API keeps and for approving a paused schedule. It gets it for the user of the run only, and that key opens no message. There is nothing to set up.
 
 Both processes share `AGENT_SIGNING_KEY` without exposing `JWT_SECRET` to the agent host. The agent host uses it to sign short-lived tokens (action sign-in links and persisted MCP App bindings) that the web process verifies later.
 
@@ -379,12 +381,12 @@ kubectl rollout restart deployment/<release>-librechat deployment/<release>-libr
 
 **Probes and metrics:**
 
-- **Probes:** Startup and liveness probes call `/livez`, returning `200 OK` once listening. Readiness calls `/readyz`, returning `503 NOT_READY` until startup finishes (Redis, MongoDB indexes, and `run_users`), whenever Redis disconnects, or while draining on shutdown.
+- **Probes:** Startup and liveness probes call `/livez`, returning `200 OK` once listening. Readiness calls `/readyz`, returning `503 NOT_READY` until startup finishes (Redis, MongoDB indexes, and `run_users`), whenever Redis disconnects, or while draining on shutdown. In releases after v0.9.0, also while a connected Redis does not answer and, with `server.readiness.checks.database: true`, while the database does not answer.
 - **Metrics:** `/metrics` on port `3081` returns `401` unless `METRICS_SECRET` is set in `agentHost.existingSecretName` and the scraper sends `Authorization: Bearer <METRICS_SECRET>`. Add scrape annotations under `agentHost.service.annotations` and allow your scraper in `agentHost.networkPolicy.metricsFrom`.
 
 ### Verify Helm Setup
 
-1. Wait for both Deployments to become ready with `kubectl get pods -l app.kubernetes.io/instance=<release>`. Both web and agent host pods should show `Running` and `1/1` ready.
+1. Wait for both Deployments to become ready with `kubectl get pods -l app.kubernetes.io/instance=<release>`. Both web and agent host pods should show `Running` and `1/1` ready (or `2/2` from chart `3.3.0` in releases after v0.9.0 while `extraction.enabled` is `true`).
 2. Check agent host logs with `kubectl logs deployment/<release>-librechat-agent-host`. You should see `Agent host listening on port 3081` without `[agent host] Not ready` or MongoDB refusal errors.
 3. Send a message to an agent in LibreChat and confirm it streams and saves normally.
 
@@ -457,7 +459,7 @@ Both processes call remote A2A agents directly. Environment variables referenced
 ### What Users See When the Agent Host Is Down
 
 - **Chat turns:** The web process returns HTTP `503` with `code: "SERVER_NOT_READY"`, `Retry-After: 1`, and `"Agent runs are unavailable right now."`
-- **Chat retry:** The browser waits and retries every second with the same request ID for up to 2 minutes. If the host is still unavailable, `"Agent runs are unavailable right now."` appears under the message so the user can send it again.
+- **Chat retry:** The browser waits and retries every second with the same request ID for up to 2 minutes. If the host is still unavailable, `"Agent runs are unavailable right now."` appears under the message so the user can send it again. In releases after v0.9.0, tool approvals, answers to agent questions, and tool inputs wait and retry for up to 2 minutes in the same way.
 - **Agents API:** Requests return HTTP `503` with `code: "agent_host_unavailable"`, `Retry-After: 1`, and `"Agent runs are unavailable right now."`
 - **Scheduled runs, events, queued messages, and background responses:** When it is certain no run process took the run (no connection within 5 seconds, not ready, or version mismatch), these wait up to `startWithinMinutes` (default `60` minutes; capped by an earlier schedule or `events.runs` deadline) without consuming a retry attempt. Queued chat messages show **"Waiting until agents are available"** and can be removed, schedules and events show **Waiting** in run history and do not start if turned off or deleted, and background responses can be cancelled. Once time runs out, schedules and events are recorded as **Missed** (**Not started in time**), which does not count as a failure, and background responses end as `failed` with code `not_started_in_time`. If the web process was also stopped, runs whose window ended more than 5 minutes ago are given up when it returns. When the agent host comes back, waiting runs start spread over up to a minute within their usual concurrency limits.
 - **Connection lost mid-handover (API or no request ID):** If the connection breaks after TCP connect, the web process returns HTTP `502` (`agent_run_outcome_unknown`) and does not replay the request. The message reads `"The connection to the agent run was lost. It may have started."` It also sets `x-should-retry: false`.

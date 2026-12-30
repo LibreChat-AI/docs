@@ -1,0 +1,3377 @@
+---
+title: 'Config Structure'
+seoTitle: 'librechat.yaml Reference: All Top-Level Settings'
+description: 'Reference for every top-level setting in librechat.yaml: version, cache, file storage, rate limits, registration, memory, interface, endpoints and more.'
+icon: Settings
+---
+
+**Note:** Fields not marked as required are optional.
+
+## version
+
+Sets the `librechat.yaml` schema version. Required in every configuration file.
+
+<OptionTable
+  options={[
+    [
+      'version',
+      'String',
+      'Required configuration file schema version.',
+      'version: 1.3.20',
+    ],
+  ]}
+/>
+
+## server
+
+Controls startup readiness checks on `/readyz` and stream recovery limits for the API process. Read from `librechat.yaml` at startup only; Redis readiness is on by default (`true`), while OpenID Connect readiness is off (`false`).
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Keeps /readyz at 503 until all Redis clients connect when Redis is enabled, including every primary node in a cluster. Default: true.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      'Keeps /readyz at 503 until OpenID Connect discovery and strategy registration finish. Default: false.',
+      'false',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Maximum confirmation reads during stream runtime recovery when a generation job changes (1 to 32). Default: 8.',
+      '8',
+    ],
+  ]}
+/>
+
+- Set `readiness.checks.redis` to `false` to stop gating `/readyz` on Redis.
+- `readiness.checks.oidc` is ignored with a warning when OpenID login is disabled or not configured.
+- Raise `streams.maxRuntimeReconcileAttempts` only if rapid job replacement causes premature aborts.
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Replaces legacy Meilisearch message search with a per-user PostgreSQL index that checks active content filters first. Off by default (`enabled: false`), and read from `librechat.yaml` only.
+
+- Only user messages are indexed. Assistant replies are omitted, and sidebar conversation search is unchanged.
+- Requires [tenant isolation](/v0.9.0/docs/configuration/dotenv#trusted-tenant-header). Requests without a tenant ID return HTTP `503`.
+- Requires an enforcing `filters.messages.pii` policy (`block` or `redact` covering `text`). `audit`-only policies and forced temporary retention are not indexed.
+
+### Preparation (required before enabling)
+
+There is no setup command or automatic migration yet, and the API server runs no database schema changes (DDL). Prepare the database first, or message search stops working when you set `enabled: true`.
+
+1. **Create the database and runtime login** on PostgreSQL 16 (tested in LibreChat CI; no extra extensions are needed). Create a login role named `librechat_search_runtime` with `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB`, and `NOREPLICATION`. Give it no role memberships, no `CREATE` privilege on the database or `librechat_protected_search` schema, and no table ownership.
+2. **Apply the two SQL files in order** as a separate provisioning owner (not `librechat_search_runtime`) against the target database:
+   1. `packages/data-schemas/src/postgres/search.sql` creates the `librechat_protected_search` schema, the `documents` table, indexes, and forced row-level security.
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` creates the `owners` table and grants `librechat_search_runtime` schema `USAGE`, `SELECT`/`INSERT`/`DELETE` on `documents`, and `SELECT`/`INSERT`/`UPDATE` on `owners`.
+
+   Do not grant extra table privileges such as `UPDATE` on `documents` or `DELETE` on `owners`. Startup verification rejects the storage if extra privileges exist.
+3. **Set [`PROTECTED_SEARCH_POSTGRES_URL`](/v0.9.0/docs/configuration/dotenv#protected-search-postgresql)** on the API server to connect as `librechat_search_runtime`, for example:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Runtime behavior and rollback
+
+- **Missing or invalid database setup:** With `enabled: true`, LibreChat never falls back to Meilisearch. `/api/search/enable` returns `false`, hiding message search in the UI, and direct search requests return HTTP `503`. While `PROTECTED_SEARCH_POSTGRES_URL` is set, startup initialization retries with exponential backoff capped at `startupRetryMaxMs`.
+- **Initial indexing and older messages:** Older messages are not indexed automatically at startup. Each user is enrolled on their first message search, which returns no results at first. Background sweeps run every `intervalMs` (up to `batchSize` users per sweep) to index eligible past user messages from MongoDB.
+- **Going back to Meilisearch:** Set `protectedSearch.enabled: false` (or remove `protectedSearch`) and restart the API servers. Search returns to Meilisearch right away when `SEARCH=true`, `MEILI_HOST`, and `MEILI_MASTER_KEY` are configured. Keep `PROTECTED_SEARCH_POSTGRES_URL` set briefly while disabled so the sweep drains indexed terms from PostgreSQL, then remove it and the schema.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Routes chat message search and availability checks through protected search instead of legacy Meilisearch. Enable only after database preparation. Default: false.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Milliseconds between background index rebuild sweeps per replica (1000 to 3600000). Default: 15000.',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Maximum users claimed for index rebuilding in one sweep (1 to 100). Default: 8.',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'Maximum backoff delay in milliseconds when retrying PostgreSQL initialization after startup failure (1000 to 3600000). Default: 60000.',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Maximum open PostgreSQL connections in the protected search pool (1 to 100). Default: 6.',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Maximum callers waiting for a pooled connection before requests fail (1 to 1000). Default: 24.',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Milliseconds to wait for a connection from the pool (1 to 2147483647). Default: 2000.',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Milliseconds before a search query times out (1 to 2147483647). Default: 10000.',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Milliseconds an idle connection stays open in the pool before closing (1 to 2147483647). Default: 5000.',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
+## cache
+
+Legacy top-level cache flag retained for schema compatibility. Defaults to `true`, but current releases no longer read it.
+
+<OptionTable
+  options={[
+    [
+      'cache',
+      'Boolean',
+      'Legacy caching flag accepted by the schema, no longer read at runtime. Default: true.',
+      'cache: true',
+    ],
+  ]}
+/>
+
+## configCache
+
+Bounds local serialized `APP_CONFIG` retention per API process. Always active with its defaults when omitted, and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      'Local serialized key/value budget (1 to 9007199254740991). Measured conservatively as two bytes per UTF-16 character. Default: 16777216.',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      'Maximum local cached configuration entries (1 to 9007199254740991). Default: 1000.',
+      '1000',
+    ],
+  ]}
+/>
+
+- Changes cache hits only. Resolved configuration, permissions, and separate Redis or provider caches are unaffected.
+- Expired entries are removed proactively, and least-recently-used entries are evicted at either limit. Oversized values resolve without being retained.
+- `0` is invalid and does not disable caching. The byte budget is not a total process-memory limit.
+- `APP_CONFIG` stays in memory by default even with Redis (`FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG`). Redis-backed or custom stores keep their own retention behavior.
+
+```yaml filename="configCache"
+configCache:
+  maxBytes: 16777216
+  maxEntries: 1000
+```
+
+## authorOrderCache
+
+Bounds the process-local in-memory cache (`AGENT_AUTHOR_ORDER`) for paginated agent lists sorted by author. Always active with its defaults when omitted, and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      'Local serialized key/value budget (1 to 9007199254740991). Default: 16777216.',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      'Maximum local cached author-order entries (1 to 9007199254740991). Default: 1000.',
+      '1000',
+    ],
+  ]}
+/>
+
+This cache stays per process even when Redis is enabled; cache misses fall back to MongoDB. Adjust it only to cap memory or reduce evictions during concurrent author-sorted pagination.
+
+## projects
+
+Sets per-project and per-user limits for Chat Projects. Every field is optional; omitting the block keeps the built-in defaults.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'projects',
+      'Object',
+      'Limits that a single Chat Project or user may reach. Default: built-in limits below.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'maxFiles',
+      'Integer',
+      'Maximum reference files attached to one project (0 to 500). Zero disables project files. Default: 50.',
+      '50',
+    ],
+    [
+      'maxInstructionsLength',
+      'Integer',
+      'Maximum characters of project instructions stored and sent to models (0 to 200000). Zero disables project instructions. Default: 16000.',
+      '16000',
+    ],
+    [
+      'maxDescriptionLength',
+      'Integer',
+      'Maximum characters of project description shown in the workspace and sidebar (0 to 10000). Zero disables project descriptions. Default: 1000.',
+      '1000',
+    ],
+    [
+      'maxProjectsPerUser',
+      'Integer',
+      'Maximum projects one user may own per tenant (1 to 10000). Default: unset (no cap).',
+      'unset',
+    ],
+    [
+      'maxSharedProjects',
+      'Integer',
+      'Maximum projects of others shown in a user\'s list and project menus, by name (1 to 1000). Default: 100.',
+      '100',
+    ],
+    [
+      'files',
+      'Object',
+      'Project reference file controls applied on top of fileConfig. Unset fields add no project-specific limit. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+**`files` subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Turns project reference files on or off. Setting false has the same effect as maxFiles set to 0. Default: true.',
+      'true',
+    ],
+    [
+      'fileSizeLimit',
+      'Number',
+      'Largest file, in MB, that may be attached to a project (positive number). Default: unset.',
+      'unset',
+    ],
+    [
+      'totalSizeLimit',
+      'Number',
+      'Largest combined size, in MB, of one project\'s attached files (positive number). Default: unset.',
+      'unset',
+    ],
+    [
+      'supportedMimeTypes',
+      'Array',
+      'MIME type regular expressions (same syntax as fileConfig) that project files must match. Default: unset.',
+      'unset',
+    ],
+  ]}
+/>
+
+- Setting `maxInstructionsLength: 0` stops new instructions from being saved and keeps stored ones from reaching models.
+- Setting `maxDescriptionLength: 0` stops new descriptions from being saved and hides stored ones.
+- Setting `files.enabled: false` or `maxFiles: 0` refuses attachments, hides the files panel, and stops earlier attachments from reaching chats.
+- Lowering `maxProjectsPerUser` never removes existing projects. Earlier projects count toward the cap, and exceeding it returns HTTP `409` with an explanation.
+- Search on the Projects page still finds shared projects beyond `maxSharedProjects`. Unknown keys inside `projects` fail validation. See [Projects](/v0.9.0/docs/features/projects).
+
+```yaml filename="projects"
+projects:
+  maxFiles: 50
+  maxInstructionsLength: 16000
+  maxDescriptionLength: 1000
+  maxProjectsPerUser: 20
+  maxSharedProjects: 100
+  files:
+    enabled: true
+    fileSizeLimit: 10
+    totalSizeLimit: 50
+    supportedMimeTypes:
+      - "^application/pdf$"
+      - "^text/.*$"
+```
+
+## permissions
+
+Controls retry and lease timing for concurrent access-control-list (ACL) writes and role renames. Always active with its defaults when omitted, and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'maxWriteAttempts',
+      'Integer',
+      'Maximum compare-and-swap (version-checked) attempts per ACL document, including the initial write (1 to 100). Only write conflicts retry. Default: 3.',
+      '3',
+    ],
+    [
+      'leaseTtlMs',
+      'Integer',
+      'Milliseconds a holder keeps the per-resource permission lease without renewing it (1000 to 600000). Default: 30000.',
+      '30000',
+    ],
+    [
+      'leaseWaitMs',
+      'Integer',
+      'Milliseconds a permission update waits for a contended lease before returning HTTP 409 (0 to 60000). Default: 3000.',
+      '3000',
+    ],
+    [
+      'roleRenameLeaseTtlMs',
+      'Integer',
+      'Milliseconds a role rename reservation lasts between renewals (1000 to 600000). Default: 60000.',
+      '60000',
+    ],
+    [
+      'leasePollMs',
+      'Integer',
+      'Delay in milliseconds between attempts to acquire a contended lease (1 to 60000). Default: 50.',
+      '50',
+    ],
+    [
+      'leaseIndexBuildWaitMs',
+      'Integer',
+      'Milliseconds to wait for the lock index to become ready (1 to 60000), bounded by remaining lease wait time. Default: 2000.',
+      '2000',
+    ],
+  ]}
+/>
+
+```yaml filename="permissions"
+permissions:
+  maxWriteAttempts: 3
+  leaseTtlMs: 30000
+  roleRenameLeaseTtlMs: 60000
+  leaseWaitMs: 3000
+  leasePollMs: 50
+  leaseIndexBuildWaitMs: 2000
+```
+
+## langfuse
+
+Configures Langfuse tracing, gateway headers, trace scope, and content privacy. Tracing stays off until an in-app connection or environment credentials are set.
+
+<OptionTable
+  options={[
+    [
+      'langfuse',
+      'Object',
+      'Configures the encrypted Langfuse connection and deployment-owned tracing policies. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Enables or disables Langfuse tracing for this tenant base scope. Default: unset.', ''],
+    ['publicKey', 'String', 'Langfuse project public key. Default: unset.', ''],
+    ['secretKey', 'String', 'Encrypted Langfuse project secret key stored by authorized writes. Default: unset.', ''],
+    ['projectId', 'String', 'Verified Langfuse project identity derived when saving credentials. Default: unset.', ''],
+    ['secretKeyPreview', 'String', 'Server-generated masked preview of the stored secret key. Default: unset.', ''],
+    ['destination', 'String', 'Selects one deployment-approved Langfuse destination key. Default: unset.', ''],
+    [
+      'headers',
+      'Object/Map of Strings',
+      'Deployment-owned proxy or gateway authentication headers sent to a single Langfuse origin. Supports ${ENV_VAR} references. Default: unset.',
+      '',
+    ],
+    [
+      'trace.scope',
+      'String',
+      'Selects traced chats: all for all eligible chats, or agents for chats with a saved primary agent (including memory runs). Default: all.',
+      'agents',
+    ],
+    [
+      'trace.userIdField',
+      'String',
+      'User field exported as the trace userId (id, email, username, name, or a provider ID field). Falls back to internal ID when missing. Default: internal user ID.',
+      'email',
+    ],
+    [
+      'trace.userMetadataFields',
+      'Array of Strings',
+      'Allowlisted user identity, role, or provider fields exported under librechat.user.<field>. Default: unset (none exported).',
+      '[email, username, role]',
+    ],
+    [
+      'trace.conversationMetadataFields',
+      'Array of Strings',
+      'Allowlisted request fields (conversationId, endpoint, endpointType, provider, model, modelLabel, spec) exported as librechat.* trace attributes. Default: unset.',
+      '[conversationId, endpoint, model]',
+    ],
+    [
+      'trace.temporaryChats',
+      'Boolean',
+      'Whether temporary chats (including retentionMode: "ephemeral") export traces and feedback scores. Default: false.',
+      'false',
+    ],
+    [
+      'privacy',
+      'Object',
+      'Deployment-owned privacy policy for exported traces and feedback scores. mode is full (default) or metricsOnly; redactionText sets the marker. Default: full.',
+      '',
+    ],
+    [
+      'protectedTraces',
+      'Object',
+      'Deployment-owned policy for PII-protected chats. mode is masked (default), tenant, or off; maxCharacters defaults to 65536 (max 262144); maxSpanCharacters defaults to 1048576 (max 16777216).',
+      '',
+    ],
+    [
+      'promptSync',
+      'Object',
+      'Prompt catalog sync settings (enabled, lockLeaseMs, maxPages). See Langfuse Prompt Synchronization below.',
+      '',
+    ],
+  ]}
+/>
+
+- **Scope:** `langfuse` is a tenant base-configuration section. Role, group, and user overrides cannot replace or remove it.
+- **Connection fields:** Manage credentials in **Settings > Integrations > Langfuse** or via an authorized admin config client, which verifies `projectId` and encrypts `secretKey`. Plaintext `secretKey` values in `librechat.yaml` are not accepted. Legacy `displaySecretKey` and `fanout.enabled` are removed.
+- **Gateway headers (`headers`):** Set in `librechat.yaml` only; admin writes reject both the full map and individual paths so credentials stay out of MongoDB. Use `${ENV_VAR}` references, never per-user `{{...}}` placeholders; invalid or unresolved entries are dropped with a warning.
+- **Header delivery:** Sent only when one Langfuse origin resolves; multiple origins log a warning and send no custom headers. The fanout collector forwards only `Authorization` upstream.
+
+```yaml filename="langfuse / headers"
+langfuse:
+  headers:
+    CF-Access-Client-Id: '${CF_ACCESS_CLIENT_ID}'
+    CF-Access-Client-Secret: '${CF_ACCESS_CLIENT_SECRET}'
+```
+
+- **Content privacy (`privacy`):** Set in `librechat.yaml` only; overrides cannot change it and admin writes do not store it. `mode: metricsOnly` masks message, tool, metadata, and feedback text with `redactionText` (1 to 128 characters, default `[CONTENT REDACTED]`) and disables media upload.
+- **Privacy fail-closed:** If the installed runtime cannot enforce `metricsOnly`, LibreChat disables trace export instead of sending unmasked content.
+
+```yaml filename="langfuse / privacy"
+langfuse:
+  privacy:
+    mode: metricsOnly
+    redactionText: '[CONTENT REDACTED]'
+```
+
+See [Langfuse Configuration](/v0.9.0/docs/configuration/langfuse) for connection setup, proxy headers, user/request metadata, privacy fields, [protected chat traces](/v0.9.0/docs/configuration/langfuse#protected-chat-traces), and fanout, [Trace Scope](/v0.9.0/docs/configuration/langfuse#trace-scope) for scope rules, and [Langfuse Prompt Synchronization](#langfuse-prompt-synchronization) for `promptSync`.
+
+## skillSync
+
+Mirrors external Skills from GitHub repositories into LibreChat. Off by default (`github.enabled: false`).
+
+<OptionTable
+  options={[
+    [
+      'skillSync',
+      'Object',
+      'Configures external Skill mirroring. GitHub Skill Sync is supported since v1.3.13. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+See [Skill Sync Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/skill_sync).
+
+## marketplace
+
+Enables and configures Marketplace v2 for publishing, reviewing, and installing Prompts, Skills, MCP servers, and Agents. Off by default (`enabled: false`).
+
+<OptionTable
+  options={[
+    [
+      'marketplace',
+      'Object',
+      'Enables and configures Marketplace v2 for Prompts, Skills, MCP servers, and Agents. Default: unset (enabled: false).',
+      '',
+    ],
+  ]}
+/>
+
+`marketplace` is a tenant base-configuration section: role, group, and user profiles cannot override or remove it. `marketplace.enabled` can only be set in `librechat.yaml`, and unknown keys fail startup validation. See [Marketplace Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/marketplace).
+
+## integrations
+
+Lets users sign in to supported external providers with their own accounts in Settings. Off when omitted, and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'integrations',
+      'Object',
+      'Configures per-user GitHub sign-in via a GitHub OAuth App or GitHub App. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+Unknown keys fail validation at startup. Only `github` is served today; `linear`, `gitlab`, and `bitbucket` are accepted by the schema but have no effect yet. See [Integrations Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/integrations) and [GitHub Integration Setup](/v0.9.0/docs/configuration/github_integration).
+
+## filters
+
+Configures source-aware content protection across messages, prompts, Agent instructions, files, Skills, memories, tools, and Action metadata. Off when omitted, and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'filters',
+      'Object',
+      'Source-aware content protection for messages, prompts, agents, starters, titles, feedback, skills, memories, files, tools, parameters, and Action metadata. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+`filters` is a base-configuration-only policy. Role, group, user, and database overrides cannot add, replace, or remove it. In a multi-replica deployment, coordinate the rollout or restart so every replica loads the same policy. See [Content Filter Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/message_filter#source-aware-filters).
+
+## messageFilter
+
+Configures the legacy message-only PII (personally identifiable information) filter. Off when omitted; keep it while migrating to `filters.messages`.
+
+<OptionTable
+  options={[
+    [
+      'messageFilter',
+      'Object',
+      'Legacy message-only PII blocking policy. When configured alongside filters.messages, both policies apply. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+See [Legacy messageFilter](/v0.9.0/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter).
+
+## outputProtection
+
+Experimental filter that inspects model prose or calculator output on one narrow kind of interactive chat. Off when omitted, and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Experimental output filter. Checks one narrow kind of chat and refuses every chat it cannot check. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+While enabled, LibreChat refuses every chat it cannot check. See [Output Protection](/v0.9.0/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection).
+
+## fileListLimit
+
+Caps the number of rows returned by paginated and explicitly limited file-list requests. Defaults to `100`.
+
+<OptionTable
+  options={[
+    [
+      'fileListLimit',
+      'Integer',
+      'Maximum rows returned by GET /files (when paged or explicitly limited) and GET /files/trash. Positive integer. Default: 100.',
+      'fileListLimit: 100',
+    ],
+  ]}
+/>
+
+- Unpaged `GET /files` requests without a `limit` query parameter remain unlimited. Paged `GET /files` requests and `GET /files/trash` cap `limit` and default to `fileListLimit` when omitted.
+- The composer's recent files list ([`interface.composerRecentFiles`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/interface)) is capped at `100` so it never asks for more rows than a default deployment returns.
+
+## fileSearchMaxLength
+
+Limits the length of search queries accepted by the File library and Trash endpoints. Defaults to `500` characters.
+
+<OptionTable
+  options={[
+    [
+      'fileSearchMaxLength',
+      'Integer',
+      'Longest search query in characters accepted by GET /files and GET /files/trash. Positive integer. Default: 500.',
+      'fileSearchMaxLength: 500',
+    ],
+  ]}
+/>
+
+Longer search queries are rejected with HTTP `400`.
+
+## fileTrashRetentionDays
+
+Sets how many days a deleted file stays restorable in Trash before expiring. Defaults to `30` days.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashRetentionDays',
+      'Integer',
+      'Days a trashed file remains restorable (1 to 3650). An earlier staging or file retention deadline takes precedence. Default: 30.',
+      'fileTrashRetentionDays: 30',
+    ],
+  ]}
+/>
+
+- Files move to Trash when deleted in the File library, or when an agent is deleted and nothing else uses files uploaded for it.
+- At the deadline, the file disappears from Trash and can no longer be restored. Files whose permanent deletion is still running or failed stay listed in Trash past their deadline until removal completes; an untouched failed delete keeps its deadline and stays restorable, while a partial or uncertain failure disables restore and allows retrying permanent deletion. See [File Library](/v0.9.0/docs/features/my_files).
+- While a file is in Trash, LibreChat blocks access through its own routes and tools. Previously issued storage URLs keep their provider lifetime, and external vector stores keep existing membership and may still return file content.
+
+## fileTrashPurgeIntervalHours
+
+Sets how often the background purge sweep removes expired trashed files from storage providers. Defaults to `24` hours and takes effect at startup.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeIntervalHours',
+      'Integer',
+      'Whole hours between sweeps that remove expired trashed files from storage providers (1 to 24). Startup only. Default: 24.',
+      'fileTrashPurgeIntervalHours: 24',
+    ],
+  ]}
+/>
+
+Provider objects may be removed up to one sweep interval (24 hours by default) after the file's deadline. Failed removals retry on later runs. Scheduled cleanup also leaves File Search and Code Interpreter files in Trash until [file-deletion setup](/v0.9.0/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup) is complete.
+
+## fileTrashPurgeLeaseHours
+
+Sets how long an abandoned purge claim on a trashed file waits before another sweep recovers and retries it. Defaults to `24` hours.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeLeaseHours',
+      'Integer',
+      'Whole hours before an abandoned purge claim on a trashed file is recovered and retried (1 to 24). Default: 24.',
+      'fileTrashPurgeLeaseHours: 24',
+    ],
+  ]}
+/>
+
+Interrupted file deletions can resume under these rules:
+
+- **Interrupted deletions after updating:** About 15 minutes after a cut-off deletion stops reporting progress (for example, after a server crash), Trash changes the row from **Being deleted** to the retryable failure notice, and another deletion attempt can take over and finish removing the file. **Restore** stays unavailable.
+- **Deletions already stuck before updating:** A file left mid-deletion by an earlier release becomes eligible to take over 24 hours after the first new delete attempt observes it. Any delete path counts toward starting or completing that wait, including a user's **Delete permanently**, the scheduled Trash purge sweep, the expired-file sweep, account deletion, and direct file deletion. Until then, Trash falls back to `fileTrashPurgeLeaseHours` (showing **Being deleted** while a purge claim is within the lease window, and the failure notice once past it or marked retryable).
+- **After stored copies are removed:** If the server stops after removing the stored copies but before deleting the Trash database record, `fileTrashPurgeLeaseHours` still decides when a later sweep or retry can remove the remaining record.
+- **Older Code Interpreter outputs:** Older Code Interpreter outputs without a recorded upload provisioning timestamp remain blocked from takeover and cannot be resumed automatically.
+
+## fileTrashWriteConcurrency
+
+Bounds concurrent database writes during a single trash or restore request. Defaults to `4`.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashWriteConcurrency',
+      'Integer',
+      'Maximum concurrent database writes for one trash or restore request (1 to 1000). Default: 4.',
+      'fileTrashWriteConcurrency: 4',
+    ],
+  ]}
+/>
+
+## fileTrashBatchSize
+
+Caps how many files a single trash or restore request can include at once. Defaults to `100`.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashBatchSize',
+      'Integer',
+      'Maximum files one trash or restore request may include (1 to 1000). Default: 100.',
+      'fileTrashBatchSize: 100',
+    ],
+  ]}
+/>
+
+```yaml filename="librechat.yaml"
+fileTrashRetentionDays: 30
+fileTrashPurgeIntervalHours: 24
+fileTrashPurgeLeaseHours: 24
+fileTrashWriteConcurrency: 4
+fileTrashBatchSize: 100
+```
+
+## fileStrategy
+
+Sets one default storage backend for all uploaded and generated files. Defaults to `"local"` when omitted.
+
+<OptionTable
+  options={[
+    [
+      'fileStrategy',
+      'String',
+      'Storage backend for uploaded and generated files. Options: local, firebase, s3, azure_blob, cloudfront. Default: local.',
+      'fileStrategy: "firebase"',
+    ],
+  ]}
+/>
+
+- `"cloudfront"` stores files in S3 and returns CloudFront URLs for stable media delivery, signed cookies, and signed downloads.
+- `"firebase"` serves files through Firebase Storage and Firebase Hosting edge locations. Its storage rules open LibreChat's files to everyone, so read [what the rules open up](/v0.9.0/docs/configuration/cdn/firebase#update-storage-rules) before choosing it.
+- `"s3"` serves files via temporary presigned URLs that expire, leaving broken images and avatars in the UI. Avoid S3 as the primary strategy for visual assets; see the [related discussion](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903).
+- For images and avatars, use `"cloudfront"` or `"firebase"`, or route them with [`fileStrategies`](#filestrategies). See [File Storage & CDN](/v0.9.0/docs/configuration/cdn) for provider setup.
+
+## fileStrategies
+
+Assigns separate storage backends by file type, overriding the single `fileStrategy` setting. Optional; omitted types inherit from `default`, then `fileStrategy`, then `"local"`.
+
+<OptionTable
+  options={[
+    [
+      'fileStrategies',
+      'Object',
+      'Per-type storage strategy map. Options for each subkey: local, firebase, s3, azure_blob, cloudfront. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+**Sub-keys:**
+
+<OptionTable
+  options={[
+    [
+      'default',
+      'String',
+      'Fallback storage strategy when a specific file type is unset. Default: fileStrategy or local.',
+      '',
+    ],
+    [
+      'avatar',
+      'String',
+      'Storage strategy for user and agent avatar images. Prefer a CDN-backed strategy (cloudfront or firebase). Default: unset.',
+      '',
+    ],
+    [
+      'image',
+      'String',
+      'Storage strategy for chat images. Prefer a CDN-backed strategy (cloudfront or firebase). Default: unset.',
+      '',
+    ],
+    [
+      'document',
+      'String',
+      'Storage strategy for document uploads such as PDFs and text files. Default: unset.',
+      '',
+    ],
+    [
+      'skills',
+      'String',
+      'Storage strategy for files bundled with Skills. Falls back to image or document before default. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+- Takes precedence over `fileStrategy`. Fallback order is the specific type, then `default`, then `fileStrategy`, then `"local"`.
+- S3 presigned URLs expire (AWS caps IAM users at 7 days and temporary STS/role credentials at hours), causing broken images and avatars. Use `"cloudfront"` or `"firebase"` for `avatar` and `image`; see the [related discussion](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903).
+- `"s3"` and `"azure_blob"` fit `document` storage well, where short-lived presigned download URLs are appropriate. See [File Storage & CDN](/v0.9.0/docs/configuration/cdn).
+
+**Examples:**
+
+```yaml filename="fileStrategies - All in one place"
+# Use a single strategy for all file types
+fileStrategies:
+  default: 's3'
+```
+
+```yaml filename="fileStrategies - Mixed strategies"
+# Route images and avatars to CDN, keep documents in object storage
+fileStrategies:
+  avatar: 'cloudfront' # CDN delivery for avatars
+  image: 'cloudfront' # CDN delivery for generated/uploaded images
+  document: 's3' # Object storage for documents
+```
+
+```yaml filename="fileStrategies - Partial configuration"
+# Only configure specific types, others use default
+fileStrategies:
+  default: 'local'
+  avatar: 'firebase' # Only avatars use Firebase CDN, everything else is local
+```
+
+## cloudfront
+
+Configures Amazon CloudFront delivery for files stored in S3. Required when `fileStrategy` or any `fileStrategies` entry uses `"cloudfront"`, and read from `librechat.yaml` only.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'cloudfront',
+      'Object',
+      'Configures CloudFront delivery for files stored in S3. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'domain',
+      'String',
+      'CloudFront distribution domain or custom domain (CNAME). Required when any file strategy uses cloudfront.',
+      'domain: "https://cdn.example.com"',
+    ],
+    [
+      'distributionId',
+      'String',
+      'CloudFront distribution ID. Required when invalidateOnDelete is true. Default: unset.',
+      'distributionId: "E1234ABCD"',
+    ],
+    [
+      'invalidateOnDelete',
+      'Boolean',
+      'Creates a CloudFront invalidation for deleted files. Default: false.',
+      'invalidateOnDelete: false',
+    ],
+    [
+      'imageSigning',
+      'String',
+      'Controls inline image and avatar access. Options: none or cookies (url is reserved and unimplemented). Default: none.',
+      'imageSigning: "cookies"',
+    ],
+    [
+      'cookieDomain',
+      'String',
+      'Shared parent cookie domain required when imageSigning is cookies. Must start with a dot. Default: unset.',
+      'cookieDomain: ".example.com"',
+    ],
+    [
+      'cookieExpiry',
+      'Number',
+      'Signed cookie lifetime in seconds (positive number, maximum 604800). Default: 1800.',
+      'cookieExpiry: 1800',
+    ],
+    [
+      'urlExpiry',
+      'Number',
+      'Signed CloudFront download URL lifetime in seconds (positive number). Default: 3600.',
+      'urlExpiry: 3600',
+    ],
+    [
+      'storageRegion',
+      'String',
+      'Optional region label used in generated object keys when includeRegionInPath is true. Default: unset.',
+      'storageRegion: "us-east-2"',
+    ],
+    [
+      'includeRegionInPath',
+      'Boolean',
+      'Includes the storage region in newly generated object keys. Default: false.',
+      'includeRegionInPath: false',
+    ],
+    [
+      'requireSignedAccess',
+      'Boolean',
+      'Refuses startup when signed-cookie CloudFront access cannot initialize. Requires imageSigning set to cookies. Default: false.',
+      'requireSignedAccess: true',
+    ],
+  ]}
+/>
+
+See [CloudFront Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/cloudfront) and [CloudFront with S3](/v0.9.0/docs/configuration/cdn/cloudfront) for validation rules and required environment variables.
+
+## filteredTools
+
+Removes specific built-in tools from the startup tool list available to Agents. Optional; read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'filteredTools',
+      'Array of Strings',
+      'Built-in tool pluginKey names excluded from tools loaded at startup for Agents. Default: unset (all loaded).',
+      'filteredTools: ["wolfram", "calculator"]',
+    ],
+  ]}
+/>
+
+- If `includedTools` is also set and non-empty, `includedTools` wins and `filteredTools` is ignored.
+- Applies to built-in tools loaded at startup for Agents and to the Ask User tool (`ask_user_question`). MCP tools are configured separately.
+- Find tool `pluginKey` values in [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json).
+
+## includedTools
+
+Restricts startup built-in tools for Agents to an explicit allowlist. Optional; read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'includedTools',
+      'Array of Strings',
+      'Allowlist of built-in tool pluginKey names loaded at startup for Agents. Overrides filteredTools when non-empty. Default: unset.',
+      'includedTools: ["calculator"]',
+    ],
+  ]}
+/>
+
+Uses the same startup scope (`ask_user_question` included, MCP tools excluded) and `pluginKey` names as [`filteredTools`](#filteredtools).
+
+## secureImageLinks
+
+Requires authentication and authorization before serving locally hosted image links. Enabled by default (`true`) when omitted.
+
+<OptionTable
+  options={[
+    [
+      'secureImageLinks',
+      'Boolean',
+      'Requires authorization for image links hosted locally by the app. Default: true.',
+      'secureImageLinks: true',
+    ],
+  ]}
+/>
+
+- Private conversation images require an active session and owner access.
+- Stored user avatars require an authenticated viewer in the same tenant.
+- Agent avatars follow the Agent's `VIEW` ACL (including public visibility) or same-tenant Agent management capability.
+- Authorization and configuration lookup failures fail closed. Role and user overrides resolve from the image owner's effective configuration.
+- Set `secureImageLinks: false` only to intentionally expose local image URLs without authentication. Private Azure Blob images still require authorization, and trashed images still return `404`.
+
+## imageOutputType
+
+Sets the stored image format for processed and generated image responses. Defaults to `"png"` when omitted.
+
+<OptionTable
+  options={[
+    [
+      'imageOutputType',
+      'String',
+      'Image output format for image responses (case-sensitive). Options: png, webp, jpeg. Default: png.',
+      'imageOutputType: "webp"',
+    ],
+  ]}
+/>
+
+- Case-sensitive. The Google endpoint only supports `"jpeg"` and `"png"` output types.
+- Downloaded images use the stored format's extension (for example, `chart.png` stored as WebP saves as `chart.webp`). The chat display name stays unchanged.
+
+## imageEdit
+
+Controls how an agent's image tool receives a selected area of an image. Available since v0.9.0; defaults to `area: "auto"`.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'imageEdit',
+      'Object',
+      'Controls area-based image editing for agents. Strict object: area is its only key; any other key fails validation. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'area',
+      'String',
+      'How a selected area is sent to supported image tools. Options: auto, marked, or off. Default: auto.',
+      'auto',
+    ],
+  ]}
+/>
+
+- `auto` (default): [`image_edit_oai`](/v0.9.0/docs/configuration/tools/openai_image_gen) sends the source image with a PNG mask.
+- `marked`: `image_edit_oai` sends the source image with a red-tinted copy and a prompt note, without a mask. Use this for OpenAI-compatible image servers that reject or ignore masks.
+- `off`: hides **Edit area** in chat and refuses any message that selects an area.
+- Only agents with `image_edit_oai` (through `image_gen_oai`) support area editing; [`gemini_image_gen`](/v0.9.0/docs/configuration/tools/gemini_image_gen) does not yet. Azure OpenAI uses the same path but is untested.
+- Area selection is refused when `area` is `off`, when two models answer side by side, or during a running response.
+- It is also refused when the agent lacks `image_edit_oai` (for example, excluded by `includedTools` or `filteredTools`, or when the `tools` capability is off).
+- Refusal also occurs when the image is unavailable, unsupported, or over limits, or when the mark covers no pixels. See [Edit a selected area](/v0.9.0/docs/user_guides/files#edit-a-selected-area).
+
+```yaml filename="imageEdit"
+imageEdit:
+  area: auto
+```
+
+## conversationList
+
+Sets validation limits for the endpoint filter in the conversation list. Always active with its defaults when omitted, and read from `librechat.yaml` only.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'conversationList',
+      'Object',
+      'Validation limits for endpoint filters in the conversation list. Requests beyond these limits are rejected. Default: built-in limits.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'maxEndpointFilters',
+      'Integer',
+      'Maximum endpoint names one filter request may include (1 to 1000). Default: 50.',
+      '50',
+    ],
+    [
+      'maxEndpointNameLength',
+      'Integer',
+      'Maximum character length of one endpoint name in a filter request (1 to 1024). Default: 128.',
+      '128',
+    ],
+  ]}
+/>
+
+- Values outside these ranges fail startup config validation. Admin Panel overrides cannot change `conversationList`.
+- If `librechat.yaml` holds invalid values while validation is bypassed (`CONFIG_BYPASS_VALIDATION=true`), LibreChat logs a warning and applies the defaults.
+- See [Navigation](/v0.9.0/docs/features/navigation) for conversation list filters.
+
+```yaml filename="conversationList"
+conversationList:
+  maxEndpointFilters: 50
+  maxEndpointNameLength: 128
+```
+
+## ocr
+
+Configures Optical Character Recognition (OCR) for extracting text from images and documents. Off when omitted; the built-in local document parser still runs automatically for text-based documents.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'ocr',
+      'Object',
+      'Configures Optical Character Recognition (OCR) settings for extracting text from images and documents. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['apiKey', 'String', 'API key for the OCR service. Default: ${OCR_API_KEY}.', ''],
+    ['baseURL', 'String', 'Base URL for the OCR service API. Default: ${OCR_BASEURL}.', ''],
+    [
+      'strategy',
+      'String',
+      'OCR strategy: mistral_ocr, azure_mistral_ocr, vertexai_mistral_ocr, document_parser, or custom_ocr. Default: mistral_ocr.',
+      '',
+    ],
+    ['mistralModel', 'String', 'Mistral model used for OCR processing. Default: mistral-ocr-latest when empty.', ''],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Trusted private host:port exemptions for OCR connect-time SSRF checks. Public destinations remain available. YAML only. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+`allowedAddresses` is read from `librechat.yaml` only and exempts trusted private endpoints from connect-time SSRF (server-side request forgery) checks. See [OCR Config Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/ocr) for strategy details and `uploadResponseMaxBytes`.
+
+## webSearch
+
+Configures web search providers, page scrapers, result rerankers, and private-address exemptions. Optional; omit credentials to let users enter supported keys in the UI.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'webSearch',
+      'Object',
+      'Configures web search providers, content scrapers, and result rerankers. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'serperApiKey',
+      'String',
+      'Environment variable reference for the Serper API key. Unset in .env prompts users in the UI. Default: ${SERPER_API_KEY}.',
+      '',
+    ],
+    [
+      'searxngInstanceUrl',
+      'String',
+      'Environment variable reference for the SearXNG instance URL. Unset in .env prompts users in the UI. Default: ${SEARXNG_INSTANCE_URL}.',
+      '',
+    ],
+    [
+      'searxngApiKey',
+      'String',
+      'Environment variable reference for the optional SearXNG API key. Unset in .env prompts users in the UI. Default: ${SEARXNG_API_KEY}.',
+      '',
+    ],
+    [
+      'tavilyApiKey',
+      'String',
+      'Environment variable reference for the Tavily API key (search and scraper). Unset in .env prompts users in the UI. Default: ${TAVILY_API_KEY}.',
+      '',
+    ],
+    [
+      'tavilySearchUrl',
+      'String',
+      'Environment variable reference for a custom Tavily Search API URL. Defaults to Tavily hosted search when unset. Default: ${TAVILY_SEARCH_URL}.',
+      '',
+    ],
+    [
+      'tavilyExtractUrl',
+      'String',
+      'Environment variable reference for a custom Tavily Extract API URL. Defaults to Tavily hosted extract when unset. Default: ${TAVILY_EXTRACT_URL}.',
+      '',
+    ],
+    [
+      'firecrawlApiKey',
+      'String',
+      'Environment variable reference for the Firecrawl API key. Unset in .env prompts users in the UI. Default: ${FIRECRAWL_API_KEY}.',
+      '',
+    ],
+    [
+      'firecrawlApiUrl',
+      'String',
+      'Environment variable reference for the Firecrawl API URL. Unset in .env prompts users in the UI. Default: ${FIRECRAWL_API_URL}.',
+      '',
+    ],
+    [
+      'jinaApiKey',
+      'String',
+      'Environment variable reference for the Jina API key. Unset in .env prompts users in the UI. Default: ${JINA_API_KEY}.',
+      '',
+    ],
+    [
+      'cohereApiKey',
+      'String',
+      'Environment variable reference for the Cohere API key. Unset in .env prompts users in the UI. Default: ${COHERE_API_KEY}.',
+      '',
+    ],
+    [
+      'searchProvider',
+      'String',
+      'Search provider to use. Options: serper, searxng, tavily, keenable. Default: unset (auto-detected).',
+      '',
+    ],
+    [
+      'scraperProvider',
+      'String',
+      'Scraper service to use. Options: firecrawl, serper, tavily, keenable. Default: unset (auto-detected).',
+      '',
+    ],
+    [
+      'firecrawlVersion',
+      'String',
+      'Firecrawl API version path segment. Default: ${FIRECRAWL_VERSION} (v2 at runtime when unset).',
+      '',
+    ],
+    [
+      'rerankerType',
+      'String',
+      'Reranker service to use, or none to skip reranking. Options: jina, cohere, none. Default: unset (auto-detected).',
+      '',
+    ],
+    [
+      'scraperTimeout',
+      'Integer',
+      'Timeout in milliseconds for scraper requests (non-negative integer). Default: 7500.',
+      '',
+    ],
+    [
+      'safeSearch',
+      'Number',
+      'Safe search filtering level: 0 (OFF), 1 (MODERATE), or 2 (STRICT). Default: 1.',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Trusted private host:port exemptions for web search, scrape, and rerank connect-time SSRF checks. Public destinations remain available. YAML only. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+`allowedAddresses` is read from `librechat.yaml` only. See [Web Search Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/web_search) for provider options, URL formats, and credential ownership rules.
+
+## conversationImports
+
+Limits conversation imports, including ZIP sizes, allowed attachment types, preview lifetimes, and concurrent background jobs. Optional; omitting it applies built-in defaults, and it is read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    [
+      'conversationImports',
+      'Object',
+      'Limits conversation imports, including ZIP sizes, attachment types, preview time, and concurrent jobs. Default: built-in limits.',
+      'Optional',
+    ],
+  ]}
+/>
+
+See [Conversation Imports Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/conversation_imports) for every subkey, default, and example.
+
+## fileConfig
+
+Configures file upload size limits, allowed MIME types, image processing, and prompt delivery rules. Optional; omitted fields use built-in defaults.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'fileConfig',
+      'Object',
+      'Configures file handling settings, including size limits, MIME type allowlists, and file processing. Default: built-in limits.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'endpoints',
+      'Record/Object',
+      'Per-endpoint file limits, MIME type allowlists, and delivery overrides. Default: built-in endpoint defaults.',
+      '',
+    ],
+    [
+      'serverFileSizeLimit',
+      'Number',
+      'Global maximum upload size in MB across all endpoints unless overridden per endpoint. Default: 512.',
+      '',
+    ],
+    ['avatarSizeLimit', 'Number', 'Maximum size in MB for user avatar uploads. Default: 2.', ''],
+    [
+      'clientImageResize',
+      'Object',
+      'Browser-side image downscaling settings to prevent oversized upload errors. Default: user-controlled (on).',
+      '',
+    ],
+    ['ocr', 'Object', 'Allowed MIME types for Optical Character Recognition (OCR) file processing. Default: built-in list.', ''],
+    ['text', 'Object', 'Allowed MIME types and encoding fallback for direct text parsing. Default: built-in list.', ''],
+    ['stt', 'Object', 'Allowed audio MIME types for Speech-to-Text (STT) file processing. Default: built-in audio list.', ''],
+    [
+      'skills',
+      'Object',
+      'Limits for Skill imports (.md, .zip, and .skill uploads) and cleanup concurrency. Default: 50 MB.',
+      '',
+    ],
+    [
+      'fileTokenLimit',
+      'Number',
+      'Maximum tokens per text file included in prompts before truncation. Default: 100000.',
+      'fileTokenLimit: 100000',
+    ],
+    ['imageGeneration', 'Object', 'Output sizing, original preservation, watermarking, and Content Credentials for generated images. Default: high resolution.', ''],
+    [
+      'defaultLLMDeliveryPath',
+      'Object',
+      'Controls how uploads without a chosen destination enter model context (provider, text, or none). Default: built-in rules.',
+      '',
+    ],
+    ['legacyFileUploadUX', 'Boolean', 'Restores the older destination chooser and eager upload behavior. Default: false.', ''],
+    ['fileContextSizeLimit', 'Number', 'Maximum aggregate size in MB of model-bound attachments in one Agent turn. Default: 128.', ''],
+    ['fileContextCharLimit', 'Number', 'Maximum aggregate extracted-text characters in one Agent turn. Default: 1000000.', ''],
+  ]}
+/>
+
+See [File Config Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/file_config) for the full reference, including `textFallbackWithoutTools`, `codeEnvLivenessSafeWindowMs`, `legacySearchProbeTimeoutMs`, `vectorUploadSettleHours`, `pptxMetafile`, `pdfPageCount`, `remoteDocumentOrigins`, and `deletionRetryLimit`.
+
+## clientImageResize
+
+Configures browser-side image downscaling under `fileConfig.clientImageResize` (not a top-level key) to prevent oversized upload errors. When `enabled` is omitted, each user controls it in **Settings > Chat** (on by default).
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'clientImageResize',
+      'Object',
+      'Nested under fileConfig. Configures browser-side image downscaling before upload. Default: user-controlled (on).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Forces browser resizing on or off for every user and locks the Settings toggle. Omit so users choose in Settings (default on). Default: unset.',
+      'enabled: true',
+    ],
+    [
+      'maxWidth',
+      'Number',
+      'Maximum width in pixels for resized images (minimum 1). Default: 1900.',
+      'maxWidth: 1900',
+    ],
+    [
+      'maxHeight',
+      'Number',
+      'Maximum height in pixels for resized images (minimum 1). Default: 1900.',
+      'maxHeight: 1900',
+    ],
+    [
+      'quality',
+      'Number',
+      'Browser encoder quality from 0 to 1. Higher values preserve more detail and create larger files. Default: 0.92.',
+      'quality: 0.92',
+    ],
+  ]}
+/>
+
+- Downscaling preserves aspect ratio, never upscales smaller images, and keeps the original if re-encoding is not smaller.
+- When `enabled` is omitted, each user toggles **Resize images before upload** in **Settings > Chat** (stored in that browser, on by default). Setting `enabled: true` or `false` overrides every user and locks the toggle.
+- Supports JPEG, PNG, and WebP in browsers with the required Canvas APIs. Animated PNG and WebP files upload unchanged so animation stays intact.
+- Output keeps the source format (there is no `compressFormat` option), and browsers may ignore `quality` for lossless formats such as PNG.
+- Resize failures fall back to the original file; normal server upload limits still apply.
+
+**Example:**
+
+```yaml filename="clientImageResize"
+fileConfig:
+  clientImageResize:
+    # Omit enabled so each user can choose under Settings > Chat.
+    maxWidth: 1900
+    maxHeight: 1900
+    quality: 0.92
+```
+
+Add `enabled: true` or `enabled: false` to enforce one setting for the whole deployment. See [File Config Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/file_config#clientimageresize).
+
+## rateLimits
+
+Sets request rate limits for uploads, imports, speech, Agents API runs, MCP Apps, two-factor management, email changes, and sign-ins from one IPv6 range. All limits are active by default except `ipv6Range.accountFactor`, and Admin Panel overrides cannot change them. YAML values override matching `.env` variables, while `twoFactorManagement` and `mcpApps` are YAML only.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'rateLimits',
+      'Object',
+      'Rate limiting policies across uploads, imports, speech, Agents API runs, MCP Apps, two-factor management, and email changes. Default: built-in limits below.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'ipv6Range',
+      'Object or false',
+      'Counts sign-in and account requests per IPv6 range, next to the limit of one address. false or 0 switches it off. Default: ranges of /56 with 10 times the sign-in limit of one address.',
+      '',
+    ],
+    [
+      'twoFactorManagement',
+      'Object',
+      'Shared account budget for authenticated two-factor management requests. Always active. Default: 7 requests per 5 minutes.',
+      '7 requests per 5 minutes',
+    ],
+    [
+      'fileUploads',
+      'Object',
+      'Rate limits for file upload operations. Default: 100 per IP and 50 per user per 15 minutes.',
+      '',
+    ],
+    [
+      'conversationsImport',
+      'Object',
+      'Rate limits for conversation import operations. Default: 100 per IP and 50 per user per 15 minutes.',
+      '',
+    ],
+    [
+      'agentEvents',
+      'Object',
+      'API-key-principal admission limit for authenticated Agent event requests. Default: 40 per minute.',
+      '',
+    ],
+    [
+      'agentRuns',
+      'Object',
+      'Limits runs started through the Agents API per user, per API key, and concurrently in flight. Default: 40 per minute, 10 concurrent.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Per-user limit for resolving prompt groups. Default: 60 per minute.',
+      '',
+    ],
+    [
+      'stt',
+      'Object',
+      'Rate limits for speech-to-text (STT) requests. Default: 100 per IP and 50 per user per minute.',
+      '',
+    ],
+    [
+      'tts',
+      'Object',
+      'Rate limits for text-to-speech (TTS) requests. Default: 100 per IP and 50 per user per minute.',
+      '',
+    ],
+    [
+      'mcpApps',
+      'Object',
+      'Per-user limits for MCP App browser routes in a fixed one-minute window. Default: 120 resources, 60 tool calls.',
+      '',
+    ],
+    [
+      'emailChange',
+      'Object',
+      'Limits requests to change the registered email address per signed-in user. Default: 3 per 2 minutes.',
+      '',
+    ],
+    [
+      'emailChangeConfirm',
+      'Object',
+      'Limits openings of email change verification links per IP and per account. Default: 20 per IP and 2 per account per 2 minutes.',
+      '',
+    ],
+  ]}
+/>
+
+**Precedence at startup:**
+
+- Values in `librechat.yaml` override matching `.env` variables. Omitted keys keep the `.env` value or built-in default.
+- Eight blocks map to environment prefixes: `fileUploads` (`FILE_UPLOAD`), `conversationsImport` (`IMPORT`), `tts` (`TTS`), `stt` (`STT`), `agentEvents` (`AGENT_EVENT`), `promptResolve` (`PROMPT_RESOLVE`), `emailChange` (`EMAIL_CHANGE`), and `emailChangeConfirm` (`EMAIL_CHANGE_CONFIRM`). Each adds `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX`, or `_USER_WINDOW`.
+- `agentRuns` writes to `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX`, and `AGENT_RUN_CONCURRENT_LEASE`.
+- `ipv6Range` writes to `IPV6_RANGE_PREFIX`, `IPV6_RANGE_SIGN_IN_FACTOR`, and `IPV6_RANGE_ACCOUNT_FACTOR`.
+- `twoFactorManagement` and `mcpApps` have no environment equivalents.
+
+**ipv6Range Subkeys:**
+
+Sign-in and account limits count each network address. With IPv6, one home or office usually has a whole range of addresses, so since v0.9.0 LibreChat can also count the range. A range gets a multiple of the limit of one address.
+
+<OptionTable
+  options={[
+    [
+      'prefix',
+      'Integer',
+      'Prefix length of a range, 48 to 64. A smaller number is a larger range. Default: 56.',
+      '56',
+    ],
+    [
+      'signInFactor',
+      'Number or false',
+      'How many times the limit of one address a range gets for failed password sign-ins, two-factor codes, and two-factor setup before sign-in. 0 or false is off, otherwise 1 or more. Default: 10.',
+      '10',
+    ],
+    [
+      'accountFactor',
+      'Number or false',
+      'The same for every registration, password reset, email verification, and email change confirmation, including successful ones. 0 or false is off, otherwise 1 or more. Default: 0.',
+      '0',
+    ],
+  ]}
+/>
+
+- With the defaults, a range shares 70 failed password sign-ins, 70 wrong two-factor codes, and 200 failed two-factor setup steps per 5 minutes: ten times `LOGIN_MAX`, `TWO_FACTOR_TEMP_MAX`, and `TWO_FACTOR_SETUP_MAX`. Successful sign-ins do not count.
+- When a range is full, further tries from it get HTTP `429` with `Retry-After` until the window ends. This adds nothing toward a ban. Each server logs one warning per range and window, with the range and the name of the limit.
+- A sign-in counts until its password has been checked. If more people than the limit sign in at the same moment from one range, some are asked to try again. Being refused this way does not count as a failed sign-in.
+- IPv4 addresses have no range, also when they arrive as `::ffff:0:0/96`, `64:ff9b::/96`, or `64:ff9b:1::/48`. If your network translates IPv4 to IPv6 with a prefix of its own, set `ipv6Range: false`; otherwise all those visitors share one range.
+- Passkey, OAuth, OpenID, and SAML sign-ins have no range limit.
+- Behind a reverse proxy, set [`TRUST_PROXY`](/v0.9.0/docs/configuration/dotenv#trust-proxy) so that LibreChat sees people's addresses.
+- An unknown key or a value out of bounds makes `librechat.yaml` invalid, and the server does not start.
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range:
+    prefix: 56
+    signInFactor: 10
+    accountFactor: 0
+```
+
+To switch it off:
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range: false
+```
+
+**twoFactorManagement Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'requestsPerFiveMinutes',
+      'Integer',
+      'Maximum authenticated 2FA management requests per tenant and account in a fixed five-minute window. Minimum 3. Default: 7.',
+      '7',
+    ],
+  ]}
+/>
+
+- Always active even when omitted. Counts **successful and failed** requests across enable, verify, confirm, disable, and backup-code regeneration.
+- Minimum `3` allows the enable, verify, and confirm setup sequence; `0` does not disable the limiter. All operations and login sessions share the budget.
+- An exhausted budget returns HTTP `429`, `Retry-After`, and code `TWO_FACTOR_RATE_LIMITED` before factor verification or mutation.
+- Read from deployment-level `librechat.yaml` only; role, group, and user overrides do not apply.
+- With Redis enabled, replicas share the account budget; otherwise each process uses its own memory bucket. Use shared Redis for multi-process deployments.
+- The separate temporary-token 2FA **login** limiter is unchanged. See [Two-factor authentication](/v0.9.0/docs/configuration/authentication#two-factor-authentication).
+
+```yaml filename="rateLimits / twoFactorManagement"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+```
+
+**fileUploads Subkeys:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Maximum uploads allowed per IP address per window. Default: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Window length in minutes for the IP upload limit. Default: 15.', '15'],
+    ['userMax', 'Number', 'Maximum uploads allowed per user per window. Default: 50.', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for the per-user upload limit. Default: 15.',
+      '15',
+    ],
+  ]}
+/>
+
+**conversationsImport Subkeys:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Maximum conversation imports allowed per IP address per window. Default: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Window length in minutes for the IP import limit. Default: 15.', '15'],
+    ['userMax', 'Number', 'Maximum conversation imports allowed per user per window. Default: 50.', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for the per-user import limit. Default: 15.',
+      '15',
+    ],
+  ]}
+/>
+
+**agentEvents Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Maximum authenticated Agent event admissions per Remote Agents API key principal per window. Positive integer. Default: 40.',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for authenticated Agent event admissions. Positive number. Default: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+- Separate from normal message execution limits. The durable worker uses the normal message-user bucket at delivery time, avoiding a double charge at admission.
+- `AGENT_EVENT_USER_MAX` and `AGENT_EVENT_USER_WINDOW` remain fallbacks when omitted; explicit YAML values take precedence.
+
+**tts Subkeys:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Maximum text-to-speech requests allowed per IP address per window. Default: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Window length in minutes for the IP TTS limit. Default: 1.', '1'],
+    ['userMax', 'Number', 'Maximum text-to-speech requests allowed per user per window. Default: 50.', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for the per-user TTS limit. Default: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+**stt Subkeys:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Maximum speech-to-text requests allowed per IP address per window. Default: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Window length in minutes for the IP STT limit. Default: 1.', '1'],
+    ['userMax', 'Number', 'Maximum speech-to-text requests allowed per user per window. Default: 50.', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for the per-user STT limit. Default: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+**mcpApps Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'resourcesPerMinute',
+      'Integer',
+      'MCP App resource requests allowed per user per minute. Positive integer. Default: 120.',
+      '120',
+    ],
+    [
+      'toolCallsPerMinute',
+      'Integer',
+      'MCP App tool calls allowed per user per minute. Positive integer. Default: 60.',
+      '60',
+    ],
+  ]}
+/>
+
+**emailChange Subkeys:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Number', 'Email change requests allowed per user per window. Falls back to EMAIL_CHANGE_USER_MAX. Default: 3.', '3'],
+    ['userWindowInMinutes', 'Number', 'Window length in minutes for the per-user limit. Falls back to EMAIL_CHANGE_USER_WINDOW. Default: 2.', '2'],
+  ]}
+/>
+
+A limit of `0` or less refuses every request with HTTP `429`; it does not remove the limit. Leave the key out to use the default. To turn email changes off, set `emailChange.enabled: false`.
+
+**emailChangeConfirm Subkeys:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Verification link openings allowed per IP address per window. Default: 20.', '20'],
+    ['ipWindowInMinutes', 'Number', 'Window length in minutes for the IP limit. Default: 2.', '2'],
+    [
+      'userMax',
+      'Number',
+      'Verification link openings allowed per IP and account per window. Falls back to EMAIL_CHANGE_CONFIRM_USER_MAX, then VERIFY_EMAIL_MAX. Default: 2.',
+      '2',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for the per-account limit. Falls back to EMAIL_CHANGE_CONFIRM_USER_WINDOW, then VERIFY_EMAIL_WINDOW. Default: 2.',
+      '2',
+    ],
+  ]}
+/>
+
+The confirmation endpoint is unauthenticated, so it is bounded by both source IP and the named account. As with `emailChange`, an `ipMax` or `userMax` of `0` or less refuses every verification link opening with HTTP `429` instead of removing the limit; each block applies only to its own route. See [Email Address Change](/v0.9.0/docs/configuration/authentication/email#email-address-change).
+
+**agentRuns Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Maximum Agents API runs one user can start per window across all API keys. Positive integer. Falls back to AGENT_RUN_USER_MAX. Default: 40.',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for userMax. Positive number (fractions accepted). Falls back to AGENT_RUN_USER_WINDOW. Default: 1.',
+      '1',
+    ],
+    [
+      'keyMax',
+      'Integer',
+      'Maximum Agents API runs one API key can start per window. Positive integer. Falls back to AGENT_RUN_KEY_MAX. Default: 40.',
+      '40',
+    ],
+    [
+      'keyWindowInMinutes',
+      'Number',
+      'Window length in minutes for keyMax. Positive number (fractions accepted). Falls back to AGENT_RUN_KEY_WINDOW. Default: 1.',
+      '1',
+    ],
+    [
+      'concurrentMax',
+      'Integer',
+      'Maximum Agents API runs one user can have in flight at once across replicas. Positive integer. Falls back to AGENT_RUN_CONCURRENT_MAX. Default: 10.',
+      '10',
+    ],
+    [
+      'concurrentLeaseInSeconds',
+      'Integer',
+      'Seconds an in-flight concurrency slot stays reserved without renewal, bounding crashed-replica holds. Minimum 30. Falls back to AGENT_RUN_CONCURRENT_LEASE. Default: 300.',
+      '300',
+    ],
+  ]}
+/>
+
+Applies to `/api/agents/v1/chat/completions` and `/api/agents/v1/responses`.
+
+**promptResolve Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Maximum prompt-group resolve requests per user per window. Positive integer. Falls back to PROMPT_RESOLVE_USER_MAX. Default: 60.',
+      '60',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Window length in minutes for userMax. Positive number (fractions accepted). Falls back to PROMPT_RESOLVE_USER_WINDOW. Default: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+Applies to `GET /prompts/groups/:groupId/resolve`.
+
+**Example:**
+
+```yaml filename="rateLimits"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+  agentEvents:
+    userMax: 40
+    userWindowInMinutes: 1
+  agentRuns:
+    userMax: 40
+    userWindowInMinutes: 1
+    keyMax: 40
+    keyWindowInMinutes: 1
+    concurrentMax: 10
+    concurrentLeaseInSeconds: 300
+  promptResolve:
+    userMax: 60
+    userWindowInMinutes: 1
+  fileUploads:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  conversationsImport:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  stt:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  tts:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  mcpApps:
+    resourcesPerMinute: 120
+    toolCallsPerMinute: 60
+  emailChange:
+    userMax: 3
+    userWindowInMinutes: 2
+  emailChangeConfirm:
+    ipMax: 20
+    ipWindowInMinutes: 2
+    userMax: 2
+    userWindowInMinutes: 2
+```
+
+## registration
+
+Controls social login display order, allowed registration domains, login callback timeouts, OpenID discovery retries, SAML state limits, and first-admin bootstrap leases. Optional; omitted keys use built-in defaults.
+
+**Key:**
+
+<OptionTable
+  options={[
+    ['registration', 'Object', 'Registration, social login, OpenID discovery, SAML state, and first-admin bootstrap settings. Default: built-in defaults below.', ''],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'socialLogins',
+      'Array of Strings',
+      'Social login providers and their display order on sign-in pages. Default: google, facebook, openid, github, discord, saml.',
+      '',
+    ],
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'Email domains permitted to register and sign in. Default: unset (any domain allowed).',
+      '',
+    ],
+    [
+      'oauthStateTtlMs',
+      'Integer',
+      'Milliseconds a started social login may take to reach its callback (60000 to 3600000). Startup YAML only. Default: 600000.',
+      '600000',
+    ],
+    [
+      'openidDiscovery',
+      'Object',
+      'OpenID discovery retries: startupAttempts (0 to 100, default 1) and retryDelayMs (100 to 3600000, default 5000). Startup YAML only.',
+      '',
+    ],
+    [
+      'samlPendingRequests',
+      'Integer',
+      'Pending SAML sign-ins kept per process when Redis is disabled (1 to 100000). Startup YAML only. Default: 10000.',
+      '10000',
+    ],
+    [
+      'bootstrap',
+      'Object',
+      'Database lease wait limits when provisioning the first administrator: waitMs (1000 to 60000, default 12000) and indexBuildWaitMs (1000 to 30000, default 8000). YAML only.',
+      '',
+    ],
+  ]}
+/>
+
+- `openidDiscovery` overrides `OPENID_DISCOVERY_RETRY_ATTEMPTS` and `OPENID_DISCOVERY_RETRY_DELAY_MS` when set.
+- With Redis enabled, pending SAML (Security Assertion Markup Language) sign-ins are shared across replicas instead of bounded per process.
+- `bootstrap` applies to concurrent first local or LDAP registrations. They take a shared database lease so only one account receives the administrator role.
+- `oauthStateTtlMs`, `openidDiscovery`, `samlPendingRequests`, and `bootstrap` are read from `librechat.yaml` only; config overrides cannot change them.
+- See [socialLogins](/v0.9.0/docs/configuration/librechat_yaml/object_structure/registration#sociallogins), [allowedDomains](/v0.9.0/docs/configuration/librechat_yaml/object_structure/registration#alloweddomains), and [Registration Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/registration) (including `entraGroupIds`).
+
+## nameChange
+
+Controls whether users can edit their display name in **Settings > Account**. Enabled by default (`true`) across all login providers.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'nameChange',
+      'Object',
+      'Controls whether users can edit their display name from Settings > Account. Default: enabled (true).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Allows users to edit their display name with any login provider. Set false to turn editing off. Default: true.',
+      'true',
+    ],
+  ]}
+/>
+
+A saved display name survives later sign-ins and stays even if editing is later disabled. Unedited names keep syncing from OpenID, LDAP, and SAML, while social providers keep existing names.
+
+```yaml filename="nameChange"
+nameChange:
+  enabled: false
+```
+
+## emailChange
+
+Controls whether local-account users can change their registered email address in **Settings > Account**, and how long verification links last. Enabled by default (`true`) when email delivery is configured.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'emailChange',
+      'Object',
+      'Controls local-account email address changes and verification link lifetime. Default: enabled (true), 900 seconds.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Allows email address changes. Falls back to ALLOW_EMAIL_CHANGE, then true. Default: true.',
+      'true',
+    ],
+    [
+      'tokenTTLSeconds',
+      'Integer',
+      'Lifetime of a verification link in seconds (60 to 86400). Default: 900.',
+      '900',
+    ],
+  ]}
+/>
+
+`emailChange.enabled` takes precedence over `ALLOW_EMAIL_CHANGE`. Email delivery must be configured for the option to appear. See [Email Address Change](/v0.9.0/docs/configuration/authentication/email#email-address-change).
+
+```yaml filename="emailChange"
+emailChange:
+  enabled: true
+  tokenTTLSeconds: 900
+```
+
+## backgroundSignIn
+
+Lets OpenID users store a separate sign-in so unattended runs can send their own access token. Off by default (`enabled: false`), and read from base `librechat.yaml` only.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'backgroundSignIn',
+      'Object',
+      'Lets OpenID users store a separate sign-in for runs that act while they are away. Default: unset (enabled: false).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Turns stored background sign-ins on. Listed runs are refused for OpenID users who have none. Default: false.',
+      'false',
+    ],
+    [
+      'maxAgeDays',
+      'Integer',
+      'Days after which the user must sign in again, regardless of use (1 to 365). Default: 30.',
+      '30',
+    ],
+    [
+      'idleDays',
+      'Integer',
+      'Days without a run before the user must sign in again (1 to 365). Default: 14.',
+      '14',
+    ],
+    [
+      'runs',
+      'Array',
+      'Run types requiring a stored sign-in: channels, automations, and apiKeys. Default: channels and automations.',
+      '["channels", "automations"]',
+    ],
+    [
+      'requireEmailMatch',
+      'Boolean',
+      'Requires the chat platform sender confirmed email to match the linked account email before carrying the stored sign-in. Default: false.',
+      'false',
+    ],
+  ]}
+/>
+
+- Keep `idleDays` longer than the gap between runs; a monthly schedule needs more than `31`.
+- Adding `apiKeys` to `runs` stops every Agents API key of an OpenID user who has not stored a background sign-in.
+- With `requireEmailMatch: true`, Slack requires bot scopes `users:read` and `users:read.email`. Discord sends no email, so Discord runs never carry the stored sign-in while this is on.
+- Limit who can create channels. Update the channel gateway before turning `backgroundSignIn` on. See [Background Sign-in](/v0.9.0/docs/configuration/authentication/OAuth2-OIDC/background-sign-in).
+
+```yaml filename="backgroundSignIn"
+backgroundSignIn:
+  enabled: true
+  maxAgeDays: 30
+  idleDays: 14
+  runs: ["channels", "automations"]
+```
+
+## twoFactor
+
+Sets how long two-factor authentication (2FA) temporary credentials last, in seconds. Always active with its defaults when omitted, and read from base `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    ['setupTtlSeconds', 'Integer', 'Lifetime of a two-factor setup credential in seconds. Positive integer. Default: 600.', '600'],
+    ['acknowledgementTtlSeconds', 'Integer', 'Lifetime of an acknowledgement credential in seconds. Positive integer. Default: 300.', '300'],
+    ['finalizationTtlSeconds', 'Integer', 'Lifetime of a finalization credential in seconds. Positive integer. Default: 300.', '300'],
+    ['loginChallengeTtlSeconds', 'Integer', 'Lifetime of a login challenge credential in seconds. Positive integer. Default: 300.', '300'],
+  ]}
+/>
+
+```yaml filename="twoFactor"
+twoFactor:
+  setupTtlSeconds: 600
+  acknowledgementTtlSeconds: 300
+  finalizationTtlSeconds: 300
+  loginChallengeTtlSeconds: 300
+```
+
+## audit
+
+Controls whether audited changes fail when the audit record cannot be written, and whether tool-call approval decisions are recorded. Read from base `librechat.yaml` only; `toolDecisions` is off by default (`false`).
+
+<OptionTable
+  options={[
+    [
+      'failClosed',
+      'Boolean',
+      'Overrides AUDIT_LOG_FAIL_CLOSED for audited routes. Omit to keep each route default. Default: unset.',
+      '',
+    ],
+    [
+      'toolDecisions',
+      'Boolean',
+      'Records who approved, rejected, edited, or answered a tool call waiting for approval. Default: false.',
+      'false',
+    ],
+  ]}
+/>
+
+- Tool decision entries record the person, tool name, and IDs. They never store arguments, results, or written text.
+- If a tool decision cannot be recorded, the decision stands and the failure is logged. With `failClosed: true` set here, the decision is refused and the approval stays open.
+- See [`AUDIT_LOG_FAIL_CLOSED`](/v0.9.0/docs/configuration/dotenv) for which routes fail closed by default.
+
+```yaml filename="audit"
+audit:
+  failClosed: true
+  toolDecisions: true
+```
+
+## roleCache
+
+Caches MongoDB role documents regionally with optional change-stream invalidation. Off by default (`enabled: false`), and read from base `librechat.yaml` at startup only.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Turns regional role caching on. Default: false.', 'false'],
+    [
+      'changeStreamsEnabled',
+      'Boolean',
+      'Watches the roles collection with change streams to invalidate cached entries. Default: true.',
+      'true',
+    ],
+    ['ttlMs', 'Integer', 'Milliseconds a cached entry lives (1000 to 300000). Default: 60000.', '60000'],
+    ['retryDelayMs', 'Integer', 'Milliseconds before a failed change-stream watcher reconnects (100 to 60000). Default: 1000.', '1000'],
+    ['maxAwaitTimeMs', 'Integer', 'Longest milliseconds one change-stream read waits for an event (100 to 5000). Default: 1000.', '1000'],
+  ]}
+/>
+
+- Enable change streams on the `roles` collection before starting watchers. Cold role reads and watchers use the primary database, and entries expire even if events are missed.
+- Set `changeStreamsEnabled: false` to keep time-limited caching only during a staged rollout or source outage.
+- **Enabling across replicas:** Upgrade every replica first, then restart all replicas together with the same setting. Mixed settings use different cache keys.
+- **Disabling again:** Stop all replicas, clear the `ROLES` namespace in each backing Redis store, then restart with `roleCache.enabled: false`.
+
+```yaml filename="roleCache"
+roleCache:
+  enabled: true
+  changeStreamsEnabled: true
+  ttlMs: 60000
+  retryDelayMs: 1000
+  maxAwaitTimeMs: 1000
+```
+
+## agentPlugins
+
+Since v0.9.0, configures symlink limits and failed-guard rules for [Agent Plugins](/v0.9.0/docs/configuration/agent_plugins) installed in `DEPLOYMENT_PLUGINS_DIR`. Active with defaults when plugins load, and read from base `librechat.yaml` at startup only.
+
+<OptionTable
+  options={[
+    [
+      'maxLinkedFiles',
+      'Integer',
+      'Maximum files and folders one plugin\'s Skills may read through symlinks inside the package (0 to 1000000). Default: 10000.',
+      '10000',
+    ],
+    [
+      'onGuardFailure',
+      'String',
+      'Action when a plugin PreToolUse or UserPromptSubmit guard crashes, gives no usable answer, or times out: ask, deny, or allow. Default: ask.',
+      'ask',
+    ],
+    [
+      'requireGuards',
+      'Boolean',
+      'When true, refuse startup if a declared plugin guard will not run, and refuse Agent Host runs while plugins, hooks, onGuardFailure, or hookTimeoutMs differ between processes. Default: false.',
+      'false',
+    ],
+    [
+      'hookTimeoutMs',
+      'Integer',
+      'Maximum runtime in milliseconds for one hook from a portable Agent Plugins 1.1.0 hooks.json file (100 to 600000). Default: 60000.',
+      '60000',
+    ],
+  ]}
+/>
+
+- **Symlinks:** Any symlink beyond `maxLinkedFiles` is skipped with a warning. Unknown keys under `agentPlugins` fail validation.
+- **Guard failure (`onGuardFailure`):** `ask` prompts the user before a tool runs, or offers **Try again** and **Send anyway** (or **Save anyway** on saved edits) for a message. Where nobody can be asked (no tool approval, or API, Slack, schedule, event, and A2A runs), the call or message is refused.
+- **Plugin demand and shell failures:** A plugin handler can demand a stricter rule with `"onFailure": "ask"` or `"deny"`, never a looser one. A guard whose shell cannot start is refused under every setting.
+- **Required guards (`requireGuards`):** When `true`, LibreChat does not start if a guard a plugin declares will not run (for example when `DEPLOYMENT_PLUGIN_HOOKS` is off, a hooks file has an error, or a matcher names a tool LibreChat does not have). The startup error names each affected file and how many of its guards are missing, and earlier log lines give the reasons.
+- **Separate Agent Host (`requireGuards`):** On each run handover the [Agent Host](/v0.9.0/docs/configuration/agent_host) compares its plugins, hooks, `agentPlugins.onGuardFailure`, and `agentPlugins.hookTimeoutMs` with the web process (the programs behind the hooks are not compared). When `requireGuards` is `false`, a difference is only logged (at most once every ten minutes per setup). When `requireGuards` is `true` in either process, mismatched runs do not start: direct API calls receive HTTP `503`, chat messages retry briefly, and scheduled, event, queued, and background runs retry within `startWithinMinutes`.
+- **Portable hooks (`hookTimeoutMs`):** LibreChat runs the root `hooks.json` of Agent Plugins `1.1.0` packages when `DEPLOYMENT_PLUGIN_HOOKS=true` (off by default), capped at `hookTimeoutMs` (60 seconds by default) per hook and eight `Stop` rounds per run. Review installed `1.1.0` packages before updating with hooks enabled.
+- See [Command Hooks](/v0.9.0/docs/configuration/agent_plugins#command-hooks) for portable `hooks.json` events, `UserPromptSubmit` checks, what counts as a guard answer, and upgrade details.
+
+```yaml filename="agentPlugins"
+agentPlugins:
+  maxLinkedFiles: 10000
+  onGuardFailure: ask
+  requireGuards: false
+  hookTimeoutMs: 60000
+```
+
+## passkeys
+
+Caps how many WebAuthn (browser-based passwordless) passkeys each user account may enroll. Optional; passkey sign-in itself is enabled with `ALLOW_PASSKEY_LOGIN` in `.env`.
+
+**Key:**
+
+<OptionTable
+  options={[
+    ['passkeys', 'Object', 'WebAuthn passkey enrollment limits. Default: 20 per user.', ''],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'perUserMax',
+      'Integer',
+      'Maximum passkeys each account may enroll (1 to 100). Falls back to MAX_PASSKEYS_PER_USER, then 20. Default: 20.',
+      '20',
+    ],
+  ]}
+/>
+
+See [Passkeys](/v0.9.0/docs/configuration/authentication/passkeys).
+
+```yaml filename="passkeys"
+passkeys:
+  perUserMax: 20
+```
+
+## memory
+
+Enables and bounds per-user conversation memory and automatic memory extraction. Off when omitted; adding the `memory` block turns memory on unless `disabled: true`.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'memory',
+      'Object',
+      'Configures conversation memory and personalization features. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['disabled', 'Boolean', 'Disables memory when set to true. Default: unset (active when memory block exists).', ''],
+    ['validKeys', 'Array of Strings', 'Allowlist of memory keys that can be stored. Default: unset (any key allowed).', ''],
+    [
+      'tokenLimit',
+      'Number',
+      'Maximum tokens for memory storage and processing. Default: unset.',
+      '',
+    ],
+    [
+      'charLimit',
+      'Number',
+      'Maximum characters for memory storage. Default: 10000.',
+      '10000',
+    ],
+    [
+      'maxInputTokens',
+      'Integer',
+      'Caps recent-chat tokens sent to the automatic memory agent before extraction. Positive integer. Default: 12000.',
+      '12000',
+    ],
+    ['personalize', 'Boolean', 'Enables or disables user personalization controls. Default: true.', 'true'],
+    [
+      'messageWindowSize',
+      'Number',
+      'Number of recent messages included in memory context. Default: 5.',
+      '5',
+    ],
+    [
+      'agent',
+      'Object | Union',
+      'Optional automatic memory agent configuration. Set agent.enabled to true to run it. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+See [Memory Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/memory).
+
+## summarization
+
+Configures automatic conversation summarization, manual compaction, and context pruning. Enabled by default (`enabled: true`) unless set to `false`; replaces the older per-endpoint `summarize` and `summaryModel` fields.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'summarization',
+      'Object',
+      'Configures conversation summarization and context pruning. Default: enabled (true).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Enables or disables summarization and manual context compaction. Default: true.', 'true'],
+    [
+      'provider',
+      'String',
+      'LLM provider for summarization calls. Default: the agent\'s own provider.',
+      '',
+    ],
+    ['model', 'String', 'Model for summarization calls. Default: the agent\'s own model.', ''],
+    ['parameters', 'Object', 'Additional LLM parameters for summarization requests. Default: unset.', ''],
+    ['prompt', 'String', 'Custom prompt for initial summarization. Default: built-in prompt.', ''],
+    ['updatePrompt', 'String', 'Custom prompt for re-compaction when a prior summary exists. Default: built-in prompt.', ''],
+    [
+      'trigger',
+      'Object',
+      'When summarization triggers: by token_ratio, remaining_tokens, or messages_to_refine. Default: unset.',
+      '',
+    ],
+    [
+      'maxSummaryTokens',
+      'Number',
+      'Maximum output tokens for the summarization model response. Positive number. Default: unset.',
+      '',
+    ],
+    [
+      'reserveRatio',
+      'Number',
+      'Fraction of token budget reserved as headroom (0 to 1). Default: 0.05.',
+      '0.05',
+    ],
+    [
+      'contextPruning',
+      'Object',
+      'Position-based tool result degradation for older messages. Default: unset.',
+      '',
+    ],
+    [
+      'retainRecent',
+      'Object',
+      'Preserves recent complete turns and/or tokens outside the generated summary. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+See [Summarization Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/summarization) for full options, including `compaction`.
+
+## actions
+
+Controls outbound domains, private-address exemptions, and response-size caps for Agent OpenAPI actions. Optional; by default all public domains are allowed and private addresses are blocked.
+
+**Key:**
+
+<OptionTable
+  options={[
+    ['actions', 'Object', 'Outbound domain, private-address, and response-size rules for Agent actions. Default: built-in limits below.', ''],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'Domain allowlist for actions. When set, every destination must match a listed domain. Default: unset (all public domains).',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Private host:port SSRF exemption list. The only way to allow a private service, with or without allowedDomains. YAML only. Default: unset.',
+      '',
+    ],
+    [
+      'maxResponseBytes',
+      'Integer',
+      'Largest decoded action response accepted, in bytes (maximum 67108864, or 64 MiB). Default: 8388608 (8 MiB).',
+      '8388608',
+    ],
+  ]}
+/>
+
+`allowedAddresses` is read from `librechat.yaml` only. See [allowedDomains](/v0.9.0/docs/configuration/librechat_yaml/object_structure/actions#alloweddomains), [allowedAddresses](/v0.9.0/docs/configuration/librechat_yaml/object_structure/actions#allowedaddresses), and [Actions Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/actions).
+
+## interface
+
+Controls which UI features, controls, and seeded role permissions appear in LibreChat. Optional; omitted subkeys keep the built-in defaults below.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'interface',
+      'Object',
+      'Customizes visibility, defaults, and seeded role permissions for UI features. Default: built-in defaults below.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'privacyPolicy',
+      'Object',
+      'Settings for the privacy policy link. Default: unset.',
+      '',
+    ],
+    [
+      'termsOfService',
+      'Object',
+      'Settings for the terms of service link and modal acceptance. Default: unset.',
+      '',
+    ],
+    [
+      'modelSelect',
+      'Boolean',
+      'Shows or hides the model selector. Default: true (false when modelSpecs.list is set without addedEndpoints).',
+      'true',
+    ],
+    [
+      'parameters',
+      'Boolean',
+      'Shows or hides conversation parameter settings. Default: true (false when modelSpecs.list is set).',
+      'true',
+    ],
+    [
+      'presets',
+      'Boolean',
+      'Enables or disables the presets menu. Default: true (false when modelSpecs.list is set).',
+      'true',
+    ],
+    [
+      'prompts',
+      'Boolean or Object',
+      'Enables prompt features or seeds prompt role permissions. Default: USER use and create true, sharing false; ADMIN all true.',
+      '',
+    ],
+    [
+      'bookmarks',
+      'Boolean',
+      'Enables or disables bookmark features for all users. Default: true.',
+      'true',
+    ],
+    [
+      'memories',
+      'Boolean',
+      'Enables or disables the memories UI for all users. Default: true (false when memory.disabled is true).',
+      'true',
+    ],
+    [
+      'multiConvo',
+      'Boolean',
+      'Enables or disables side-by-side multi-response streaming. Default: true.',
+      'true',
+    ],
+    [
+      'agents',
+      'Boolean or Object',
+      'Enables agent features or seeds agent role permissions. Default: USER use and create true, sharing false; ADMIN all true.',
+      '',
+    ],
+    ['temporaryChat', 'Boolean', 'Enables or disables temporary chats. Default: true.', 'true'],
+    [
+      'temporaryChatRetention',
+      'Number',
+      'Retention period for temporary chats in hours (1 to 8760). Default: 720 (30 days).',
+      '720',
+    ],
+    [
+      'autoSubmitFromUrl',
+      'Boolean',
+      'Controls whether /c/new?prompt=...&submit=true submits automatically. When false, the prompt is only pre-filled. Default: false.',
+      'false',
+    ],
+    [
+      'mcpServers',
+      'Object',
+      'MCP server UI selection, refresh intervals, and seeded role permissions. Default: USER use true, create and sharing false; ADMIN all true.',
+      '',
+    ],
+    [
+      'customWelcome',
+      'String or Object',
+      'Custom welcome message in chat, as one string or per language. Default: unset.',
+      '',
+    ],
+    [
+      'runCode',
+      'Boolean',
+      'Enables or disables the Run code button for Markdown code blocks. Default: true.',
+      'true',
+    ],
+    ['webSearch', 'Boolean', 'Enables or disables Web search in the composer palette. Default: true.', 'true'],
+    [
+      'fileSearch',
+      'Boolean',
+      'Enables or disables File search in the composer palette. Default: true.',
+      'true',
+    ],
+    ['fileCitations', 'Boolean', 'Globally enables or disables file citations. Default: true.', 'true'],
+    [
+      'feedback',
+      'Boolean',
+      'Shows or hides thumbs up and thumbs down feedback buttons on responses. Default: true.',
+      'true',
+    ],
+    [
+      'peoplePicker',
+      'Object',
+      'Principal types shown in the people picker. Default: USER users, groups, and roles false; ADMIN all true.',
+      '',
+    ],
+    [
+      'marketplace',
+      'Object',
+      'Seeds Marketplace role permissions (use, publish) and client retry delays. Default: USER use and publish false; ADMIN both true.',
+      '',
+    ],
+  ]}
+/>
+
+See [Interface Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/interface) for the full list of subkeys, including `theme`, `logo`, `playground`, `projects`, `skills`, `artifacts`, `insights`, and `usageStats`.
+
+## modelSpecs
+
+Defines curated model presets for the model selector. Off when omitted; adding specs can hide free-form model selection unless `interface` enables it.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'modelSpecs',
+      'Object',
+      'Curated model specifications and presets for the model selector. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enforce',
+      'Boolean',
+      'Strictly overrides other endpoint and interface settings with model specs. Default: false.',
+      'false',
+    ],
+    [
+      'prioritize',
+      'Boolean',
+      'Gives model specs priority over default endpoint configuration when both apply. Default: true.',
+      'true',
+    ],
+    [
+      'list',
+      'Array of Objects',
+      'Individual model specification entries with presets, labels, and tool options. Default: empty array.',
+      '',
+    ],
+  ]}
+/>
+
+See [Model Specs Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/model_specs) for full options, including `addedEndpoints`.
+
+## endpoints
+
+Configures built-in AI providers, custom OpenAI-compatible endpoints, shared endpoint defaults, and private-address exemptions. Optional; built-in providers also activate from their environment variables.
+
+**Key:**
+
+<OptionTable
+  options={[['endpoints', 'Object', 'Provider-specific, custom, and shared AI endpoint settings. Default: unset.', '']]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'custom',
+      'Array of Objects',
+      'Custom OpenAI-compatible endpoint configurations. Default: unset.',
+      '',
+    ],
+    ['openAI', 'Object', 'OpenAI endpoint configuration. Default: unset.', ''],
+    ['google', 'Object', 'Google endpoint configuration. Default: unset.', ''],
+    ['anthropic', 'Object', 'Anthropic endpoint configuration. Default: unset.', ''],
+    ['bedrock', 'Object', 'AWS Bedrock endpoint configuration. Default: unset.', ''],
+    ['azureOpenAI', 'Object', 'Azure OpenAI endpoint configuration. Default: unset.', ''],
+    ['assistants', 'Object', 'Retired endpoint key. Stripped and ignored at config load. Default: unset.', ''],
+    ['azureAssistants', 'Object', 'Retired endpoint key. Stripped and ignored at config load. Default: unset.', ''],
+    ['agents', 'Object', 'Agents endpoint configuration. Default: unset.', ''],
+    [
+      'all',
+      'Object',
+      'Shared defaults applied across all endpoints. Ignores baseURL. Default: unset.',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Private host:port services that user-provided and Admin Panel endpoint addresses may use. YAML only. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+- **Shared settings (`all`):** Supports [Shared Endpoint Settings](/v0.9.0/docs/configuration/librechat_yaml/object_structure/shared_endpoint_settings), including `streamRate`, `headers`, `titleModel`, `titleMethod`, `titlePrompt`, `titlePromptTemplate`, `titleEndpoint`, `maxToolResultChars`, `promptCacheKey`, `promptCacheScope`, and `promptCacheRetention`.
+- **Precedence:** `headers` merge with endpoint-level values winning on key collisions. Prompt caching resolves field by field with endpoint-level values winning over `all`. `all` ignores `baseURL`.
+- **Provider docs:** See [OpenAI](/v0.9.0/docs/configuration/pre_configured_ai/openai), [Google](/v0.9.0/docs/configuration/pre_configured_ai/google), [Anthropic](/v0.9.0/docs/configuration/pre_configured_ai/anthropic), and [AWS Bedrock](/v0.9.0/docs/configuration/librechat_yaml/object_structure/aws_bedrock).
+- **Pull requests (`endpoints.agents.pullRequests`):** Configures the conversation pull request chip and sidebar mark. See [`pullRequests`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/agents#pullrequests).
+- **Google proxy (`endpoints.google.baseURL`):** Sets the [Google](/v0.9.0/docs/configuration/pre_configured_ai/google) proxy URL for chats and agents and overrides `GOOGLE_REVERSE_PROXY`. Base `librechat.yaml` only; database and Admin Panel overrides cannot change it.
+- **Private addresses (`endpoints.allowedAddresses`):** Applies to `baseURL: 'user_provided'` and Admin Panel addresses (custom endpoints, Azure OpenAI groups, and `summarization.parameters`), such as a self-hosted Ollama.
+- **Private-address rules:** Those addresses must be public unless listed as `host:port` (for Azure Private Link, list `my-resource.openai.azure.com:443`). Every `baseURL` in `librechat.yaml` works without an entry. Read from `librechat.yaml` only; does not apply to code environments. See [`mcpSettings.allowedAddresses`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/mcp_settings#allowedaddresses) for entry formats.
+- Also see [`endpoints.catalogModelsTtlMs`](#admin-catalog-model-cache).
+
+## mcpSettings
+
+Sets global security and behavior rules for Model Context Protocol (MCP) servers. Optional; by default LibreChat blocks private-network destinations and keeps MCP binary file transfers off.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'mcpSettings',
+      'Object',
+      'Global security, discovery, and file transfer settings for MCP servers. Default: built-in defaults below.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'Domain allowlist for MCP server connections. Required when a server sends credentials to a per-user or per-request host. Default: unset.',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Private host:port SSRF exemption list. The only way to allow a private service, with or without allowedDomains. YAML only. Default: unset.',
+      '',
+    ],
+    [
+      'catalogRecovery',
+      'Object',
+      'Bounds passive MCP discovery, OAuth recovery, and cross-replica authorization fencing. Default: built-in limits.',
+      '',
+    ],
+    [
+      'fileTransfer',
+      'Object',
+      'Opt-in policy for transferring embedded MCP binary resources (resource.blob) to file storage and code environments. Default: disabled.',
+      '',
+    ],
+  ]}
+/>
+
+- **Default SSRF protection:** By default, LibreChat blocks MCP servers from connecting to internal, local, or private network addresses (server-side request forgery, or SSRF, protection).
+- **Private destinations:** Internal or local MCP servers require an exact `host:port` entry in `allowedAddresses` (YAML only). When `allowedDomains` is also set, private destinations must match both a domain rule and `allowedAddresses`; a domain rule alone never permits a private destination.
+- **Allowed domain patterns:** `allowedDomains` accepts domains, wildcard subdomains (`*.example.com` or `https://*.example.com:8443`), Docker hostnames, and IP addresses.
+- Restart LibreChat for YAML changes to take effect. See [MCP Settings Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/mcp_settings) for `apps`, `oauthFailureRetentionMs`, and detailed rules.
+
+**Example:**
+
+```yaml filename="mcpSettings"
+mcpSettings:
+  # Optional domain allowlist:
+  # allowedDomains:
+  #   - "example.com"           # Specific domain
+  #   - "*.example.com"         # Domain and all subdomains
+  #   - "https://*.example.com" # The same, over HTTPS only
+  #   - "http://mcp-server:3000" # Internal service: also needs an allowedAddresses entry
+
+  # Private services MCP servers may reach:
+  allowedAddresses:
+    - 'host.docker.internal:8080' # Permit one private host on one port
+    - '10.0.0.5:8000' # Permit one private IP on one port
+```
+
+## mcpServers
+
+Defines Model Context Protocol (MCP) tool servers available to chats and agents. Off when omitted; servers defined in `librechat.yaml` initialize at startup and require a restart after changes.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'mcpServers',
+      'Object',
+      'Map of configured MCP tool servers keyed by unique server name. Default: unset (none).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      '<serverName>',
+      'Object',
+      'Individual MCP server configuration keyed by a unique server name. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+- Supports four transports: `stdio` (YAML only), `websocket`, `sse`, and `streamable-http` (alias `http`).
+- If `type` is omitted, `http`/`https` URLs default to `sse`, `ws`/`wss` URLs default to `websocket`, and `command` defaults to `stdio`.
+- Common options include `timeout`, `initTimeout`, `serverInstructions`, and `customUserVars`. See [MCP Servers Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/mcp_servers) for all subkeys, defaults, and OAuth setup.
+
+**Example:**
+
+```yaml filename="mcpServers"
+mcpServers:
+  everything:
+    # type: sse # type can optionally be omitted
+    url: http://localhost:3001/sse
+    timeout: 30000
+    initTimeout: 10000
+    serverInstructions: true # Use server-provided instructions
+  puppeteer:
+    type: stdio
+    command: npx
+    args:
+      - -y
+      - '@modelcontextprotocol/server-puppeteer'
+    timeout: 30000
+    initTimeout: 10000
+    serverInstructions: 'Do not access any local files or local/internal IP addresses'
+  filesystem:
+    # type: stdio
+    command: npx
+    args:
+      - -y
+      - '@modelcontextprotocol/server-filesystem'
+      - /home/user/LibreChat/
+    iconPath: /home/user/LibreChat/client/public/assets/logo.svg
+  mcp-obsidian:
+    command: npx
+    args:
+      - -y
+      - 'mcp-obsidian'
+      - /path/to/obsidian/vault
+  streamable-http-example:
+    type: streamable-http
+    url: https://example.com/mcp
+    headers:
+      Authorization: 'Bearer ${API_TOKEN}'
+    timeout: 30000
+  per-user-crendentials-example:
+    type: sse
+    url: 'https://some.mcp/sse'
+    headers:
+      X-Custom-Auth-Token: '{{USER_API_KEY}}' # Placeholder for the user-provided API key, defined in `customUserVars` below.
+    customUserVars:
+      USER_API_KEY:
+        title: 'Service API Key'
+        description: "Your personal API key for this service. You can get it <a href='https://example.com/api-keys' target='_blank'>here</a>."
+    serverInstructions: true
+```
+
+## speech
+
+Configures server-side Text-to-Speech (TTS), Speech-to-Text (STT), and default speech tab settings. Off when omitted.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'speech',
+      'Object',
+      'Server-side Text-to-Speech (TTS), Speech-to-Text (STT), and speech UI defaults. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'tts',
+      'Object',
+      'Text-to-Speech provider settings (OpenAI, Azure OpenAI, ElevenLabs, LocalAI). Default: unset.',
+      '',
+    ],
+    ['stt', 'Object', 'Speech-to-Text provider settings (OpenAI, Azure OpenAI). Default: unset.', ''],
+    ['speechTab', 'Object', 'Default UI settings for speech features. Default: unset.', ''],
+  ]}
+/>
+
+Both `speech.tts` and `speech.stt` accept `allowedAddresses` (YAML only) for trusted private `host:port` exemptions. Speech requests enforce the default private-address block at connect time. See [SSRF protection](/v0.9.0/docs/configuration/librechat_yaml/object_structure/speech#ssrf-protection) and [Speech Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/speech).
+
+## turnstile
+
+Configures Cloudflare Turnstile bot protection on registration and login forms. Off when omitted, and read from `librechat.yaml` only.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'turnstile',
+      'Object',
+      'Cloudflare Turnstile bot protection for registration and login forms. YAML only. Default: unset (off).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['siteKey', 'String', 'Required Cloudflare Turnstile site key. Default: unset.', ''],
+    ['options', 'Object', 'Optional Turnstile widget options. Default: unset.', ''],
+  ]}
+/>
+
+See [Turnstile Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/turnstile).
+
+## transactions
+
+Controls whether token usage transaction records are saved to MongoDB. Enabled by default (`enabled: true`), and always stays enabled while `balance.enabled` is `true`.
+
+**Key:**
+
+<OptionTable
+  options={[
+    ['transactions', 'Object', 'Controls database storage of token usage transactions. Default: enabled (true).', ''],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[['enabled', 'Boolean', 'Saves token usage transactions to MongoDB. Default: true.', 'true']]}
+/>
+
+See [Transactions Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/transactions).
+
+## telemetry
+
+Controls error stack depth, browser real user monitoring (RUM), and host-provided product event tracking. Read from base `librechat.yaml` only; unknown keys fail validation.
+
+<OptionTable
+  options={[
+    [
+      'stackTraceLimit',
+      'Integer',
+      'Error stack frames recorded by V8 (1 to 1000). Default: unset (preserves Node process default, normally 10 or NODE_OPTIONS --stack-trace-limit).',
+      '',
+    ],
+    [
+      'rum.enabled',
+      'Boolean',
+      'Enables browser RUM. When omitted, RUM_ENABLED decides. Default: unset.',
+      '',
+    ],
+    [
+      'rum.sessionReplay.enabled',
+      'Boolean',
+      'Enables session replay when browser RUM is enabled. Default: false.',
+      'false',
+    ],
+    [
+      'productTracking.enabled',
+      'Boolean',
+      'Enables product event tracking with a host-provided sink. Requires a server restart and browser refresh. Default: false.',
+      'false',
+    ],
+    [
+      'productTracking.maxPendingDeliveries',
+      'Integer',
+      'Unsettled server deliveries a sink may hold before dropping new facts (1 to 1000000). Default: 1000.',
+      '1000',
+    ],
+    [
+      'productTracking.session.shareAcrossTabs',
+      'Boolean',
+      'Shares one tracking session across tabs for the same browser profile, user, and tenant. Default: true.',
+      'true',
+    ],
+    [
+      'productTracking.session.idleTimeoutMs',
+      'Integer',
+      'Milliseconds without user activity before a session ends (60000 to 2147483647). Default: 1800000.',
+      '1800000',
+    ],
+    [
+      'productTracking.session.activityIntervalMs',
+      'Integer',
+      'Milliseconds between activity timestamp checkpoints (1000 to 2147483647). Collects no clicks or text. Default: 60000.',
+      '60000',
+    ],
+  ]}
+/>
+
+If `productTracking.enabled` is `true` without a host-provided sink (a custom event receiver wired by the deployment host), startup logs a warning and tracking stays off.
+
+```yaml filename="telemetry"
+telemetry:
+  rum:
+    enabled: true
+    sessionReplay:
+      enabled: false
+  productTracking:
+    enabled: false
+    maxPendingDeliveries: 1000
+    session:
+      shareAcrossTabs: true
+      idleTimeoutMs: 1800000
+      activityIntervalMs: 60000
+```
+
+## credentials
+
+Chooses the storage format for newly written user credentials (tool, web search, and MCP custom user variables). Defaults to `v3`, and rejects unknown keys.
+
+<OptionTable
+  options={[
+    [
+      'writeFormat',
+      'String',
+      'Storage format for new user credentials: v3 or legacy. Both formats stay readable. Default: v3.',
+      'v3',
+    ],
+  ]}
+/>
+
+Set `writeFormat: legacy` during a rolling upgrade so newly written credentials stay readable by replicas on older releases.
+
+```yaml filename="credentials"
+credentials:
+  writeFormat: v3
+```
+
+## envDestinations
+
+Lists URLs where settings saved in the Admin Panel may send specific environment variables (`${NAME}`). Off when omitted, and read from `librechat.yaml` at startup only.
+
+**Key:**
+
+<OptionTable
+  options={[
+    [
+      'envDestinations',
+      'Object',
+      'Maps environment variable names to allowed destination URL lists for Admin Panel overrides. YAML only. Default: unset.',
+      '',
+    ],
+  ]}
+/>
+
+- Each listed address covers paths below it with the same scheme, host, and port.
+- Settings in `librechat.yaml` and sections saved by a platform admin need no entry, except inside a tenant's Base profile.
+- Config overrides cannot change `envDestinations`.
+
+```yaml filename="envDestinations"
+envDestinations:
+  MY_GATEWAY_KEY:
+    - 'https://gateway.example.com/v1'
+```
+
+## toolCallPreviews
+
+Bounds settled tool call outputs and arguments sent when a conversation loads. Enabled by default (`enabled: true`); browsers fetch a full part only when opened.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Enables bounded previews of settled tool calls. Set false to send every load in full. Default: true.', 'true'],
+    [
+      'outputChars',
+      'Integer',
+      'Characters kept from each tool call output, half from the start and half from the end (256 to 1000000). Default: 512.',
+      '512',
+    ],
+    [
+      'argsChars',
+      'Integer',
+      'Characters kept from each serialized tool call arguments value (256 to 1000000). Default: 512.',
+      '512',
+    ],
+    [
+      'attachmentWorkLimit',
+      'Integer',
+      'Maximum transcript nodes and unique scope lookups processed per message when building attachment previews (1 to 1000000). Default: 100000.',
+      '100000',
+    ],
+  ]}
+/>
+
+Once `attachmentWorkLimit` is exhausted on a message, remaining tool calls keep their full transcript.
+
+```yaml filename="toolCallPreviews"
+toolCallPreviews:
+  enabled: true
+  outputChars: 512
+  argsChars: 512
+  attachmentWorkLimit: 100000
+```
+
+## meiliRetention
+
+Controls the background sweep that removes expired chats from Meilisearch after their retention deadline passes. Active with its defaults when Meilisearch is enabled; unknown keys fail validation.
+
+<OptionTable
+  options={[
+    ['intervalMs', 'Integer', 'Milliseconds between sweeps (0 to 2147483647). Zero turns the sweep off. Default: 60000.', '60000'],
+    ['batchSize', 'Integer', 'Maximum expired documents removed per index in one sweep (1 to 1000). Default: 100.', '100'],
+  ]}
+/>
+
+Only one instance runs the sweep at a time using the existing database lease. It deletes from Meilisearch only, never from MongoDB. See [Meilisearch](/v0.9.0/docs/configuration/meilisearch#expired-search-documents).
+
+```yaml filename="meiliRetention"
+meiliRetention:
+  intervalMs: 60000
+  batchSize: 100
+```
+
+## githubCompare
+
+Controls the GitHub Compare tool, which compares commit ancestry in public GitHub repositories without a workspace. Available to agents only, off by default (`enabled: false`), and rejects unknown keys.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Makes the GitHub Compare tool available to agents. Default: false.', 'false'],
+    ['timeoutMs', 'Integer', 'Request timeout in milliseconds (1 to 30000). Default: 10000.', '10000'],
+  ]}
+/>
+
+```yaml filename="githubCompare"
+githubCompare:
+  enabled: true
+  timeoutMs: 10000
+```
+
+## passwordHashing
+
+Controls the worker-thread pool that hashes passwords and auth tokens off the Node.js event loop. Always active with its default when omitted, and read from `librechat.yaml` at startup only.
+
+<OptionTable
+  options={[
+    [
+      'maxWorkers',
+      'Integer',
+      'Maximum hashing worker threads (1 to 32). Default: one less than CPU count, at least 1 and at most 4.',
+      '',
+    ],
+  ]}
+/>
+
+```yaml filename="passwordHashing"
+passwordHashing:
+  maxWorkers: 2
+```
+
+## timeouts
+
+Sets time budgets, in milliseconds, for outbound calls made inside a request. Optional; every key accepts a positive integer up to `2147483647`, and exceeding a budget fails with an error naming the key.
+
+<OptionTable
+  options={[
+    ['ragMs', 'Integer', 'RAG API queries for file search and message context. Default: 30000.', '30000'],
+    ['directoryMs', 'Integer', 'Entire permission-directory verification phase, including token exchange and pagination. Default: 30000.', '30000'],
+    ['ocrMs', 'Integer', 'Each OCR provider call (upload, signed URL, OCR, delete). Default: 300000.', '300000'],
+    ['actionsMs', 'Integer', 'Each action (OpenAPI tool) HTTP call. Default: 300000.', '300000'],
+    ['moderationMs', 'Integer', 'OpenAI moderation check run before a chat turn. Default: 10000.', '10000'],
+    ['titleMs', 'Integer', 'Generating an Agent conversation title after the reply. Default: 180000.', '180000'],
+    ['imageFetchMs', 'Integer', 'Reading a stored image by URL or blob storage to encode for a provider. Default: 30000.', '30000'],
+    ['fileFetchMs', 'Integer', 'Reading a stored document, audio, or video file to encode for a provider. Default: 300000.', '300000'],
+    ['toolsMs', 'Integer', 'Each built-in tool API call (weather, Wolfram, web search). Default: 60000.', '60000'],
+    ['speechMs', 'Integer', 'Each text-to-speech or speech-to-text provider request. Default: 300000.', '300000'],
+    ['imageGenerationMs', 'Integer', 'Each Stable Diffusion, image_gen_oai, or image_edit_oai request. Default: 300000.', '300000'],
+  ]}
+/>
+
+```yaml filename="timeouts"
+timeouts:
+  ragMs: 30000
+  ocrMs: 300000
+```
+
+## violationLog
+
+Caps how many general violation entries LibreChat retains per user. Active by default (`maxEntries: 100`) when omitted.
+
+<OptionTable
+  options={[
+    [
+      'maxEntries',
+      'Integer',
+      'Newest entries kept per user in the general violation log. Older entries drop on the next append. Positive integer. Default: 100.',
+      '100',
+    ],
+  ]}
+/>
+
+```yaml filename="violationLog"
+violationLog:
+  maxEntries: 100
+```
+
+## messages
+
+Sets page-size caps for message reads and batch limits for playground recovery. Always active with its defaults when omitted.
+
+<OptionTable
+  options={[
+    [
+      'maxPageSize',
+      'Integer',
+      'Largest pageSize accepted by GET /api/messages (1 to 10000). Default: 1000.',
+      '1000',
+    ],
+    [
+      'playgroundRepairBatchSize',
+      'Integer',
+      'Maximum pending playground operations and orphaned staging records visited per 30-second recovery batch (1 to 1000). Default: 32.',
+      '32',
+    ],
+  ]}
+/>
+
+At startup, a bounded background recovery worker runs every 30 seconds (the playground lease TTL) and visits up to `messages.playgroundRepairBatchSize` expired publications and orphaned `playgroundStaging` records per tick:
+
+- A crash after publishing finishes materializing the message and moving child edges; a crash before publishing rolls back the reserved row and edges and expires the staging record.
+- If a conversation is deleted while a staging record remains, recovery removes the orphan staging record and any unattached inserted row.
+- Recovery continues running even after `interface.playground` is set to `false` so previously interrupted writes still settle.
+- **Recovery latency:** Tool, audio, resume, fork, and disabled-deployment readers may not see a crashed write until the 30-second lease expires and the next recovery sweep completes (which can take multiple ticks when pending records exceed `playgroundRepairBatchSize`).
+
+See [`interface.playground`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/interface#playground) for publication and MongoDB details.
+
+```yaml filename="messages"
+messages:
+  maxPageSize: 1000
+  playgroundRepairBatchSize: 32
+```
+
+## concurrency
+
+Sets upper bounds on independent lookups a request runs at once. Optional; each key takes an integer from `1` to `32`, and `1` restores serial lookups.
+
+<OptionTable
+  options={[
+    ['permissionPrincipalLookups', 'Integer', 'Principal verification and provisioning during permission updates. Default: 4.', '4'],
+    ['connectedAgentLoads', 'Integer', 'Connected agents initialized together per level while discovering a handoff graph. Default: 4.', '4'],
+    ['mcpCatalogLookups', 'Integer', 'MCP tool catalog reads when assembling an agent\'s tools. Default: 4.', '4'],
+    ['skillNameLookups', 'Integer', 'Model spec skill name resolutions. Default: 8.', '8'],
+    ['skillFileInspections', 'Integer', 'Bundled skill file inspections before a skill is primed. Default: 4.', '4'],
+    ['resumeAgentLoads', 'Integer', 'Agent reads while building the resume snapshot of a paused run. Default: 4.', '4'],
+    ['codeOutputDownloads', 'Integer', 'Generated Code Interpreter output files downloaded concurrently before returning a tool result. Default: 4.', '4'],
+  ]}
+/>
+
+```yaml filename="concurrency"
+concurrency:
+  connectedAgentLoads: 4
+  skillNameLookups: 8
+```
+
+## persistence
+
+Selects storage for tool favorites only, defaulting to `mongo`. MongoDB stays required for all other LibreChat data, and only `librechat.yaml` can set this block (admin Base, role, group, and user profiles cannot change it).
+
+- `favorites` accepts `mongo` (default) or `postgres`. Unknown keys fail validation.
+- PostgreSQL mode requires PostgreSQL 16 and a migrated, verified favorites database. LibreChat never falls back to MongoDB or syncs writes between backends.
+- Set the connection string in the environment variable named by `connectionStringEnv`. Do not put a literal DSN (data source name) in `librechat.yaml`.
+- Pool size and queue limits: `max` (`1` to `100`, default `10`) and `maxWaiting` (`1` to `1000`, default `100`).
+- Pool timeouts (ms): `acquireTimeoutMs` (`1` to `60000`, default `5000`), `queryTimeoutMs` (`1` to `300000`, default `15000`), and `idleTimeoutMs` (`1` to `300000`, default `30000`).
+
+```yaml filename="persistence"
+persistence:
+  favorites: mongo
+  postgres:
+    connectionStringEnv: LIBRECHAT_POSTGRES_DSN
+    max: 10
+    maxWaiting: 100
+    acquireTimeoutMs: 5000
+    queryTimeoutMs: 15000
+    idleTimeoutMs: 30000
+```
+
+**Migrating to PostgreSQL:**
+
+1. Keep `favorites: mongo` during preparation. Stop all application, worker, and migration writers before importing or verifying a snapshot.
+2. Run migration, import, and verification in order:
+
+```bash
+npm run postgres -- migrate
+npm run postgres -- import --offline --dry-run
+npm run postgres -- import --offline
+npm run postgres -- verify --offline
+```
+
+3. After all steps succeed, set `favorites: postgres` and restart every instance consistently.
+4. Once activated, the importer rejects replay. Do not select a new empty database to bypass migration checks; use `--verified-empty` only for an explicitly verified empty source.
+
+**Returning to MongoDB:**
+
+1. Stop every writer after PostgreSQL writes and back up both stores first.
+2. Reconcile the current PostgreSQL snapshot back to MongoDB:
+
+```bash
+npm run postgres -- reconcile-mongo --offline --dry-run
+npm run postgres -- reconcile-mongo --offline
+```
+
+3. Reconciliation replaces the MongoDB favorites collection, including deletions, without changing `librechat.yaml`. Switch back to `favorites: mongo` and restart only after reconciliation succeeds.
+
+## spreadsheetParsing
+
+Bounds built-in spreadsheet text extraction in a separate process with a deadline and admission limit. Always active with its defaults when omitted; unknown keys fail validation.
+
+<OptionTable
+  options={[
+    ['timeoutMs', 'Integer', 'Maximum parse duration in milliseconds (100 to 60000). Default: 5000.', '5000'],
+    ['maxConcurrent', 'Integer', 'Maximum concurrent spreadsheet parses per API process (1 to 8). Default: 2.', '2'],
+  ]}
+/>
+
+- A timed-out or saturated parse fails instead of running without a limit.
+- Applies when spreadsheets are extracted as text (Code Interpreter off, **Upload as text** chosen, or `defaultLLMDeliveryPath` routing spreadsheets to `text`).
+- By default, unified spreadsheet uploads skip upload-time text extraction. When Code Interpreter (**Run code**) is enabled and authorized, they go straight to the code environment.
+
+```yaml filename="spreadsheetParsing"
+spreadsheetParsing:
+  timeoutMs: 5000
+  maxConcurrent: 2
+```
+
+## clientLimits
+
+Sets browser request deadlines, in milliseconds, and project file upload concurrency. Optional; omitted keys keep defaults, read from `librechat.yaml` only, and unknown keys fail validation.
+
+<OptionTable
+  options={[
+    ['refreshMs', 'Integer', 'Token refresh deadline (1 to 3600000). Users are sent to login when it expires. Default: 30000.', '30000'],
+    ['ttsMs', 'Integer', 'Deadline for text-to-speech responses to start (1 to 3600000). Default: 60000.', '60000'],
+    ['sharepointMs', 'Integer', 'Deadline to download one SharePoint file (1 to 3600000). Default: 300000.', '300000'],
+    ['sharepointPickerMs', 'Integer', 'Deadline for the SharePoint file picker to load before showing an error with Retry (1 to 3600000). Default: 20000.', '20000'],
+    ['cloudfrontMs', 'Integer', 'Deadline for CloudFront signed-cookie refresh (1 to 3600000). Default: 15000.', '15000'],
+    ['logoutRetryMs', 'Integer', 'Deadline a sign-in waits for a retried logout to answer (1 to 3600000). Default: 3000.', '3000'],
+    ['uploadConcurrency', 'Integer', 'Project files uploaded concurrently (1 to 10). Default: 3.', '3'],
+  ]}
+/>
+
+- Raise a deadline only when your infrastructure legitimately needs longer.
+- After an incomplete logout, the browser stays signed out until a retry clears session cookies or a new sign-in replaces the session.
+
+```yaml filename="clientLimits"
+clientLimits:
+  refreshMs: 30000
+  uploadConcurrency: 3
+```
+
+## openapi
+
+Controls whether LibreChat serves the OpenAPI specification and interactive docs for the public Agents API. Off by default (`enabled: false`), and read from `librechat.yaml` only.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Serves the OpenAPI spec and docs for the public Agents API. YAML only. Default: false.', 'false'],
+  ]}
+/>
+
+```yaml filename="openapi"
+openapi:
+  enabled: true
+```
+
+## sessionHandoff
+
+Allows a conversation owner to copy the visible chat branch as text into a new chat with another agent. Off by default (`false`), and read from `librechat.yaml` only.
+
+- **User flow:** The chat header shows **Hand off session**. The owner picks a target agent, enters new input, reviews the transcript, and confirms **Copy and start agent**.
+- **What is copied:** Only text through the branch's last message is copied into a new chat. Files, tools, and sibling branches are omitted, and the original chat stays unchanged.
+- **Checking outcomes:** **Check status** reads the recorded outcome after a reload without copying or starting anything again.
+- **Eligibility:** Offered only to conversation owners who have permission to use agents and `VIEW` access on the target agent. Unavailable for subagent chats, retired Assistants chats, or when [`modelSpecs.enforce`](/v0.9.0/docs/configuration/librechat_yaml/object_structure/model_specs#enforce) or `outputProtection.toolText` is enabled.
+- Config overrides cannot change `sessionHandoff`.
+
+**Default:** `false`
+
+```yaml filename="sessionHandoff"
+sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+Sets how many days LibreChat keeps a session handoff receipt so the owner can check the outcome after reloading. Defaults to `7`, accepts integers `1` to `365`, and is read from `librechat.yaml` only.
+
+**Default:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
+```
+
+## skillDeletion
+
+Controls background finalization and cleanup of deleted Skills. Read from `librechat.yaml` at startup only (`finalizationEnabled` defaults to `false`). See [Skill Deletion](/v0.9.0/docs/configuration/librechat_yaml/object_structure/skill_sync#skill-deletion).
+
+## exhibits
+
+Configures the standalone Artifact Library, including its separate content origin, storage and version limits, public links, React builds, live MCP data, embeds, and markup notes. Off by default (`enabled: false`). See [Standalone Artifact Library](/v0.9.0/docs/configuration/artifacts#standalone-artifact-library) for all subkeys and defaults.
+
+## mcpAppSandbox
+
+Configures the dedicated sandbox origin, size limits, and rate limits for MCP Apps rendered in chat. Optional with built-in defaults, and read from `librechat.yaml` only. See [MCP App Sandbox Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/mcp_app_sandbox).
+
+## balance
+
+Configures token credit balances, automatic refills, refill modes, and balance display. Off by default (`enabled: false`). See [Balance Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/balance).
+
+## Additional links
+
+- [Summarization Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/summarization)
+- [AWS Bedrock Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/aws_bedrock)
+- [Custom Endpoint Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/custom_endpoint)
+- [Azure OpenAI Endpoint Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/azure_openai)
+- [Assistants Endpoint Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/assistants_endpoint)
+- [Agents](/v0.9.0/docs/configuration/librechat_yaml/object_structure/agents)
+- [OCR Config Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/ocr)
+- [Speech Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/speech)
+- [Turnstile Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/turnstile)
+- [Transactions Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/transactions)
+- [Balance Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/balance)
+- [Web Search Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/web_search)
+- [Memory Object Structure](/v0.9.0/docs/configuration/librechat_yaml/object_structure/memory)
+
+## Langfuse Prompt Synchronization
+
+`langfuse.promptSync` configures prompt catalog synchronization from Langfuse. Off until the operator sets `LANGFUSE_PROMPT_SYNC_AVAILABLE=true` and an authorized administrator enables the stored Base switch in **Settings > Integrations > Langfuse**.
+
+| Field | Default | Accepted values |
+| --- | --- | --- |
+| `enabled` | Off until enabled in Settings | Boolean; requires deployment availability and a usable connection |
+| `lockLeaseMs` | `300000` | Integer `60000` to `3600000`, milliseconds for the per-tenant sync lease |
+| `maxPages` | `50` | Integer `1` to `1000`, up to 100 text prompts per page |
+
+- A YAML value alone does not replace the active stored Base setting.
+- Synchronization is append-only. A page-capped run restarts from page 1 on retry; raise `maxPages` to reach prompts beyond the cap. See the [Langfuse guide](/v0.9.0/docs/configuration/langfuse#prompt-catalog).
+
+## Admin Catalog Model Cache
+
+`endpoints.catalogModelsTtlMs` controls how long the Admin Panel scope catalog reuses model lists while endpoint configuration is unchanged. Defaults to `120000` milliseconds (`0` to `3600000`) and is read from deployment `librechat.yaml` only.
+
+Setting `0` resolves models on every catalog read, though a fetched list may still come from the separate two-minute provider model-list cache.
