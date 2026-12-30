@@ -38,6 +38,15 @@ const cspHeader = `
 `
 
 const permanentRedirects = [
+  // The retired translations lack the DocumentDB sections. Go straight to English.
+  ...['', '.md', '.mdx'].flatMap((suffix) => [
+    [`/docs/user_guides/mongodb${suffix}`, `/docs/configuration/mongodb${suffix}`],
+    [
+      `/:lang(en|zh|es|fr|de|ja|pt-BR|it|nl|pl|vi|ko|id|tr)/docs/user_guides/mongodb${suffix}`,
+      `/docs/configuration/mongodb${suffix}`,
+    ],
+  ]),
+  ['/llms.mdx/docs/user_guides/mongodb', '/llms.mdx/docs/configuration/mongodb'],
   [
     '/docs/configuration/librechat_yaml/ai_endpoints/apipie',
     '/docs/configuration/librechat_yaml/ai_endpoints',

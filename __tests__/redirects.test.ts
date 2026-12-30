@@ -11,6 +11,37 @@ async function configResponse(path: string) {
 }
 
 describe('next.config.mjs permanent redirects', () => {
+  it('redirects old MongoDB links directly to the configuration guide', async () => {
+    for (const prefix of ['', '/en', ...TARGET_LOCALES.map((locale) => `/${locale}`)]) {
+      for (const suffix of ['', '.md', '.mdx']) {
+        const response = await configResponse(`${prefix}/docs/user_guides/mongodb${suffix}`)
+        expect(response.status).toBe(308)
+        expect(response.headers.get('location')).toBe(
+          `https://www.librechat.ai/docs/configuration/mongodb${suffix}`,
+        )
+      }
+    }
+    const raw = await configResponse('/llms.mdx/docs/user_guides/mongodb')
+    expect(raw.status).toBe(308)
+    expect(raw.headers.get('location')).toBe(
+      'https://www.librechat.ai/llms.mdx/docs/configuration/mongodb',
+    )
+  })
+
+  it('leaves MongoDB destinations and archived guides in place', async () => {
+    for (const path of [
+      '/docs/configuration/mongodb',
+      '/docs/configuration/mongodb.md',
+      '/docs/configuration/mongodb.mdx',
+      '/llms.mdx/docs/configuration/mongodb',
+      '/docs/configuration/mongodb/mongodb_atlas',
+      '/v0.9.0/docs/user_guides/mongodb',
+      '/xx/docs/user_guides/mongodb',
+    ]) {
+      expect((await configResponse(path)).headers.get('location')).toBeNull()
+    }
+  })
+
   it('permanently redirects the removed APIpie page to the AI Endpoints index in English', async () => {
     for (const source of [
       '/docs/configuration/librechat_yaml/ai_endpoints/apipie',
