@@ -1,0 +1,168 @@
+---
+title: Agenti SDK
+icon: Code
+description: >-
+  Registra runtime SDK attendibili per gli Agent LibreChat salvati, in locale o
+  su un worker separato.
+---
+
+Gli Agent basati su SDK (**sperimentale**) mantengono un'identità LibreChat salvata e i normali controlli di accesso agli Agent, mentre inviano l'esecuzione a un runtime `@librechat/agents` registrato anziché al grafo nativo. Si tratta di un'integrazione dell'operatore, separata dagli [spazi di lavoro BYOM Code](/docs/features/code_interpreter); per i servizi esterni Agent2Agent, consulta [Agent A2A remoti](/docs/features/a2a_agents).
+
+- **Cosa ti serve (standalone):** Node.js 24+, `@librechat/agents` e una chiave API di un provider di modelli.
+- **Cosa ti serve (in LibreChat):** Distribuzione `librechat.yaml` sotto [`endpoints.agents.sdkRuntimes`](/docs/configuration/librechat_yaml/object_structure/agents#sdkruntimes) più l'[Agent Management API](/docs/features/agents_api#agent-management-api) per associare un Agente salvato.
+
+## Costruire un Agente in TypeScript [#build-an-agent-in-typescript]
+
+`@librechat/agents` è il pacchetto che esegue gli agenti propri di LibreChat. Puoi usarlo in modo autonomo nel tuo programma (Node.js 24+) per scegliere un provider di modelli, aggiungere strumenti e delegare il lavoro a subagenti o handoff:
+
+```bash
+npm install @librechat/agents
+```
+
+Con `engine: 'local'`, un agente può leggere, cercare e modificare file ed eseguire comandi in una cartella a tua scelta:
+
+```ts
+import { Run, Providers } from '@librechat/agents';
+import { HumanMessage } from '@langchain/core/messages';
+
+const run = await Run.create({
+  runId: 'run-1',
+  returnContent: true,
+  graphConfig: {
+    type: 'standard',
+    instructions: 'You help with the project in this folder.',
+    llmConfig: {
+      provider: Providers.OPENAI,
+      model: 'gpt-6.2-sol',
+      apiKey: process.env.OPENAI_API_KEY,
+    },
+  },
+  toolExecution: {
+    engine: 'local',
+    local: { workspace: { root: './my-project' } },
+  },
+});
+
+const answer = await run.processStream(
+  { messages: [new HumanMessage('What does this project do?')] },
+  { version: 'v2', configurable: { thread_id: 'chat-1' } },
+);
+console.log(answer);
+```
+
+I file tools restano all'interno di quella cartella. I comandi possono accedere al resto del computer finché non imposti `sandbox.enabled` sotto `local` (richiede `@anthropic-ai/sandbox-runtime`). Per offrire un agente di questo tipo in LibreChat, registralo come runtime qui sotto.
+
+## Registra un Runtime [#register-a-runtime]
+
+Configura [`endpoints.agents.sdkRuntimes`](/docs/configuration/librechat_yaml/object_structure/agents#sdkruntimes) nel YAML di deployment. Ogni voce seleziona un `module` locale attendibile, un worker `remote` oppure un [agente `a2a`](/docs/features/a2a_agents) (mai più di uno; questa pagina tratta `module` e `remote`).
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    sdkRuntimes:
+      local-agent:
+        module: './runtimes/my-agent.cjs'
+        roles: ['ADMIN']
+      remote-agent:
+        remote:
+          url: 'wss://runtime.example.com/agents'
+          secret: '${SDK_RUNTIME_SECRET}'
+        roles: ['ADMIN']
+```
+
+- **ID e ruoli:** Gli ID di registrazione iniziano con una lettera o una cifra, contengono solo lettere, cifre, punti, trattini bassi e trattini, e non superano i 128 caratteri. `roles` ha come valore predefinito `['ADMIN']`, e i chiamanti devono inoltre avere accesso all'Agent salvato. Le registrazioni sono di proprietà del deployment (Base, ruolo, gruppo e profili utente non possono aggiungerle né sostituirle).
+- **Moduli locali:** codice server attendibile risolto in relazione alla directory di lavoro del server. I moduli devono esportare `protocolVersion: 1` e una factory `createRun` compatibile; riavvia dopo aver sostituito un modulo.
+- **Trasporto remoto e segreto:** `SDK_RUNTIME_SECRET` è un nome di variabile di esempio (non integrato); il segreto risolto deve contenere almeno 32 caratteri e i riferimenti non risolti falliscono in modo sicuro (fail closed). Usa `wss://` (`ws://` solo per il loopback) senza credenziali, stringhe di query o frammenti. I worker devono autorizzare in modo indipendente l'identità firmata di runtime, Agent, esecuzione, tenant e utente.
+- **Credenziali e riferimento:** I worker remoti gestiscono le proprie credenziali del provider e la configurazione del modello, a meno che non sia abilitato [`hostModel`](#use-the-saved-agents-model). Consulta il [contratto SDK](https://github.com/LibreChat-AI/LibreChat/blob/main/docs/sdk/agents.md) mantenuto e gli [esempi di runtime](https://github.com/LibreChat-AI/LibreChat/tree/main/examples/sdk-runtime).
+
+## Associa un agente salvato [#bind-a-saved-agent]
+
+Usa la [Agent Management API](/docs/features/agents_api#agent-management-api) per collegare un Agent che puoi modificare:
+
+```json
+{
+  "sdk_runtime": { "id": "remote-agent", "protocolVersion": 1 }
+}
+```
+
+La registrazione deve esistere e consentire il ruolo del chiamante. Ometti `sdk_runtime` negli aggiornamenti per mantenerlo oppure invia `null` per rimuoverlo. Gli Agent associati possono essere selezionati nella chat normale; le catene native e le composizioni di Subagent configurate che contengono questi binding vengono rifiutate.
+
+## Il pacchetto di runtime [#the-runtime-package]
+
+`@librechat/agents/runtime` esporta funzioni di supporto per entrambi i lati di un runtime remoto:
+
+| Export | Usato da | Cosa fa |
+| --- | --- | --- |
+| `createRemoteSdkServer` | Worker | Accetta connessioni firmate da LibreChat e avvia la tua factory delle esecuzioni. |
+| `createRemoteSdkRun` | Host | Avvia un'esecuzione su un worker. LibreChat la chiama per gli Agent salvati; è necessaria solo nelle integrazioni host personalizzate. |
+| `createRedisRuntimeJournal` | Worker | Mantiene il journal di ripristino in Redis. Vedi [Connection Recovery](#connection-recovery). |
+
+## Usa il modello dell'agente salvato [#use-the-saved-agents-model]
+
+Dalla versione v0.9.0, un runtime remoto può essere eseguito sul modello configurato nell'Agent Builder. LibreChat chiama il provider con le proprie credenziali, quindi il worker non riceve mai tali credenziali.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    sdkHostModels: {}
+    sdkRuntimes:
+      remote-agent:
+        remote:
+          url: 'wss://runtime.example.com/agents'
+          secret: '${SDK_RUNTIME_SECRET}'
+          hostModel: true
+```
+
+- **Blocco host obbligatorio:** aggiungi [`sdkHostModels`](/docs/configuration/librechat_yaml/object_structure/agents#sdkhostmodels) (può essere `{}`) per i limiti di chiamata, quindi riavvia LibreChat.
+- **Supporto Worker:** Il Worker deve supportare `builderModel: 1`, utilizzare `input.agent.model` e impostare `run.Graph.overrideModel = input.hostModel`.
+- **Solo modello primario:** gli agenti con modelli di fallback o strumenti grafici locali vengono rifiutati.
+
+## Leggi i file allegati [#read-attached-files]
+
+Dalla v0.9.0, un runtime remoto può leggere i documenti allegati al messaggio corrente. Imposta `hostFiles: true` sotto `remote` e aggiungi [`sdkHostFiles`](/docs/configuration/librechat_yaml/object_structure/agents#sdkhostfiles) (può essere `{}`) sotto `endpoints.agents`.
+
+- **Contratto del worker:** il worker deve supportare `hostFiles: 1` e leggere i file tramite `input.hostFiles` (sola lettura; i worker non possono salvare i file di nuovo in LibreChat).
+- **Archiviazione e policy:** I file devono essere conservati nell'archiviazione locale, in S3, CloudFront, Azure Blob Storage o Firebase. LibreChat verifica nuovamente l'accesso a ogni lettura e blocca le letture finché è attiva una policy sul contenuto dei file.
+
+## Limiti remoti [#remote-limits]
+
+Tutti i valori sotto `endpoints.agents.sdkRuntimes.<id>.remote` sono interi (timeout in millisecondi, dimensioni in byte):
+
+| Chiave | Predefinito | Intervallo |
+| --- | --- | --- |
+| `connectTimeoutMs` | 10000 | 100-120000 |
+| `rpcTimeoutMs` | 60000 | 100-600000 |
+| `maxRunMs` | 600000 | 1000-86400000 |
+| `maxFrameBytes` | 1048576 | 1024-16777216 |
+| `maxBufferedBytes` | 4194304 | 1024-67108864 |
+| `recovery.maxDisconnectMs` | 15000 | 100-120000 |
+| `recovery.retryDelayMs` | 250 | 10-10000 |
+| `recovery.maxJournalBytes` | 67108864 | 1024-268435456 |
+
+Le chiamate agli strumenti host usano `maxRunMs`; le chiamate di controllo, checkpoint e notifica usano `rpcTimeoutMs`. Gli snapshot finali vengono trasferiti in blocchi ordinati limitati da `maxBufferedBytes` (ogni frame rispetta `maxFrameBytes`), e una ricevuta terminale viene accettata solo dopo l'arrivo completo dello snapshot.
+
+## Ripristino della connessione [#connection-recovery]
+
+- **Configurazione opt-in:** disattivata quando `remote.recovery` viene omesso. Imposta `recovery: {}` sull'host e configura il worker con `createRemoteSdkServer({ recovery: { journal, maxDisconnectMs } })`; la finestra di recupero deve essere più breve di `rpcTimeoutMs`.
+- **Ambito di riallacciamento:** Si riallaccia alla stessa esecuzione sullo stesso processo worker dopo un'interruzione del trasporto. Un riavvio del worker può riprodurre un risultato terminale già confermato, mai un grafo in corso di esecuzione. L'adozione da parte del processo host e la migrazione live del worker non sono supportate.
+- **Riconnessioni non riuscite:** Una riconnessione non riuscita (inclusa la chiusura del socket prima dell'upgrade a WebSocket) non interrompe né rilascia mai l'esecuzione attiva, quindi una successiva riconnessione autorizzata può ancora avere successo entro la finestra di ripristino senza riavviare il grafo né prolungare la scadenza.
+- **Pool di worker:** assegna a ciascun worker un `ownerId` stabile e configura `remote.recovery.routes` come allowlist che associa gli ID dei proprietari a URL diretti dei worker `wss://` (mai un altro pool bilanciato; identità mancanti o non corrispondenti falliscono in modalità fail closed). I singoli worker possono omettere entrambi (`SDK_RUNTIME_OWNER_ID` è solo una variabile di esempio del launcher).
+- **Conservazione dei journal:** I journal dei worker possono contenere dati sensibili dopo la conferma (acknowledgment); configura la sicurezza, la durabilità e la conservazione di Redis (i valori di esempio non sono i valori predefiniti) e chiama `journal.purge({ sessionId, scope })` quando necessario. L'eliminazione di un account o di una chat in LibreChat non elimina i journal dei worker.
+
+## Strumenti host e compatibilità [#host-tools-and-compatibility]
+
+- **Versioni del bridge:** Ogni esecuzione remota richiede la capacità di trasporto `2`; anche gli strumenti dell'host richiedono `hostTools: 2` e SDK 4.2.4+ (le versioni incompatibili vengono rifiutate prima della costruzione del grafo; il `protocolVersion` salvato nell'Agent resta `1`).
+- **Esecuzione degli strumenti host:** Le factory devono installare `input.hostTools.toolDefinitions` e mantenere i gestori forniti. Le chiamate vengono eseguite tramite il percorso autorizzato dell'host, con credenziali locali e controlli di approvazione; strumenti non associati, identità modificate, soggetti di Agent figli e strumenti di funzione eseguiti dal chiamante vengono rifiutati.
+- **Arresto cooperativo:** L'annullamento raggiunge immediatamente l'host, mentre la proprietà viene mantenuta finché la pulizia asincrona del gestore non è completata (il codice non cooperativo non può essere arrestato forzatamente). I rinnovi della sessione vengono completati prima di una risposta dello strumento, quando la connessione e la scadenza lo consentono.
+- **Limiti delle funzionalità native:** Le approvazioni richiedono un checkpointer dell'host (checkpoint MongoDB durevoli tra i riavvii). Le funzionalità di steering, fatturazione, tracciamento e i file generati non vengono ereditati automaticamente; i modelli del builder e i file richiedono `hostModel` e `hostFiles`. I filtri sui contenuti in input o i pattern PII attivi rifiutano i runtime remoti senza `hostModel: true` (l'adattatore di testo del provider descritto di seguito non modifica questo comportamento).
+
+## Protezione del testo del provider sull'host [#host-provider-text-protection]
+
+- **Programmatic API:** passa `hostServices.providerText` a `createRemoteSdkRun` usando `createHostProviderTextService` da `@librechat/agents`, costruito a partire da un'identità autenticata, una policy host attendibile, una scadenza di ispezione e una quota `ProviderTextAdmission` condivisa tra le esecuzioni e le riconnessioni (non un'opzione YAML né una protezione automatica per gli Agent salvati).
+- **Versione e flusso:** Entrambi i lati richiedono l'SDK 4.2.7 e la capacità `providerText: 1`, e le factory devono preservare `config.providerTextProtection`. I worker bufferizzano ogni tentativo del modello per l'ispezione da parte dell'host, così che solo il testo approvato raggiunga eventi e snapshot finali (non copre chiamate non-SDK, filtraggio dell'input, modelli builder o credenziali dell'host).
+- **Crittografia e replay:** Le richieste di ispezione vengono cifrate prima di entrare nelle code e nei journal; l'host conserva le chiavi private per ogni esecuzione solo in memoria (i journal contengono testo cifrato e chiavi pubbliche, e richiedono comunque conservazione, cancellazione, controlli di accesso, identità firmata e TLS). Il recupero sullo stesso host può riprodurre (replay) richieste o risposte approvate senza ripetere l'ispezione (nessuna adozione del processo host).
+- **Limiti e quote:** I limiti di frame e buffer includono l'overhead della crittografia (i tentativi di dimensioni eccessive falliscono in modo sicuro, cioè con chiusura). Le ispezioni annullate o scadute per timeout mantengono gli addebiti di ammissione e di memoria locali al processo fino al loro completamento; non sostituire l'oggetto delle quote. Vedi il [contratto di integrazione SDK](https://github.com/LibreChat-AI/LibreChat/blob/dev/docs/sdk/agents.md#host-provider-text-service).
+
+## Rilascio e ripristino [#rollout-and-rollback]
+
+Aggiorna ogni replica dell'API prima di registrare i binding. Prima di tornare a server privi di supporto ai binding, disabilita le registrazioni a runtime, rimuovi i binding interessati impostando `sdk_runtime: null` e svuota le esecuzioni dipendenti, così che i server meno recenti non trattino gli Agent collegati come Agent nativi.
