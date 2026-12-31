@@ -7,17 +7,22 @@ vi.mock('@/lib/source', async () => {
   const { loader } = await import('fumadocs-core/source')
   const { i18n } = await import('@/lib/i18n')
 
-  const page = (path: string, title: string) => ({
-    type: 'page' as const,
-    path,
-    data: {
-      title,
-      structuredData: {
-        headings: [],
-        contents: [{ heading: undefined, content: `${title} body` }],
+  const page = (path: string, title: string) => {
+    const structuredData = {
+      headings: [{ id: 'overview', content: `${title} heading` }],
+      contents: [{ heading: 'overview', content: `${title} body` }],
+    }
+
+    return {
+      type: 'page' as const,
+      path,
+      data: {
+        title,
+        load: async () => ({ structuredData }),
+        structuredData: async () => structuredData,
       },
-    },
-  })
+    }
+  }
 
   return {
     docsSource: loader({
@@ -37,12 +42,16 @@ vi.mock('@/lib/source', async () => {
 import { GET } from '@/app/api/search/[lang]/route'
 import { unpackSearchIndex, type PackedSearchIndex } from '@/lib/search-index'
 
-async function indexedPages(lang: string): Promise<{ url: string; title: string }[]> {
+async function indexedDocs(lang: string) {
   const response = await GET(new Request(`https://www.librechat.ai/api/search/${lang}`), {
     params: Promise.resolve({ lang }),
   })
   const body = (await response.json()) as { data: Record<string, PackedSearchIndex> }
   return Object.values(unpackSearchIndex(body.data[lang]).docs.docs)
+}
+
+async function indexedPages(lang: string): Promise<{ url: string; title: string }[]> {
+  return (await indexedDocs(lang))
     .filter((doc) => doc.type === 'page')
     .map((doc) => ({ url: doc.url, title: doc.content }))
     .sort((a, b) => a.url.localeCompare(b.url))
@@ -59,6 +68,20 @@ describe('per-locale search index', () => {
   it('indexes only the translated pages of a non-default locale', async () => {
     await expect(indexedPages('pt-BR')).resolves.toEqual([
       { url: '/pt-BR/docs/guide', title: 'Guia' },
+    ])
+  })
+
+  it('indexes async headings and body sections alongside page entries', async () => {
+    const docs = await indexedDocs('en')
+    const guideEntries = docs
+      .filter((doc) => doc.page_id === '/docs/guide')
+      .map((doc) => ({ type: doc.type, url: doc.url, content: doc.content }))
+      .sort((a, b) => a.type.localeCompare(b.type))
+
+    expect(guideEntries).toEqual([
+      { type: 'heading', url: '/docs/guide#overview', content: 'Guide heading' },
+      { type: 'page', url: '/docs/guide', content: 'Guide' },
+      { type: 'text', url: '/docs/guide#overview', content: 'Guide body' },
     ])
   })
 

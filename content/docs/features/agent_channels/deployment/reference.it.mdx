@@ -1,0 +1,158 @@
+---
+title: Riferimento del Gateway
+description: >-
+  L'API del gateway privato, i confini di identità e revisione, il ripristino
+  della consegna e i limiti operativi per operatori e integratori.
+icon: Network
+---
+
+<Callout type="warning" title="Beta">
+I canali degli agenti e il protocollo gateway sono in beta. Utilizza una release di LibreChat e del gateway corrispondenti.
+</Callout>
+
+Usa questo riferimento quando crei un'integrazione con il gateway o quando analizzi il comportamento di consegna. Descrive l'API privata utilizzata dal [gateway dei canali](/docs/features/agent_channels/deployment) e come recuperare le esecuzioni con esiti di consegna sconosciuti.
+
+Per i concetti alla base di questa funzionalità, leggi [Come funziona](/docs/features/agent_channels/how_it_works). Per la formattazione delle risposte dell'agente, consulta [Messaggi ricchi](/docs/features/agent_channels/rich_messages).
+
+## Termini utilizzati in questo riferimento [#terms-used-in-this-reference]
+
+| Termine | Significato |
+| --- | --- |
+| Response | L'esecuzione dell'agente e il risultato tracciati dalla Responses API. |
+| Run | La registrazione del canale relativa a una richiesta, alla sua esecuzione e alla sua consegna. |
+| Actor | Il partecipante di Slack che effettua la richiesta. Il suo account collegato determina l'accesso. |
+| Lease | La richiesta di un worker, a tempo limitato, su un run. |
+| Fence | I valori `{ runId, owner, epoch }` utilizzati per rifiutare le scritture di un worker obsoleto. |
+| Delivery receipt | La registrazione di un tentativo di scrittura esterna e del suo esito. |
+
+## Messaggi ricchi dell'agente [#rich-agent-messages]
+
+Formattazione ricca dei messaggi, rendering dei link e regole specifiche per Slack sono state spostate in [Messaggi ricchi](/docs/features/agent_channels/rich_messages).
+
+## Identità e collegamenti dell'account [#identity-and-account-links]
+
+- **Workspace dell'organizzazione:** le connessioni ai workspace dell'organizzazione utilizzano sempre identità personali.
+- **Connessioni manuali:** Le connessioni manuali supportano `per_user` (ogni utente collegato agisce a proprio nome) o `shared` (solo il creatore della connessione può collegarla). La distribuzione del gateway condiviso non ha nulla a che fare con la modalità manuale `shared`.
+- **Isolamento delle corsie:** Ogni attore e ogni revisione di collegamento ha la propria corsia di esecuzione. La condivisione di un thread Slack non condivide mai conversazioni, file, stato OAuth, approvazioni, utilizzo o sessioni di trace.
+- **Invalidazione dell'autorità:** le modifiche di modalità, lo scollegamento, la rimozione dell'account e la revoca di accesso o chiavi invalidano l'autorità precedente anziché riassegnarla a un altro utente.
+- **Percorsi dei link nel browser:** I percorsi sotto `/api/channels/links` consentono di visualizzare l'anteprima, accettare, elencare e revocare i link utilizzando sessioni autenticate e controlli di same-origin. L'accettazione dal browser richiede comunque la conferma dello stesso attore Slack prima dell'esecuzione.
+- **Durate predefinite:** I ticket di collegamento hanno una durata predefinita di 10 minuti e i collegamenti accettati di 30 giorni. Puoi modificarle nella [policy del canale](/docs/configuration/librechat_yaml/object_structure/agents#channels).
+
+## Confine del protocollo gateway [#gateway-protocol-boundary]
+
+Regole di autenticazione e di confine:
+
+- **Token di servizio:** Invia `Authorization: Bearer <CHANNEL_SERVICE_TOKEN>` con il contesto esatto di tenant e canale.
+- **Intestazione tenant:** Sulle route senza un parametro di percorso tenant, invia il tenant esatto del canale nell'intestazione `x-tenant-id`. Non scegliere mai un tenant dal testo dei messaggi non attendibili.
+- **Ambito del token:** Il token di servizio autorizza questo confine del gateway, non l'impersonificazione arbitraria di utenti. Non inserirlo mai nel codice lato client, nei messaggi Slack, nei payload di tracing o nei log pubblici.
+- **Endpoint del pacchetto di credenziali:** L'endpoint del pacchetto di credenziali restituisce i segreti solo al gateway attendibile. Non esporlo mai come API di discovery pubblica.
+
+| Fase | Percorso sotto `/api/channels` | Responsabilità |
+| --- | --- | --- |
+| Configurazione | `GET /service/slack/{tenantId}/{channelId}` | Legge il canale attivo e le credenziali cifrate a riposo tramite il confine di servizio autenticato. |
+| Identità | `/service/{channelId}/identity/{externalUserId}` e le rotte di ticket/conferma | Risolve il collegamento esplicito dell'attore; non deduce mai un utente dalla cronologia dei thread. |
+| Ammissione | `POST /service/{channelId}/runs` | Ammette un evento idempotente con identità verificate di team, app e attore. |
+| Titolarità | `POST /service/{channelId}/runs/claim`, quindi `/{runId}/renew` oppure `/{runId}/yield` | Richiede, rinnova o rilascia in modo sicuro il lease di polling esatto. |
+| Preparazione dell'esecuzione | `POST /service/{channelId}/runs/{runId}/response/prepare` | Ottiene la credenziale di esecuzione associata, la richiesta e una chiave di richiesta stabile. |
+| Associazione della risposta | `POST /service/{channelId}/runs/{runId}/response/bind` | Associa l'identità di Responses restituita all'esecuzione ammessa. |
+| Avanzamento e risultato | `/{runId}/advance`, `/{runId}/progress/*`, `/{runId}/plan`, `/{runId}/delivery/*`, `/{runId}/commit` | Proietta lo stato canonico e registra gli effetti di consegna con controllo fencing. |
+| Proiezione della revisione | `POST /service/{channelId}/runs/{runId}/review` | Riautorizza l'attore originale; ottiene il fallback nel browser e il payload privato di revisione per quel canale. |
+| Decisione di revisione | `POST /service/{channelId}/runs/{runId}/review/decision` | Invia la decisione dell'attore alla Response canonica con ricevuta immutabile e verifica preliminare della ripresa. |
+| Artefatti | `POST /service/{channelId}/runs/{runId}/artifacts/{artifactId}` | Legge solo un artefatto associato all'esecuzione autorizzata. |
+| Arresto | `POST /service/{channelId}/runs/stop-thread` oppure `/{runId}/cancel` | Annulla solo la corsia dell'attore autorizzato o l'esecuzione. |
+| Feedback | `POST /service/{channelId}/reactions` | Applica eventi di reazione autenticati e deduplicati alle risposte consegnate confermate. |
+
+I percorsi relativi all'esecuzione indicati sopra si trovano sotto `/service/{channelId}/runs`. Le mutazioni del lease includono la chiave di fencing esatta `{ runId, owner, epoch }` emessa dal server.
+
+Tratta i lease scaduti, i cambiamenti di autorità e gli esiti di consegna ambigui come stati del protocollo da riconciliare. Non considerarli mai come un'autorizzazione a creare una nuova esecuzione o a reinviare alla cieca un messaggio Slack.
+
+Regole di rendimento del lease di polling:
+
+- **Quando il yield è consentito:** un gateway può effettuare il yield solo su un turno di polling destinato alle Responses, dopo che le scritture di avanzamento e il ciclo di rinnovo sono stati completati.
+- **Effetto e cooldown:** Il rilascio invalida il fence di polling e applica un cooldown di riacquisizione (`projectionYieldMs`, 1 secondo per impostazione predefinita). La claim successiva incrementa `epoch`.
+- **Ciò che il yield non modifica:** Il yield non rilascia mai la lane dell'attore, non annulla il provider, non modifica la Response né cancella le evidenze di consegna.
+- **Quando il yield è bloccato:** Le scritture remote in corso o sconosciute non possono effettuare il yield. Se un host non supporta il yield o la richiesta è incerta, affidati alla scadenza del lease invece di avviare una nuova esecuzione.
+
+Preparazione dell'esecuzione e responsabilità del gateway:
+
+- **Prepara il payload della risposta:** La preparazione dell'esecuzione restituisce `apiKey`, `requestKey`, un `responseId` opzionale mantenuto e una `request` di Responses. Tale richiesta include l'ID dell'Agente, l'input ammesso, `background: true`, `store: true` e l'eventuale continuazione autorizzata.
+- **Invio di una risposta:** Invia tale richiesta a `/api/agents/v1/responses` con la chiave vincolata e `Idempotency-Key: <requestKey>`, quindi associa il `responseId` restituito. Non sostituire mai la chiave illimitata di un creatore, non modificare l'attore o l'agente e non eseguire l'input tramite una route di contabilità.
+- **Compiti del gateway:** Il gateway si occupa della verifica degli eventi Slack, della gestione di retry e deduplicazione, della formattazione nativa, della gestione dei rate limit e della riconciliazione delle ricevute di consegna.
+- **Identificatori esatti e timestamp:** Conserva esattamente gli ID degli eventi e i timestamp. Per il feedback, `eventTimestampUs` è un intero in microsecondi; non arrotondarlo mai ai millisecondi. Segnala gli effetti collaterali confermati, falliti o ambigui prima di far avanzare lo stato di consegna.
+
+## Ripristino della consegna [#delivery-recovery]
+
+Slack può accettare una risposta anche se la rete si interrompe prima che la conferma raggiunga il gateway. Inviarla di nuovo rischia di duplicare la risposta.
+
+Il gateway salva ogni operazione di consegna e ogni ricevuta. Se l'esito di un'operazione richiesta è sconosciuto, la corsia dell'attore resta bloccata finché non viene riconciliata. Interrompere il worker o richiedere l'annullamento non dimostra se Slack abbia accettato la scrittura precedente; verificare prima su Slack.
+
+### Riconciliare un risultato verificato del provider [#reconcile-a-verified-provider-result]
+
+1. Sospendi l'elaborazione del gateway per il canale interessato. Mantieni il canale abilitato e conserva il suo collegamento con l'attore e la relativa autorità di origine; disattivarli non costituisce un aggiramento del ripristino.
+2. Ispeziona il piano di esecuzione congelato e la ricevuta conservata. Conferma in Slack che l'operazione esatta ha raggiunto il canale o il thread di destinazione. Registra la sua chiave del messaggio o l'ID del file, corrispondenti al tentativo conservato e al checkpoint di caricamento. Se non verificato, mantieni la ricevuta come sconosciuta e la corsia bloccata.
+3. Dopo la scadenza del vecchio lease, chiama `POST /api/channels/service/:channelId/runs/claim` con `{ "owner": "<dedicated recovery owner>" }`, autenticazione del servizio e binding al tenant. Verifica che il `runId` restituito corrisponda, perché i claim selezionano il lavoro idoneo e non accettano un `runId` di destinazione. Rinnova il fence restituito tramite `POST /renew` quando necessario; i fence scaduti o sostituiti non possono essere riconciliati.
+4. Invia la ricevuta confermata tramite l'API del canale privato. Questi endpoint confermano solo i tentativi esistenti; non inviano messaggi, non sostituiscono il piano bloccato, non reimpostano i tentativi e non accettano esiti ritentabili.
+
+Tutti i percorsi seguenti sono relativi a `/api/channels/service/:channelId/runs/:runId`. Utilizza l'URL interno del servizio del gateway, il token bearer del servizio del canale, l'header del tenant configurato e la fence completa proveniente da `claim`.
+
+Per un'operazione di consegna, chiama `POST /delivery/reconcile`:
+
+```json
+{
+  "fence": { "runId": "<run ID>", "owner": "<current recovery owner>", "epoch": 1 },
+  "receipt": {
+    "operationId": "<frozen operation ID>",
+    "outcome": "confirmed",
+    "attempts": 1,
+    "externalMessageKey": "<provider channel ID>:<provider message timestamp>"
+  }
+}
+```
+
+Regole del payload di riconciliazione:
+
+- **Valori attuali:** Sostituisci i valori di esempio con il recinto (fence) corrente dell'esecuzione e il numero di tentativi salvati. Non copiare mai il valore di esempio di `epoch` così com'è.
+- **File verificati:** Fornire `externalFileId` come richiesto dall'operazione salvata e dal checkpoint di caricamento.
+- **Identità immutabile:** La riconciliazione conferma un messaggio o un file esistente e non può sostituire la sua identità del provider con un'altra.
+- **Aggiornamenti di avanzamento:** Chiama `POST /progress/reconcile` con il `fence` corrente, la `revision` di avanzamento conservata e una `receipt` contenente `outcome: "confirmed"`, gli `attempts` conservati e l'`externalMessageKey` verificato. L'identità del messaggio rimane fissa tra le revisioni.
+- **Commit e ripresa:** Una volta confermate tutte le operazioni richieste, invoca `POST /commit` con il `fence` corrente per rilasciare la lane, quindi riprendi l'elaborazione del gateway. Mantieni l'esecuzione in attesa se un risultato richiesto resta incerto; gli effetti opzionali esauriti seguono un recupero limitato e non giustificano mai il replay di una risposta richiesta.
+
+## Revisione e privacy [#review-and-privacy]
+
+- **Snapshot pubblico:** Lo snapshot pubblico dell'esecuzione contiene solo un descrittore di azione opaco.
+- **Recupero privato della revisione:** Una richiesta di revisione richiede l'attore originale verificato, la revisione corrente del canale e l'`externalChannelId` esatto. Il backend deriva il proprietario e la Response dall'esecuzione (run) e verifica il collegamento attivo dell'attore e la concessione della fonte; gli ID utente arbitrari vengono rifiutati.
+- **Interfaccia utente privata per l'attore:** mostra i dettagli della revisione solo a quell'attore (pulsanti di scelta effimeri o modali privati), mai pubblicamente in un thread condiviso.
+- **Approvazione nativa degli strumenti:** L'approvazione nativa degli strumenti in Slack consente di approvare o rifiutare la singola chiamata. Quando la politica di approvazione dell'agente abilita `allow_always`, supporta anche l'approvazione per il thread (`scope: "session"`). Le forme non supportate o più ricche mantengono il fallback nel browser.
+- **Decisioni autorevoli:** Invia lo stesso attore, la stessa revisione, lo stesso canale esterno e lo stesso corpo `decision` di Responses. Le ricevute delle decisioni lato backend, i controlli di scadenza e conflitto, la verifica preventiva di autorizzazione e la ripresa nella stessa Response restano autorevoli; un clic su Slack da solo non autorizza mai la ripresa del lavoro.
+- **Browser-only OAuth:** Gli URL OAuth dei provider rimangono esclusivamente nel flusso di revisione nel browser autenticato. Vedi la [API di revisione in background di Responses](/docs/configuration/librechat_yaml/object_structure/agents#background-review-api).
+- **Comportamento dell'invio:** L'invio riuscito chiude la finestra modale privata e invia una conferma privata senza affermare che lo strumento abbia completato l'operazione. L'accesso tramite provider e i moduli non supportati aprono il flusso nel browser.
+- **Politica di approvazione:** La politica di approvazione esistente dell'agente stabilisce quando è richiesta un'approvazione. Collegare Slack non rende manuale ogni strumento né aggira tale politica.
+- **Tentativi immutabili:** Una decisione salvata la cui pubblicazione in coda non è riuscita resta ritentabile con la decisione immutabile esatta; non può essere sostituita con un'altra risposta.
+- **Controlli attivi:** Mantieni disponibile Stop mentre il lavoro è in esecuzione e aggiorna lo stato pubblico solo tramite il protocollo di consegna delimitato.
+
+### File [#files]
+
+Configura il numero di artefatti, i limiti di dimensione per file, il timeout di lettura condiviso (e il relativo limite di 60 secondi per la risoluzione dei limiti) e la soglia di dimensione dei file di risposta in [`endpoints.agents.channels`](/docs/configuration/librechat_yaml/object_structure/agents#channels).
+
+Regole degli artefatti:
+
+- **Ambito e provenienza:** Gli artefatti sono limitati all'esecuzione autorizzata e all'attore. Le righe inviate dagli utenti non vengono mai considerate come provenienza generata dal server per artefatti o link di tracciamento.
+- **Budget scaduto:** Un budget scaduto omette gli artefatti mantenendo la risposta per la consegna del testo autorizzato.
+- **Descrittori salvati:** I descrittori salvati mantengono la loro identità di contenuto anche al variare delle soglie. Richiedono comunque i controlli in tempo reale di autorizzazione, conservazione e dimensione massima.
+- **Nessun fallback non sicuro:** Non sostituire mai un artefatto non disponibile con il file di un altro attore né con un URL di download interno non autenticato.
+- **Riepiloghi di utilizzo e costi:** I riepiloghi di utilizzo e costi segnalano esplicitamente una copertura incompleta o non disponibile, invece di mostrare un subtotale parziale come totale completo della conversazione.
+
+### Feedback [#feedback]
+
+- **Solo risposte confermate:** il feedback tramite reazioni viene associato esclusivamente ai messaggi dell'assistente confermati come consegnati.
+- **Campo del browser preservato:** Il feedback della reazione non sovrascrive mai il campo feedback del browser.
+- **Provenienza e policy dell'esportazione:** L'esportazione segue la provenienza di campionamento/destinazione registrata e la policy di esportazione in vigore. Una modifica della policy può sopprimere l'esportazione anche se la traccia originale era stata campionata.
+- **Chat temporanee:** I record di feedback mantengono la provenienza della chat temporanea. Una vecchia associazione priva di tale provenienza non viene trattata come una chat permanente.
+
+## Limiti operativi [#operational-limits]
+
+- **Disattivazione o cambio di modalità:** Disattivare un canale o modificare la sua modalità di credenziali revoca la vecchia autorità. Non annulla gli effetti esterni prodotti dagli strumenti.
+- **Stop in sospeso:** Lo stop può restare in sospeso finché il provider non ha completato l'elaborazione in corso e l'annullamento canonico non è terminato. I gateway devono interrogare periodicamente lo stato canonico o riconciliarlo, invece di considerare una conferma di ricezione come completamento.
+- **Riavvii del job store locale al processo:** Riavviare l'API mentre un'approvazione dello strumento è in attesa rende non disponibile la revisione. La richiesta resta trattenuta per la riconciliazione, le approvazioni obsolete non eseguono lo strumento, e i soli checkpoint durevoli non ricreano lo stato di esecuzione attivo mancante. La cronologia completata e la successiva continuazione del thread sopravvivono al riavvio.
+- **Pacchettizzazione e piattaforme:** Il gateway viene pubblicato come immagine container con ogni release, oppure compilato dal codice sorgente (non come pacchetto npm). L'immagine supporta Slack e Discord (`CHANNEL_PROVIDER=discord`); questo riferimento copre l'API del gateway Slack.
+- **Attese di accesso durante i riavvii:** Una richiesta in attesa di accesso potrebbe non riprendere dopo il riavvio del server. Potrebbe essere necessario un nuovo accesso dal browser, e l'accesso non dimostra che la richiesta originale sia ripresa. Verifica la richiesta originale e i risultati esterni; se rimane incertezza, non segnalare il completamento né riprovarla come nuova richiesta.
