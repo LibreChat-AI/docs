@@ -40,8 +40,10 @@ export interface ArchivedPage {
   data: {
     title: string
     description?: string
-    body: ComponentType<{ components?: Record<string, unknown> }>
-    toc?: TableOfContents
+    load: () => Promise<{
+      body: ComponentType<{ components?: Record<string, unknown> }>
+      toc?: TableOfContents
+    }>
   }
 }
 

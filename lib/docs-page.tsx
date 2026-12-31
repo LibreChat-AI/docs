@@ -72,7 +72,8 @@ export async function renderDocsPage(params: DocsRouteParams) {
     redirect(englishHref)
   }
 
-  const MDX = page.data.body
+  const loaded = await page.data.load()
+  const MDX = loaded.body
 
   const components = localizedMdxComponents(params.lang)
 
@@ -95,13 +96,13 @@ export async function renderDocsPage(params: DocsRouteParams) {
   // `lastModified` is populated only when a git last-modified loader option is
   // enabled (this site doesn't), so it's optional and absent from the strict
   // fumadocs data type — read it defensively.
-  const lastModifiedRaw = (page.data as { lastModified?: Date | string }).lastModified
+  const lastModifiedRaw = (loaded as { lastModified?: Date | string }).lastModified
   const lastModified =
     lastModifiedRaw instanceof Date ? lastModifiedRaw.toISOString() : lastModifiedRaw
 
   return (
     <DocsPage
-      toc={page.data.toc}
+      toc={loaded.toc}
       // single: false makes the clerk TOC track every heading currently in the
       // viewport (the thumb spans the visible range and all in-view items
       // highlight), instead of the default single-active-heading behavior.
@@ -199,7 +200,7 @@ export async function renderArchivedDocsPage({
   const page = archivedDocsSource(version).getPage(slug)
   if (!page) notFound()
 
-  const MDX = page.data.body
+  const { body: MDX, toc } = await page.data.load()
 
   // Send readers to the same page on the live docs when it still exists,
   // otherwise to the docs root — a removed page must not become a dead link.
@@ -208,7 +209,7 @@ export async function renderArchivedDocsPage({
 
   return (
     <DocsPage
-      toc={page.data.toc}
+      toc={toc}
       tableOfContent={{ style: 'clerk', single: false }}
       breadcrumb={{
         enabled: true,
