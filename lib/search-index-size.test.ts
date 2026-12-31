@@ -32,13 +32,15 @@ vi.mock('@/lib/source', async () => {
         return { type: 'meta' as const, path, data: JSON.parse(source) }
       }
       const { data, content } = matter(source)
+      const structuredData = structure(content, [remarkMdx, remarkOptionTableStructure])
       return {
         type: 'page' as const,
         path,
         data: {
           title: data.title as string,
           description: data.description as string | undefined,
-          structuredData: structure(content, [remarkMdx, remarkOptionTableStructure]),
+          load: async () => ({ structuredData }),
+          structuredData: async () => structuredData,
         },
       }
     })

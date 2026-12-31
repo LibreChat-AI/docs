@@ -11,9 +11,12 @@ import { remarkOptionTableStructure } from './lib/option-table-structure'
  */
 const seoTitle = z.string().optional()
 
+// Load compiled MDX pages on demand so webpack splits each page into its own
+// chunk instead of bundling every page and translation into one server chunk
+// that exceeds V8's maximum string length. Frontmatter stays eager.
 export const docs = defineDocs({
   dir: 'content/docs',
-  docs: { schema: pageSchema.extend({ seoTitle }) },
+  docs: { async: true, schema: pageSchema.extend({ seoTitle }) },
 })
 
 /**
@@ -32,10 +35,10 @@ export const docsArchive = defineDocs({
   //
   // Deliberately NOT `dynamic: true`: archived pages inherit real MDX imports
   // (`next/image`, `@/components/...`) from the docs they snapshot, and
-  // on-demand compilation cannot resolve those specifiers at runtime. Bundling
-  // keeps every snapshot renderable, at the cost of build memory — see the
-  // NODE_OPTIONS in the `build` script.
-  docs: { files: ['**/*.mdx'] },
+  // on-demand compilation cannot resolve those specifiers at runtime. Loading
+  // pages asynchronously keeps build-time bundling so every snapshot stays
+  // renderable while giving each page its own chunk.
+  docs: { async: true, files: ['**/*.mdx'] },
 })
 
 export const blog = defineCollections({
