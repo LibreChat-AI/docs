@@ -13,10 +13,14 @@ import { createTokenizer as createJapaneseTokenizer } from '@orama/tokenizers/ja
 
 // Per-locale static search index.
 //
-// The whole index is built ONCE at build time (createFromSource caches the
-// server per loader) and this route emits one prerendered JSON file per locale,
-// so a reader downloads only their own language. The client fetches
-// /api/search/<locale> (see lib/search-client.ts).
+// This route emits one prerendered JSON file per locale, so a reader downloads
+// only their own language. The client fetches /api/search/<locale> (see
+// lib/search-client.ts).
+//
+// Each file is built from that locale's pages alone and dropped again. Building
+// every locale's index in one server, and exporting all of them for each file,
+// does not fit the heap of a static generation worker once the locales are
+// translated.
 //
 // The exported database is sent packed (lib/search-index.ts), because Vercel
 // fails a prerendered response over 20 MB and the plain export of the English
@@ -41,40 +45,39 @@ export function generateStaticParams() {
 // The client's initOrama MUST mirror this map so query tokenization matches how
 // the documents were indexed.
 //
-// Restrict each non-default locale's index to pages that have a real translated
-// file (path ends `.<locale>.mdx`). The loader otherwise fills every locale with
+// Index one locale, and restrict a non-default one to pages that have a real
+// translated file (path ends `.<locale>.mdx`). The loader otherwise fills every locale with
 // the English fallback for each untranslated page, and those hits resolve to
 // /<locale>/docs/... URLs that immediately redirect to English (see the docs page
 // route), so localized search would surface results that bounce. Filtering keeps
 // each locale's search consistent with what actually renders under /<locale>/docs/,
 // and keeps each prerendered index small. The default language keeps every page.
 //
-// createFromSource indexes loader.getPages() (every language, grouped by
-// page.locale) and never calls getLanguages(), so the filter has to wrap getPages().
-const localeFilteredSource: typeof docsSource = {
+// createFromSource indexes loader.getPages() (grouped by page.locale) and never
+// calls getLanguages(), so narrowing getPages() is what selects the locale.
+const localeSource = (lang: string): typeof docsSource => ({
   ...docsSource,
-  getPages: (language) =>
+  getPages: () =>
     docsSource
-      .getPages(language)
+      .getPages(lang)
       .filter(
         (page) => page.locale === i18n.defaultLanguage || page.path.endsWith(`.${page.locale}.mdx`),
       ),
-}
-
-const searchServer = createFromSource(localeFilteredSource, {
-  localeMap: {
-    ...SEARCH_LANGUAGE_BY_LOCALE,
-    zh: { tokenizer: createMandarinTokenizer() },
-    ja: { tokenizer: createJapaneseTokenizer() },
-    ko: { tokenizer: createKoreanTokenizer() },
-    pl: { tokenizer: createPolishTokenizer() },
-    vi: { tokenizer: createVietnameseTokenizer() },
-  },
 })
+
+const localeMap = {
+  ...SEARCH_LANGUAGE_BY_LOCALE,
+  zh: { tokenizer: createMandarinTokenizer() },
+  ja: { tokenizer: createJapaneseTokenizer() },
+  ko: { tokenizer: createKoreanTokenizer() },
+  pl: { tokenizer: createPolishTokenizer() },
+  vi: { tokenizer: createVietnameseTokenizer() },
+}
 
 export async function GET(_req: Request, { params }: { params: Promise<{ lang: string }> }) {
   const { lang } = await params
-  const full = (await searchServer.export()) as ExportedData
+  const server = createFromSource(localeSource(lang), { localeMap })
+  const full = (await server.export()) as ExportedData
   const locale = full.type === 'i18n' ? full.data[lang] : undefined
   // Keep the i18n envelope the static client expects; emit only this locale.
   return Response.json({ type: 'i18n', data: locale ? { [lang]: packSearchIndex(locale) } : {} })

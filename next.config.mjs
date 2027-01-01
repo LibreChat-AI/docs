@@ -282,12 +282,20 @@ const config = {
   experimental: {
     // Keep static page generation within the preview deployment's memory limit.
     cpus: 3,
+    // The custom webpack() below turns Next's build worker off by default. Compiling in
+    // workers returns each compiler's memory before pages are generated.
+    webpackBuildWorker: true,
+    webpackMemoryOptimizations: true,
     optimizePackageImports: ['lucide-react', 'framer-motion'],
   },
   turbopack: {},
   pageExtensions: ['mdx', 'md', 'jsx', 'js', 'tsx', 'ts'],
   webpack(webpackConfig, options) {
     const componentsDir = resolve(process.cwd(), 'components')
+
+    // No webpack cache in production builds: holding every compiled page for it runs the
+    // compiler out of heap, and postbuild deletes .next/cache so no build ever reads it.
+    if (!options.dev) webpackConfig.cache = false
 
     /**
      * createMDX (withMDX) already pushed a global `.mdx` rule using
