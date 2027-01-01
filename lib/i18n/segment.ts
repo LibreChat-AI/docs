@@ -7,10 +7,24 @@ import { PROMPT_VERSION } from './config'
 
 export type Segment =
   | { kind: 'verbatim'; text: string }
-  // `jsQuote` is set when the value was extracted from a quoted JS/JSX string
-  // literal (the enclosing quote char). The orchestrator unescapes it before
-  // translation and re-escapes the result for that quote before reinserting it.
-  | { kind: 'translatable'; text: string; hash: string; jsQuote?: string }
+  // `quoted` is set when the value sits between quotes inside a JSX tag.
+  | { kind: 'translatable'; text: string; hash: string; quoted?: QuotedValue }
+
+/**
+ * How a value between quotes is escaped. The orchestrator reads it with
+ * `readQuotedValue` before translation and writes the result back with
+ * `writeQuotedValue`, because the two places a quote can appear differ.
+ */
+export interface QuotedValue {
+  /** The enclosing quote char. */
+  quote: '"' | "'"
+  /**
+   * A plain JSX attribute (`alt="..."`) reads character references and has no
+   * backslash escapes. Otherwise the value is a JS string literal inside an
+   * expression (`items={['...']}`), where it is the other way round.
+   */
+  attribute: boolean
+}
 
 const processor = unified().use(remarkParse).use(remarkGfm).use(remarkMdx)
 
@@ -53,10 +67,12 @@ const STRING_LITERAL_RE = new RegExp(JS_STRING, 'g')
 // so its offset can be derived without the `d` flag (which needs an es2022
 // target). Group 2 is the quoted description, which may be followed by a comma
 // (4-cell) or the closing `]` (3-cell). Rows whose description is JSX or not a
-// string literal won't match and stay verbatim.
+// string literal won't match and stay verbatim. A match without group 2 is any
+// other string literal, consumed whole so a row is never found inside one: an
+// example cell such as 'kinds: ["prompt", "skill", "agent"]' is code, not a row.
 const OPTIONS_PROP_RE = /(\boptions\s*=\s*\{\s*\[)([\s\S]*?)(\]\s*\})/g
 const OPTIONS_ROW_RE = new RegExp(
-  String.raw`(\[\s*${JS_STRING}\s*,\s*${JS_STRING}\s*,\s*)(${JS_STRING})\s*(?:,|\])`,
+  String.raw`(\[\s*${JS_STRING}\s*,\s*${JS_STRING}\s*,\s*)(${JS_STRING})\s*(?:,|\])|${JS_STRING}`,
   'g',
 )
 
@@ -165,6 +181,34 @@ export function escapeJsString(value: string, quote: string): string {
   return value.replaceAll(/\\[\s\S]|[\s\S]/g, (m) => (m === quote ? `\\${quote}` : m))
 }
 
+const QUOTE_ENTITY: Record<QuotedValue['quote'], { pattern: RegExp; entity: string }> = {
+  '"': { pattern: /&(?:quot|#34|#x22);/gi, entity: '&quot;' },
+  "'": { pattern: /&(?:apos|#39|#x27);/gi, entity: '&#39;' },
+}
+
+/** The text a quoted value stands for, as the model should see it. */
+export function readQuotedValue(value: string, { quote, attribute }: QuotedValue): string {
+  if (!attribute) return unescapeJsString(value, quote)
+  return value.replaceAll(QUOTE_ENTITY[quote].pattern, quote)
+}
+
+/** A translated value, escaped for the quotes it goes back between. */
+export function writeQuotedValue(value: string, { quote, attribute }: QuotedValue): string {
+  if (!attribute) return escapeJsString(value, quote)
+  return value.replaceAll(quote, QUOTE_ENTITY[quote].entity)
+}
+
+/** Whether a written value still parses between its quotes. */
+export function quotedValueParses(written: string, { quote, attribute }: QuotedValue): boolean {
+  const literal = `${quote}${written}${quote}`
+  try {
+    processor.parse(`<x a=${attribute ? literal : `{[${literal}]}`} />`)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Emit segments for a JSX open-tag span, splitting whitelisted display-prop
  * values (quoted scalars and string literals inside whitelisted expression
@@ -173,44 +217,46 @@ export function escapeJsString(value: string, quote: string): string {
  */
 function emitTagSpan(span: string, segments: Segment[]): void {
   // Collect [start, end) ranges of translatable attribute values within the tag.
-  const ranges: Array<[number, number]> = []
+  // The third member marks a plain attribute, as opposed to a string in an expression.
+  const ranges: Array<[number, number, boolean]> = []
   for (const m of span.matchAll(DISPLAY_PROP_RE)) {
     // m[2] is the quoted value; skip its opening/closing quotes.
     const start = (m.index ?? 0) + m[1].length + 1
-    ranges.push([start, start + m[2].length - 2])
+    ranges.push([start, start + m[2].length - 2, true])
   }
   for (const m of span.matchAll(ARRAY_PROP_RE)) {
     const innerOffset = (m.index ?? 0) + m[1].length
     for (const lit of m[2].matchAll(STRING_LITERAL_RE)) {
       // lit[0] is the whole quoted literal; skip its opening/closing quotes.
       const start = innerOffset + (lit.index ?? 0) + 1
-      ranges.push([start, start + lit[0].length - 2])
+      ranges.push([start, start + lit[0].length - 2, false])
     }
   }
   for (const m of span.matchAll(OPTIONS_PROP_RE)) {
     const innerOffset = (m.index ?? 0) + m[1].length
     for (const row of m[2].matchAll(OPTIONS_ROW_RE)) {
+      if (!row[2]) continue
       // row[1] is the prefix up to the description; row[2] is the quoted
       // description. Skip the opening/closing quotes for the value range.
       const descStart = innerOffset + (row.index ?? 0) + row[1].length + 1
-      ranges.push([descStart, descStart + row[2].length - 2])
+      ranges.push([descStart, descStart + row[2].length - 2, false])
     }
   }
   ranges.sort((a, b) => a[0] - b[0])
 
   let last = 0
-  for (const [start, end] of ranges) {
+  for (const [start, end, attribute] of ranges) {
     if (start < last) continue // ignore any overlap
     if (start > last) segments.push({ kind: 'verbatim', text: span.slice(last, start) })
     const value = span.slice(start, end)
     if (value && /\p{L}/u.test(value)) {
-      // Every range here is a JS string value, so the char just before it is the
-      // enclosing quote — record it so the orchestrator can re-escape correctly.
+      // Every range here sits between quotes, so the char just before it is the
+      // enclosing quote: record it so the orchestrator can re-escape correctly.
       segments.push({
         kind: 'translatable',
         text: value,
         hash: hashText(value),
-        jsQuote: span[start - 1],
+        quoted: { quote: span[start - 1] as QuotedValue['quote'], attribute },
       })
     } else if (value) {
       segments.push({ kind: 'verbatim', text: value })

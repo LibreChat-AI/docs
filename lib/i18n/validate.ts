@@ -137,6 +137,12 @@ function validatePreservedInlineParts(
   source: string,
   output: string,
 ): { ok: boolean; error?: string } {
+  // A title or label is one line. A second line is the model talking about its
+  // translation ("Note: ..."), and a raw newline ends a quoted JS string.
+  if (!source.includes('\n') && output.trim().includes('\n')) {
+    return { ok: false, error: 'output has more than one line' }
+  }
+
   // An inline value is spliced back into MDX — a frontmatter title, or a meta.json
   // label whose source string is reused as a page title elsewhere. The regex
   // collectors below see none of the structure the whole-file check compares, so a
