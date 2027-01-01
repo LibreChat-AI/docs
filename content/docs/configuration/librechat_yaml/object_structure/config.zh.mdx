@@ -1,0 +1,3483 @@
+---
+title: 配置结构
+seoTitle: 'librechat.yaml 参考:所有顶层设置'
+description: >-
+  用于 librechat.yaml 中每个顶层设置的参考文档：涵盖
+  version、cache、文件存储、速率限制、注册、memory、interface、endpoints 等更多内容。
+icon: Settings
+---
+
+**注意：** 未标记为必填的字段均为可选字段。
+
+## version
+
+设置 `librechat.yaml` 的 schema 版本。每个配置文件中都必须包含此项。
+
+<OptionTable
+  options={[
+    [
+      'version',
+      'String',
+      '所需配置文件架构版本。',
+      'version: 1.3.20',
+    ],
+  ]}
+/>
+
+## server
+
+控制 API 进程在 `/readyz` 上的启动就绪检查以及流式传输恢复限制。仅在启动时从 `librechat.yaml` 读取。Redis 就绪检查默认开启(`true`),而 OpenID Connect 就绪检查默认关闭(`false`)。
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      '在启用 Redis 时,直到所有 Redis 客户端连接成功(包括集群中的每个主节点)之前,保持 /readyz 返回 503。在 v0.9.0 之后的版本中,已连接的 Redis 无响应时同样保持 503。默认值:true。',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      '保持 /readyz 在 OpenID Connect 发现和策略注册完成之前返回 503。默认值:false。',
+      'false',
+    ],
+    [
+      'readiness.checks.database',
+      'Boolean',
+      '在 v0.9.0 之后的版本中,当数据库无响应时,/readyz 会返回 503。默认值:false。',
+      'false',
+    ],
+    [
+      'readiness.silentMs',
+      'Integer',
+      '在 v0.9.0 之后的版本中,Redis 或数据库在 /readyz 无响应时返回 503 之前所能等待的时长(单位:毫秒,范围 3000 到 300000)。默认值:5000。',
+      '5000',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      '在生成任务发生变化时,流运行时恢复期间的最大确认读取次数(1 到 32)。默认值:8。',
+      '8',
+    ],
+  ]}
+/>
+
+- 将 `readiness.checks.redis` 设置为 `false`,即可停止让 `/readyz` 依赖 Redis 的检查结果。
+- `readiness.checks.oidc` 在 OpenID 登录被禁用或未配置时会被忽略，并输出警告。
+- 仅当你希望在数据库不可用期间让服务器停止接收流量时,才开启 `readiness.checks.database`。共享同一数据库的服务器会同时下线,因此用户看到的是负载均衡器的错误页面,而不是 LibreChat 自身的错误信息。关于时间设置,请参阅[健康检查](/docs/configuration/redis#health-checks)。
+- 如果 Redis 或数据库的短暂停顿导致服务器被移出流量分发,请提高 `readiness.silentMs`。一个已断开连接的 Redis 仍会立即返回 503。
+- 仅当快速的任务替换导致过早中止时,才提高 `streams.maxRuntimeReconcileAttempts`。
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+替换旧的 Meilisearch 消息搜索,改为按用户划分的 PostgreSQL 索引,并优先检查当前生效的内容过滤器。默认关闭(`enabled: false`),且仅从 `librechat.yaml` 中读取配置。
+
+- 仅索引用户消息。助手回复不会被索引,侧边栏的对话搜索功能保持不变。
+- 需要启用[租户隔离](/docs/configuration/dotenv#trusted-tenant-header)。未提供租户 ID 的请求将返回 HTTP `503`。
+- 需要启用强制执行的 `filters.messages.pii` 策略(`block` 或覆盖 `text` 的 `redact`)。仅含 `audit` 的策略以及强制的临时保留不会被索引。
+
+### 准备工作(启用前必需) [#preparation-required-before-enabling]
+
+目前尚未提供设置命令或自动迁移功能,API 服务器也不会执行任何数据库架构变更(DDL)。请先准备好数据库,否则当你设置 `enabled: true` 时,消息搜索功能将无法正常工作。
+
+1. **创建数据库和运行时登录角色**,基于 PostgreSQL 16(已在 LibreChat CI 中测试;无需任何额外扩展)。创建一个名为 `librechat_search_runtime` 的登录角色,并设置 `NOSUPERUSER`、`NOBYPASSRLS`、`NOCREATEROLE`、`NOCREATEDB` 和 `NOREPLICATION` 属性。该角色不应拥有任何角色成员身份,不应对数据库或 `librechat_protected_search` 模式拥有 `CREATE` 权限,也不应拥有任何表的所有权。
+2. **以单独的预配所有者身份（而非 `librechat_search_runtime`）按顺序应用两个 SQL 文件**，针对目标数据库执行：
+   1. `packages/data-schemas/src/postgres/search.sql` 用于创建 `librechat_protected_search` 模式、`documents` 表、索引以及强制行级安全（forced row-level security）策略。
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` 用于创建 `owners` 表，并向 `librechat_search_runtime` 授予以下权限：对模式（schema）的 `USAGE` 权限；对 `documents` 表的 `SELECT`、`INSERT` 和 `DELETE` 权限；对 `owners` 表的 `SELECT`、`INSERT` 和 `UPDATE` 权限。
+
+   不要授予额外的表权限,例如 `documents` 表上的 `UPDATE` 或 `owners` 表上的 `DELETE`。启动验证会在存储中存在额外权限时拒绝启动。
+3. **设置 API 服务器上的 [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)**,使其以 `librechat_search_runtime` 身份连接,例如:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### 运行时行为与回滚 [#runtime-behavior-and-rollback]
+
+- **数据库设置缺失或无效:** 当 `enabled: true` 时,LibreChat 永远不会回退到 Meilisearch。`/api/search/enable` 返回 `false`,从而在界面中隐藏消息搜索功能,直接的搜索请求则返回 HTTP `503`。在设置了 `PROTECTED_SEARCH_POSTGRES_URL` 的情况下,启动初始化会以指数退避方式重试,退避时间上限为 `startupRetryMaxMs`。
+- **初始索引与历史消息：** 历史消息不会在启动时自动建立索引。每位用户会在其首次搜索消息时被加入索引队列，而首次搜索通常不会返回结果。后台任务每隔 `intervalMs` 运行一次（每次最多处理 `batchSize` 位用户），从 MongoDB 中为符合条件的历史用户消息建立索引。
+- **回到 Meilisearch:** 将 `protectedSearch.enabled: false`(或删除 `protectedSearch`)并重启 API 服务器。只要配置了 `SEARCH=true`、`MEILI_HOST` 和 `MEILI_MASTER_KEY`,搜索功能会立即恢复使用 Meilisearch。在禁用期间,请暂时保留 `PROTECTED_SEARCH_POSTGRES_URL` 的设置,以便清理任务从 PostgreSQL 中排空已索引的词条;之后再删除该配置及相关的数据库架构(schema)。
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      '通过受保护搜索而非旧版 Meilisearch 路由聊天消息搜索和可用性检查。仅在数据库准备完成后启用。默认值:false。',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      '每个副本在后台索引重建扫描之间的间隔毫秒数(1000 至 3600000)。默认值:15000。',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      '在一次扫描中为索引重建所认领的最大用户数(1 到 100)。默认值:8。',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      '在启动失败后重试 PostgreSQL 初始化时的最大退避延迟(毫秒)(1000 至 3600000)。默认值:60000。',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      '受保护搜索连接池中 PostgreSQL 最大打开连接数(1 到 100)。默认值:6。',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      '最多等待池化连接的调用方数量,超过此数量后请求将失败(取值范围 1 到 1000)。默认值:24。',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      '从连接池获取连接的等待时间(毫秒)(范围 1 至 2147483647)。默认值:2000。',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      '搜索查询超时前的毫秒数(1 到 2147483647)。默认值:10000。',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      '以连接池中空闲连接在关闭前保持打开的毫秒数(1 至 2147483647)。默认值:5000。',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
+## cache
+
+遗留的顶层缓存标志，保留用于架构兼容性。默认值为 `true`，但当前版本不再读取该标志。
+
+<OptionTable
+  options={[
+    [
+      'cache',
+      'Boolean',
+      '遗留的缓存标志，架构中仍接受该配置，但运行时已不再读取。默认值：true。',
+      'cache: true',
+    ],
+  ]}
+/>
+
+## configCache
+
+限制每个 API 进程中本地序列化 `APP_CONFIG` 的保留数量。省略时始终以其默认值生效,且仅从 `librechat.yaml` 读取。
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      '本地序列化键值预算(1 至 9007199254740991)。按每个 UTF-16 字符两个字节保守计算。默认值:16777216。',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      '最大本地缓存配置条目数(1 至 9007199254740991)。默认值:1000。',
+      '1000',
+    ],
+  ]}
+/>
+
+- 仅影响缓存命中情况。已解析的配置、权限以及独立的 Redis 或服务提供方缓存不受影响。
+- 过期条目会被主动清除,并且在达到任一上限时,最近最少使用的条目会被逐出。超出大小限制的值会被直接返回,而不会被保留在缓存中。
+- `0` 是无效值，并不会禁用缓存。字节预算并非进程内存的总上限。
+- `APP_CONFIG` 在默认情况下即使使用 Redis 也会保留在内存中(`FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG`)。由 Redis 支持或自定义的存储会保留其各自的留存行为。
+
+```yaml filename="configCache"
+configCache:
+  maxBytes: 16777216
+  maxEntries: 1000
+```
+
+## authorOrderCache
+
+限制进程内内存缓存(`AGENT_AUTHOR_ORDER`)的大小,该缓存用于按作者排序的分页智能体列表。省略时始终以默认值启用,且仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      '本地序列化键/值预算(1 至 9007199254740991)。默认值:16777216。',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      '最大本地缓存作者排序条目数(1 至 9007199254740991)。默认值:1000。',
+      '1000',
+    ],
+  ]}
+/>
+
+即使启用了 Redis,此缓存仍保留在每个进程内;缓存未命中时会回退到 MongoDB。仅当需要限制内存占用,或在并发的按作者排序分页期间减少缓存淘汰时,才应调整此缓存。
+
+## projects
+
+为 Chat Projects 设置项目级和用户级限制。每个字段都是可选的;省略该配置块将保留内置默认值。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'projects',
+      'Object',
+      '单个对话项目或用户可能达到的限制。默认值:下方内置限制。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'maxFiles',
+      'Integer',
+      '每个项目可附加的最大参考文件数(0 至 500)。设置为 0 将禁用项目文件。默认值:50。',
+      '50',
+    ],
+    [
+      'maxInstructionsLength',
+      'Integer',
+      '最大存储并发送给模型的项目指令字符数(0 至 200000)。设为零则禁用项目指令。默认值:16000。',
+      '16000',
+    ],
+    [
+      'maxDescriptionLength',
+      'Integer',
+      'Maximum characters of project description shown in the workspace and sidebar (0 to 10000). Zero disables project descriptions. Default: 1000.',
+      '1000',
+    ],
+    [
+      'maxProjectsPerUser',
+      'Integer',
+      '每个租户中单个用户可拥有的最大项目数(1 到 10000)。默认值:未设置(无上限)。',
+      'unset',
+    ],
+    [
+      'maxSharedProjects',
+      'Integer',
+      '其他用户项目在用户列表和项目菜单中按名称显示的最大数量(1 到 1000)。默认值:100。',
+      '100',
+    ],
+    [
+      'files',
+      'Object',
+      '在 fileConfig 之上应用的项目参考文件控制项。未设置的字段不会添加项目特定的限制。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+**`files` 子键:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      '开启或关闭项目参考文件。设置为 false 与将 maxFiles 设置为 0 效果相同。默认值：true。',
+      'true',
+    ],
+    [
+      'fileSizeLimit',
+      'Number',
+      '可附加到项目的最大文件大小(以 MB 为单位,正数)。默认值:未设置。',
+      'unset',
+    ],
+    [
+      'totalSizeLimit',
+      'Number',
+      '项目附加文件的最大合计大小（以 MB 为单位，正数）。默认值：未设置。',
+      'unset',
+    ],
+    [
+      'supportedMimeTypes',
+      'Array',
+      '用于限制项目文件必须匹配的 MIME 类型正则表达式(语法与 fileConfig 相同)。默认值:未设置。',
+      'unset',
+    ],
+  ]}
+/>
+
+- 将 `maxInstructionsLength: 0` 设置为 0 后,系统将停止保存新的指令,并且已存储的指令也不会再传递给模型。
+- 将 `maxDescriptionLength: 0` 设置为 0 后,系统将不再保存新的描述,并且会隐藏已存储的描述。
+- 将 `files.enabled: false` 或 `maxFiles: 0` 设置为禁用后,将拒绝附件上传,隐藏文件面板,并阻止早前的附件被传入对话中。
+- 降低 `maxProjectsPerUser` 不会删除已有的项目。已有项目仍计入上限,超出上限时将返回 HTTP `409` 状态码及相应说明。
+- 在 Projects 页面进行搜索时，仍会找到超出 `maxSharedProjects` 限制的共享项目。`projects` 中的未知键会导致验证失败。详见 [Projects](/docs/features/projects)。
+
+```yaml filename="projects"
+projects:
+  maxFiles: 50
+  maxInstructionsLength: 16000
+  maxDescriptionLength: 1000
+  maxProjectsPerUser: 20
+  maxSharedProjects: 100
+  files:
+    enabled: true
+    fileSizeLimit: 10
+    totalSizeLimit: 50
+    supportedMimeTypes:
+      - "^application/pdf$"
+      - "^text/.*$"
+```
+
+## permissions
+
+控制并发访问控制列表(ACL)写入和角色重命名时的重试与租约时间。省略时始终使用默认值生效,且仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'maxWriteAttempts',
+      'Integer',
+      '每个 ACL 文档的最大比较并交换(版本检查)尝试次数,包括初始写入(1 至 100)。仅写入冲突会重试。默认值:3。',
+      '3',
+    ],
+    [
+      'leaseTtlMs',
+      'Integer',
+      '每个资源权限租约在未续期情况下由持有者保留的毫秒数(范围 1000 到 600000)。默认值:30000。',
+      '30000',
+    ],
+    [
+      'leaseWaitMs',
+      'Integer',
+      '每次权限更新在争用的租约上等待、超时后返回 HTTP 409 之前的毫秒数（0 到 60000）。默认值：3000。',
+      '3000',
+    ],
+    [
+      'roleRenameLeaseTtlMs',
+      'Integer',
+      '在两次续期之间，角色重命名预留的有效时长（毫秒）（范围 1000 至 600000）。默认值：60000。',
+      '60000',
+    ],
+    [
+      'leasePollMs',
+      'Integer',
+      '在两次尝试获取争用租约之间的延迟（毫秒）（1 至 60000）。默认值：50。',
+      '50',
+    ],
+    [
+      'leaseIndexBuildWaitMs',
+      'Integer',
+      '等待锁索引就绪的毫秒数(1 到 60000),受剩余租约等待时间限制。默认值:2000。',
+      '2000',
+    ],
+  ]}
+/>
+
+```yaml filename="permissions"
+permissions:
+  maxWriteAttempts: 3
+  leaseTtlMs: 30000
+  roleRenameLeaseTtlMs: 60000
+  leaseWaitMs: 3000
+  leasePollMs: 50
+  leaseIndexBuildWaitMs: 2000
+```
+
+## langfuse
+
+配置 Langfuse 追踪、网关请求头、追踪范围和内容隐私。在应用内连接或设置环境凭据之前,追踪功能保持关闭。
+
+<OptionTable
+  options={[
+    [
+      'langfuse',
+      'Object',
+      '配置加密的 Langfuse 连接以及由部署方掌控的追踪策略。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', '为此租户基础范围启用或禁用 Langfuse 追踪。默认值:未设置。', ''],
+    ['publicKey', 'String', 'Langfuse 项目公钥。默认值:未设置。', ''],
+    ['secretKey', 'String', '加密存储的 Langfuse 项目密钥(由授权写入操作保存)。默认值:未设置。', ''],
+    ['projectId', 'String', '已在保存凭据时派生的、经过验证的 Langfuse 项目标识。默认值:未设置。', ''],
+    ['secretKeyPreview', 'String', '服务器生成的已存储密钥的脱敏预览。默认值:未设置。', ''],
+    ['destination', 'String', '选择一个经部署批准的 Langfuse 目标密钥。默认值:未设置。', ''],
+    [
+      'headers',
+      'Object/Map of Strings',
+      '为单一 Langfuse 源站发送的部署方自有代理或网关身份验证标头。支持 ${ENV_VAR} 引用。默认值:未设置。',
+      '',
+    ],
+    [
+      'trace.scope',
+      'String',
+      '选择要追踪的对话:all 表示所有符合条件的对话,agents 表示带有已保存主代理的对话(包括记忆运行)。默认值:all。',
+      'agents',
+    ],
+    [
+      'trace.userIdField',
+      'String',
+      '用于导出为追踪 userId 的用户字段(id、email、username、name 或提供商 ID 字段)。缺失时回退到内部 ID。默认值:内部用户 ID。',
+      'email',
+    ],
+    [
+      'trace.userMetadataFields',
+      'Array of Strings',
+      '允许列表中的用户身份、角色或提供商字段,导出至 librechat.user.<field>。默认值:未设置(不导出任何字段)。',
+      '[email, username, role]',
+    ],
+    [
+      'trace.conversationMetadataFields',
+      'Array of Strings',
+      '允许列表中的请求字段(conversationId、endpoint、endpointType、provider、model、modelLabel、spec)会导出为 librechat.* 追踪属性。默认:未设置。',
+      '[conversationId, endpoint, model]',
+    ],
+    [
+      'trace.temporaryChats',
+      'Boolean',
+      '是否导出临时对话(包括 retentionMode: "ephemeral")的追踪信息和反馈评分。默认值:false。',
+      'false',
+    ],
+    [
+      'privacy',
+      'Object',
+      '部署方拥有的导出追踪与反馈评分隐私策略。mode 可选 full(默认)或 metricsOnly;redactionText 用于设置占位标记。默认值:full。',
+      '',
+    ],
+    [
+      'protectedTraces',
+      'Object',
+      '部署方持有的 PII 保护聊天策略。mode 可选值为 masked(默认)、tenant 或 off;maxCharacters 默认值为 65536(最大值 262144);maxSpanCharacters 默认值为 1048576(最大值 16777216)。',
+      '',
+    ],
+    [
+      'promptSync',
+      'Object',
+      'Prompt 目录同步设置(enabled、lockLeaseMs、maxPages)。参见下方的 Langfuse Prompt Synchronization。',
+      '',
+    ],
+  ]}
+/>
+
+- **范围:** `langfuse` 是租户基础配置部分。角色、组和用户级别的覆盖配置无法替换或移除它。
+- **连接字段:** 请在 **Settings > Integrations > Langfuse** 中管理凭据,或通过具有授权的管理员配置客户端进行管理。该客户端会验证 `projectId` 并对 `secretKey` 进行加密。`librechat.yaml` 中的明文 `secretKey` 值不被接受。旧版的 `displaySecretKey` 和 `fanout.enabled` 已被移除。
+- **网关请求头（`headers`）：** 仅可在 `librechat.yaml` 中设置；管理员写入操作会同时拒绝整个映射以及单个路径，以确保凭据不会存入 MongoDB。请使用 `${ENV_VAR}` 引用，切勿使用按用户划分的 `{{...}}` 占位符；无效或无法解析的条目将被丢弃，并输出警告。
+- **Header 传递:** 仅当解析出唯一的 Langfuse 源时才会发送;若存在多个源,则记录警告且不发送自定义 header。fanout collector 仅向上游转发 `Authorization`。
+
+```yaml filename="langfuse / headers"
+langfuse:
+  headers:
+    CF-Access-Client-Id: '${CF_ACCESS_CLIENT_ID}'
+    CF-Access-Client-Secret: '${CF_ACCESS_CLIENT_SECRET}'
+```
+
+- **内容隐私（`privacy`）：** 仅可在 `librechat.yaml` 中设置；覆盖配置无法更改该项，管理员写入操作也不会存储该项。`mode: metricsOnly` 会使用 `redactionText`（1 至 128 个字符，默认值为 `[CONTENT REDACTED]`）对消息、工具、元数据和反馈文本进行遮盖，并禁用媒体上传功能。
+- **隐私故障关闭(fail-closed):** 如果已安装的运行时无法强制执行 `metricsOnly`,LibreChat 将禁用追踪导出,而不会发送未脱敏的内容。
+
+```yaml filename="langfuse / privacy"
+langfuse:
+  privacy:
+    mode: metricsOnly
+    redactionText: '[CONTENT REDACTED]'
+```
+
+请参阅 [Langfuse 配置](/docs/configuration/langfuse) 了解连接设置、代理标头、用户/请求元数据、隐私字段、[受保护的聊天追踪](/docs/configuration/langfuse#protected-chat-traces) 和扇出配置;请参阅 [追踪范围](/docs/configuration/langfuse#trace-scope) 了解范围规则;请参阅 [Langfuse 提示词同步](#langfuse-prompt-synchronization) 了解 `promptSync`。
+
+## skillSync
+
+镜像来自 GitHub 仓库的外部 Skills 到 LibreChat 中。默认关闭(`github.enabled: false`)。
+
+<OptionTable
+  options={[
+    [
+      'skillSync',
+      'Object',
+      '配置外部 Skill 镜像同步。GitHub Skill Sync 自 v1.3.13 起支持。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+请参阅 [Skill Sync 对象结构](/docs/configuration/librechat_yaml/object_structure/skill_sync)。
+
+## marketplace
+
+启用并配置 Marketplace v2,用于发布、审核和安装 Prompts、Skills、MCP 服务器和 Agents。默认关闭(`enabled: false`)。
+
+<OptionTable
+  options={[
+    [
+      'marketplace',
+      'Object',
+      '启用并配置 Prompts、Skills、MCP 服务器和 Agents 的 Marketplace v2。默认值:未设置(enabled: false)。',
+      '',
+    ],
+  ]}
+/>
+
+`marketplace` 是租户的基础配置部分:角色、用户组和用户级配置文件无法覆盖或移除该部分。`marketplace.enabled` 只能在 `librechat.yaml` 中设置,未知的键会导致启动校验失败。请参阅 [Marketplace 对象结构](/docs/configuration/librechat_yaml/object_structure/marketplace)。
+
+## integrations
+
+允许用户在设置中使用自己的账户登录受支持的外部提供商。省略该配置时默认关闭,且仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'integrations',
+      'Object',
+      '通过 GitHub OAuth App 或 GitHub App 配置按用户的 GitHub 登录。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+未知的键会在启动时验证失败。目前仅提供 `github` 服务;`linear`、`gitlab` 和 `bitbucket` 虽然被架构接受,但暂时不会产生任何效果。请参阅 [Integrations 对象结构](/docs/configuration/librechat_yaml/object_structure/integrations) 和 [GitHub 集成设置](/docs/configuration/github_integration)。
+
+## filters
+
+配置跨消息、提示词、Agent 指令、文件、Skills、记忆、工具以及 Action 元数据的源感知内容保护。若省略则默认关闭,且仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'filters',
+      'Object',
+      '面向消息、提示词、代理、对话启动器、标题、反馈、技能、记忆、文件、工具、参数和 Action 元数据的来源感知内容保护。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+`filters` 是仅限基础配置的策略。角色、分组、用户和数据库的覆盖配置均无法添加、替换或移除它。在多副本部署中，请协调发布或重启流程，确保每个副本加载相同的策略。参见 [Content Filter Object Structure](/docs/configuration/librechat_yaml/object_structure/message_filter#source-aware-filters)。
+
+## messageFilter
+
+配置旧版仅针对消息的 PII(个人身份信息)过滤器。省略时默认关闭;在迁移到 `filters.messages` 的过程中请保留此配置。
+
+<OptionTable
+  options={[
+    [
+      'messageFilter',
+      'Object',
+      '旧版仅针对消息的 PII 拦截策略。与 filters.messages 同时配置时,两项策略均生效。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+参见[旧版 messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter)。
+
+## outputProtection
+
+实验性过滤器，用于检查模型输出的文本或计算器输出，仅作用于一种特定的交互式聊天。若省略则默认关闭，且仅从 `librechat.yaml` 中读取配置。
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      '实验性输出过滤器。仅检查一种特定类型的聊天内容,对无法检查的所有聊天均予以拒绝。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+启用后,LibreChat 会拒绝所有无法通过检查的对话。参见 [输出保护](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection)。
+
+## fileListLimit
+
+限制分页及显式限定数量的文件列表请求所返回的行数上限。默认值为 `100`。
+
+<OptionTable
+  options={[
+    [
+      'fileListLimit',
+      'Integer',
+      '用于 GET /files(分页或显式限制时)和 GET /files/trash 返回的最大行数。正整数。默认值:100。',
+      'fileListLimit: 100',
+    ],
+  ]}
+/>
+
+- 未分页的 `GET /files` 请求如果不带 `limit` 查询参数,仍然不受限制。分页的 `GET /files` 请求和 `GET /files/trash` 会限制 `limit` 的最大值,省略时默认使用 `fileListLimit`。
+- 输入的编辑器最近文件列表（[`interface.composerRecentFiles`](/docs/configuration/librechat_yaml/object_structure/interface)）上限为 `100`，因此它请求的行数不会超过默认部署所返回的数量。
+
+## fileSearchMaxLength
+
+限制文件库（File library）和回收站（Trash）端点所接受的搜索查询长度。默认值为 `500` 个字符。
+
+<OptionTable
+  options={[
+    [
+      'fileSearchMaxLength',
+      'Integer',
+      'GET /files 和 GET /files/trash 接受的最长搜索查询字符数。正整数。默认值:500。',
+      'fileSearchMaxLength: 500',
+    ],
+  ]}
+/>
+
+较长的搜索查询会被拒绝，并返回 HTTP `400`。
+
+## fileTrashRetentionDays
+
+设置已删除文件在回收站中保留可恢复的天数，超过该天数后将过期。默认值为 `30` 天。
+
+<OptionTable
+  options={[
+    [
+      'fileTrashRetentionDays',
+      'Integer',
+      '回收站中已删除文件可恢复的天数(1 至 3650)。若暂存或文件保留期限更早,则以更早的期限为准。默认值:30。',
+      'fileTrashRetentionDays: 30',
+    ],
+  ]}
+/>
+
+- 当文件在文件库中被删除时,或者当智能体被删除且没有其他内容使用为其上传的文件时,或者(在 v0.9.0 之后的版本中)当文件从[智能体中移除](/docs/user_guides/agents#remove-a-file-from-an-agent)且没有其他内容使用它们时,这些文件会被移入回收站。
+- 在截止时间,该文件会从回收站中消失,且无法再恢复。永久删除仍在进行或已失败的文件,会在超过截止时间后继续保留在回收站列表中,直到删除完成为止。
+
+  一次未被处理的失败删除会保留其截止时间，并且仍可恢复。
+
+  对于其他删除失败的情况,在 v0.9.0 中,**Restore(恢复)** 保持禁用状态。在 v0.9.0 之后的版本中,当文件在较旧的服务器上被再次使用(如 [`fileTrashPurgeIntervalHours`](#filetrashpurgeintervalhours) 中所述)且其存储副本完整时,或当存储服务未能及时响应时,将提供 **Restore(恢复)** 选项;随后 **Restore(恢复)** 会再次进行检查。请参阅 [File Library](/docs/features/my_files)。
+- 当文件位于回收站中时,LibreChat 会通过其自身的路由和工具阻止对该文件的访问。此前签发的存储 URL 仍保持其服务提供方的有效期,外部向量存储会保留现有的成员关系,并且仍可能返回文件内容。
+- 在 v0.9.0 之后的版本中,恢复带有结束日期的聊天上传文件时,该文件至少会再保留一天;之后,将采用仍在使用该文件的聊天的最晚结束日期(永久聊天会保留该文件,未被使用的暂存上传文件则保留其原始上传过期时间)。
+- 在 v0.9.0 之后的版本中,此设置(上限为 30 天)还决定了先前被拒绝的逾期 File Search 和 Code Interpreter 文件,在[定时清理](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup)删除它们之前需要等待多长时间。
+
+## fileTrashPurgeIntervalHours
+
+设置后台清理任务从存储提供商中删除已过期回收站文件的频率。默认值为 `24` 小时,在启动时生效。
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeIntervalHours',
+      'Integer',
+      '两次清理之间的整点小时数,用于删除存储提供商中已过期的回收站文件(1 到 24)。仅在启动时生效。默认值:24。',
+      'fileTrashPurgeIntervalHours: 24',
+    ],
+  ]}
+/>
+
+下一次清理任务通常会在文件到期后的一个清理周期内（默认为 24 小时）删除已存储的副本。删除失败的文件将在之后的运行中重试。
+
+在 v0.9.0 之后的版本中,清理任务默认会包含带有 Code Interpreter 副本的文件。如果未开启对其副本的清理,或不满足[文件搜索要求](/docs/configuration/librechat_yaml/object_structure/file_config#file-search-requirements),文件将保留在回收站中。
+
+在 v0.9.0 之后的版本中,回收站里的文件会一直保留在回收站中。定时清理仅在文件明确地在较早的服务器上被再次使用时,才会将其恢复到文件库中:即移入回收站之后保存的消息中包含了该文件,或其记录的使用次数有所增加。此外,已存储的副本必须是完整的。
+
+当用途不明确时(例如有人在一个包含该文件的旧服务器聊天中继续对话),该文件会在废纸篓中再保留一个 `fileTrashRetentionDays` 周期,从最新的此类消息开始计算。文件之前的过期日期仍然适用。在此之前,可以手动恢复该文件。
+
+在新版服务器上使用该对话(继续、编辑、重新生成、复制或分享)并不会让文件恢复,仅附加了该文件的智能体、项目、计划任务或共享链接也不会恢复它。**永久删除**仍会删除该文件。
+
+在启动更新版本之前,请先停止所有 v0.8.9 和 v0.9.0 版本的服务器,滚动更新期间同样如此;详见 [v0.9.0 之后的版本](/docs/configuration/upgrade#releases-after-v090)。
+
+## fileTrashPurgeLeaseHours
+
+设置已被放弃的回收站文件清除声明在等待多久后,由另一次清理任务恢复并重试。默认为 `24` 小时。
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeLeaseHours',
+      'Integer',
+      '在已放弃的清除声明（针对已删除文件）被恢复并重试之前的整小时数（1 至 24）。默认值：24。',
+      'fileTrashPurgeLeaseHours: 24',
+    ],
+  ]}
+/>
+
+中断的文件删除操作可以在以下规则下恢复：
+
+- **更新后中断的删除操作:** 在删除操作中断(例如服务器崩溃)后,若约 15 分钟内无进度更新,回收站会将该记录的状态从 **正在删除** 改为可重试的失败提示。此时可以再次尝试删除,由新的删除操作接管并完成文件的移除。
+
+  **恢复**功能仍不可用,对于删除失败的情况存在同样的例外,详见 [`fileTrashRetentionDays`](#filetrashretentiondays)。
+- **删除已卡住的文件(升级前):** 由早期版本遗留在删除中途的文件,在新版本首次删除尝试观察到该文件之后 24 小时,才有资格被接管。任何删除路径都会计入开始或完成此等待,包括用户的**永久删除**、定时回收站清理任务、过期文件清理任务、账户删除以及直接的文件删除。
+
+  在此之前,回收站会回退到 `fileTrashPurgeLeaseHours`(当清除任务的占用租约仍在有效期内时显示 **正在删除**;超过租约期限或被标记为可重试后,则显示清除失败的提示)。
+- **删除存储副本之后:** 如果服务器在删除存储副本之后、删除回收站数据库记录之前停止运行,之后的清理任务或重试何时能够移除剩余记录,仍由 `fileTrashPurgeLeaseHours` 决定。
+- **旧版代码解释器输出:** 未记录上传预配时间戳的旧版代码解释器输出仍会被阻止接管,且无法自动恢复。
+
+## fileTrashWriteConcurrency
+
+在单个回收站删除或恢复请求期间限制并发数据库写入数量。默认值为 `4`。
+
+<OptionTable
+  options={[
+    [
+      'fileTrashWriteConcurrency',
+      'Integer',
+      '一次回收站或恢复请求的最大并发数据库写入数(1 到 1000)。默认值:4。',
+      'fileTrashWriteConcurrency: 4',
+    ],
+  ]}
+/>
+
+## fileTrashBatchSize
+
+限制单次垃圾箱或恢复请求中可包含的文件数量。默认值为 `100`。
+
+<OptionTable
+  options={[
+    [
+      'fileTrashBatchSize',
+      'Integer',
+      '单次垃圾箱或恢复请求可包含的最大文件数(1 到 1000)。默认值:100。',
+      'fileTrashBatchSize: 100',
+    ],
+  ]}
+/>
+
+```yaml filename="librechat.yaml"
+fileTrashRetentionDays: 30
+fileTrashPurgeIntervalHours: 24
+fileTrashPurgeLeaseHours: 24
+fileTrashWriteConcurrency: 4
+fileTrashBatchSize: 100
+```
+
+## fileStrategy
+
+为所有上传和生成的文件设置一个默认存储后端。若省略此项,则默认为 `"local"`。
+
+<OptionTable
+  options={[
+    [
+      'fileStrategy',
+      'String',
+      '上传和生成文件的存储后端。可选值:local、firebase、s3、azure_blob、cloudfront。默认值:local。',
+      'fileStrategy: "firebase"',
+    ],
+  ]}
+/>
+
+- `"cloudfront"` 将文件存储在 S3 中，并返回 CloudFront URL 以实现稳定的媒体分发、签名 Cookie 和签名下载。
+- `"firebase"` 通过 Firebase Storage 和 Firebase Hosting 边缘节点提供文件服务。其存储规则会将 LibreChat 的文件对所有人开放,因此在选择它之前,请先阅读[规则会开放哪些内容](/docs/configuration/cdn/firebase#update-storage-rules)。
+- `"s3"` 通过临时预签名 URL 提供文件，这些 URL 会过期，从而导致界面中出现损坏的图片和头像。请避免将 S3 作为视觉资源的主要策略；详见[相关讨论](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903)。
+- 对于图片和头像,请使用 `"cloudfront"` 或 `"firebase"`,或通过 [`fileStrategies`](#filestrategies) 进行路由。有关提供商设置,请参阅 [文件存储与 CDN](/docs/configuration/cdn)。
+
+## fileStrategies
+
+按文件类型分配独立的存储后端，覆盖单一的 `fileStrategy` 设置。此项为可选配置；未指定的类型会依次继承 `default`、`fileStrategy`，最后默认为 `"local"`。
+
+<OptionTable
+  options={[
+    [
+      'fileStrategies',
+      'Object',
+      '按类型划分的存储策略映射。每个子键的可选值:local、firebase、s3、azure_blob、cloudfront。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+**子键：**
+
+<OptionTable
+  options={[
+    [
+      'default',
+      'String',
+      '当某一文件类型未设置时的回退存储策略。默认值:fileStrategy 或 local。',
+      '',
+    ],
+    [
+      'avatar',
+      'String',
+      '用于用户和智能体头像图片的存储策略。优先使用由 CDN 支持的策略（cloudfront 或 firebase）。默认值：未设置。',
+      '',
+    ],
+    [
+      'image',
+      'String',
+      '为聊天图片选择存储策略。优先使用基于 CDN 的策略（cloudfront 或 firebase）。默认值：未设置。',
+      '',
+    ],
+    [
+      'document',
+      'String',
+      '用于 PDF 和文本文件等文档上传的存储策略。默认值:未设置。',
+      '',
+    ],
+    [
+      'skills',
+      'String',
+      'Skills 所附文件的存储策略。在默认值之前回退到图像或文档。默认值：未设置。',
+      '',
+    ],
+  ]}
+/>
+
+- 优先级高于 `fileStrategy`。回退顺序依次为:具体类型,然后是 `default`,再是 `fileStrategy`,最后是 `"local"`。
+- S3 预签名 URL 会过期（AWS 对 IAM 用户的上限为 7 天，对临时 STS/角色凭证的上限为数小时），从而导致图片和头像无法显示。对于 `avatar` 和 `image`，请使用 `"cloudfront"` 或 `"firebase"`；详见[相关讨论](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903)。
+- `"s3"` 和 `"azure_blob"` 很适合用于 `document` 存储，因为此类场景适合使用短期有效的预签名下载 URL。请参阅[文件存储与 CDN](/docs/configuration/cdn)。
+
+**示例：**
+
+```yaml filename="fileStrategies - All in one place"
+# Use a single strategy for all file types
+fileStrategies:
+  default: 's3'
+```
+
+```yaml filename="fileStrategies - Mixed strategies"
+# Route images and avatars to CDN, keep documents in object storage
+fileStrategies:
+  avatar: 'cloudfront' # CDN delivery for avatars
+  image: 'cloudfront' # CDN delivery for generated/uploaded images
+  document: 's3' # Object storage for documents
+```
+
+```yaml filename="fileStrategies - Partial configuration"
+# Only configure specific types, others use default
+fileStrategies:
+  default: 'local'
+  avatar: 'firebase' # Only avatars use Firebase CDN, everything else is local
+```
+
+## cloudfront
+
+配置 Amazon CloudFront 对存储在 S3 中的文件的分发。当 `fileStrategy` 或任何 `fileStrategies` 条目使用 `"cloudfront"` 时必须配置此项,且仅从 `librechat.yaml` 中读取。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'cloudfront',
+      'Object',
+      '配置 S3 中存储文件的 CloudFront 分发。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'domain',
+      'String',
+      'CloudFront 分发域名或自定义域名(CNAME)。当任一文件存储策略使用 cloudfront 时必填。',
+      'domain: "https://cdn.example.com"',
+    ],
+    [
+      'distributionId',
+      'String',
+      'CloudFront 分发 ID。当 invalidateOnDelete 为 true 时必填。默认值:未设置。',
+      'distributionId: "E1234ABCD"',
+    ],
+    [
+      'invalidateOnDelete',
+      'Boolean',
+      '为已删除的文件创建 CloudFront 失效请求。默认值：false。',
+      'invalidateOnDelete: false',
+    ],
+    [
+      'imageSigning',
+      'String',
+      '控制内联图片和头像的访问。选项:none 或 cookies(url 为保留选项,尚未实现)。默认值:none。',
+      'imageSigning: "cookies"',
+    ],
+    [
+      'cookieDomain',
+      'String',
+      '当 imageSigning 为 cookies 时需要设置共享的父级 Cookie 域名。必须以点号开头。默认值:未设置。',
+      'cookieDomain: ".example.com"',
+    ],
+    [
+      'cookieExpiry',
+      'Number',
+      'Signed cookie 生存期(以秒为单位,正整数,最大值 604800)。默认值:1800。',
+      'cookieExpiry: 1800',
+    ],
+    [
+      'urlExpiry',
+      'Number',
+      '签名 CloudFront 下载 URL 的有效期（秒，正数）。默认值：3600。',
+      'urlExpiry: 3600',
+    ],
+    [
+      'storageRegion',
+      'String',
+      '可选的区域标签,当 includeRegionInPath 为 true 时用于生成的对象键中。默认值:未设置。',
+      'storageRegion: "us-east-2"',
+    ],
+    [
+      'includeRegionInPath',
+      'Boolean',
+      '在新建的对象键中包含存储区域。默认值：false。',
+      'includeRegionInPath: false',
+    ],
+    [
+      'requireSignedAccess',
+      'Boolean',
+      '在签名 Cookie 的 CloudFront 访问无法初始化时拒绝启动。需要将 imageSigning 设置为 cookies。默认值:false。',
+      'requireSignedAccess: true',
+    ],
+  ]}
+/>
+
+有关验证规则和所需环境变量,请参阅 [CloudFront 对象结构](/docs/configuration/librechat_yaml/object_structure/cloudfront) 和 [CloudFront 与 S3](/docs/configuration/cdn/cloudfront)。
+
+## filteredTools
+
+从启动时提供给 Agents 的工具列表中移除指定的内置工具。此项为可选配置，仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'filteredTools',
+      'Array of Strings',
+      '内置工具 pluginKey 名称,在启动时为 Agents 加载工具时排除。默认值:未设置(全部加载)。',
+      'filteredTools: ["wolfram", "calculator"]',
+    ],
+  ]}
+/>
+
+- 如果同时设置了非空的 `includedTools`,则以 `includedTools` 为准,`filteredTools` 将被忽略。
+- 适用于 Agents 启动时加载的内置工具，以及 Ask User 工具（`ask_user_question`）。MCP 工具需单独配置。
+- 在 [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json) 中查找工具的 `pluginKey` 值。
+
+## includedTools
+
+限制 Agents 启动时内置工具仅允许显式白名单中的工具。此项为可选配置,仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'includedTools',
+      'Array of Strings',
+      '用于在启动时为 Agents 加载的内置工具 pluginKey 名称白名单。当该列表非空时将覆盖 filteredTools。默认值:未设置。',
+      'includedTools: ["calculator"]',
+    ],
+  ]}
+/>
+
+使用与 [`filteredTools`](#filteredtools) 相同的启动范围(包含 `ask_user_question`,排除 MCP 工具)以及相同的 `pluginKey` 名称。
+
+## secureImageLinks
+
+需要在提供本地托管的图片链接之前进行身份验证和授权。若省略此项,则默认启用(`true`)。
+
+<OptionTable
+  options={[
+    [
+      'secureImageLinks',
+      'Boolean',
+      '需要对应用本地托管的图片链接进行授权。默认值：true。',
+      'secureImageLinks: true',
+    ],
+  ]}
+/>
+
+- 私有对话图片需要有效的会话以及所有者权限。
+- 存储的用户头像需要同一租户内经过身份验证的查看者才能访问。
+- Agent 头像遵循 Agent 的 `VIEW` ACL（包括公开可见性），或同一租户内具备 Agent 管理权限的用户的访问权限。
+- 对于不匹配 `/images/<userId>/<filename>` 格式的 `/images/` 请求(例如位于 `/images/custom/...` 下的自定义端点 `iconURL` 文件),将返回 `401` 或 `403`。请改为将自定义图标托管在外部 URL 上,或放置在 `/assets/` 下。
+- 授权和配置查询失败时采用失败即关闭（fail closed）策略。角色和用户级别的覆盖配置从图像所有者的有效配置中解析。
+- 仅在有意暴露本地图片 URL 而不进行身份验证时,才设置 `secureImageLinks: false`。私有的 Azure Blob 图片仍需要授权,已移入回收站的图片仍会返回 `404`。
+
+## imageOutputType
+
+设置已处理及生成的图像响应的存储图像格式。省略时默认为 `"png"`。
+
+<OptionTable
+  options={[
+    [
+      'imageOutputType',
+      'String',
+      '图像响应的图像输出格式(区分大小写)。可选值:png、webp、jpeg。默认值:png。',
+      'imageOutputType: "webp"',
+    ],
+  ]}
+/>
+
+- 区分大小写。Google 端点仅支持 `"jpeg"` 和 `"png"` 输出类型。
+- 下载的图片会使用其存储格式的扩展名(例如,以 WebP 格式存储的 `chart.png` 会保存为 `chart.webp`)。聊天中显示的名称保持不变。
+
+## imageEdit
+
+控制智能体的图像工具如何接收图像中的选定区域。自 v0.9.0 起可用;默认值为 `area: "auto"`。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'imageEdit',
+      'Object',
+      '控制智能体基于区域的图像编辑。严格对象:area 是唯一允许的键;任何其他键都会导致验证失败。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'area',
+      'String',
+      'How a selected area is sent to supported image tools. Options: auto, marked, or off. Default: auto.',
+      'auto',
+    ],
+  ]}
+/>
+
+- `auto`(默认):[`image_edit_oai`](/docs/configuration/tools/openai_image_gen) 会将源图像与 PNG 蒙版一起发送。
+- `marked`:`image_edit_oai` 会发送源图像以及一份带红色色调的副本和一条提示说明,不附带蒙版。适用于拒绝或忽略蒙版的 OpenAI 兼容图像服务器。
+- `off`:隐藏聊天中的 **Edit area**,并拒绝任何选择了区域的消息。
+- 仅 `image_edit_oai`(通过 `image_gen_oai`)的智能体支持区域编辑;[`gemini_image_gen`](/docs/configuration/tools/gemini_image_gen) 目前尚不支持。Azure OpenAI 使用相同的路径,但尚未经过测试。
+- 当 `area` 为 `off`、两个模型并排回答时，或在响应生成过程中，区域选择会被拒绝。
+- 此外,当智能体缺少 `image_edit_oai`(例如被 `includedTools` 或 `filteredTools` 排除,或 `tools` 功能关闭)时,该请求同样会被拒绝。
+- 当图片不可用、不受支持、超出限制，或标记未覆盖任何像素时，也会发生拒绝。请参阅[编辑选定区域](/docs/user_guides/files#edit-a-selected-area)。
+
+```yaml filename="imageEdit"
+imageEdit:
+  area: auto
+```
+
+## conversationList
+
+为会话列表中的端点筛选器设置验证限制。省略时始终以默认值生效,且仅从 `librechat.yaml` 读取。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'conversationList',
+      'Object',
+      '用于会话列表中端点过滤器的验证限制。超出这些限制的请求将被拒绝。默认值:内置限制。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'maxEndpointFilters',
+      'Integer',
+      '单次过滤请求可包含的最大 endpoint 名称数量(1 到 1000)。默认值:50。',
+      '50',
+    ],
+    [
+      'maxEndpointNameLength',
+      'Integer',
+      '单次过滤请求中单个端点名称的最大字符长度(1 到 1024)。默认值:128。',
+      '128',
+    ],
+  ]}
+/>
+
+- 超出这些范围的值将无法通过启动时的配置校验。管理员面板的覆盖设置无法更改 `conversationList`。
+- 如果在跳过校验(`CONFIG_BYPASS_VALIDATION=true`)的情况下,`librechat.yaml` 中包含无效的值,LibreChat 会记录一条警告,并应用默认值。
+- 有关对话列表筛选的说明,请参阅[导航](/docs/features/navigation)。
+
+```yaml filename="conversationList"
+conversationList:
+  maxEndpointFilters: 50
+  maxEndpointNameLength: 128
+```
+
+## ocr
+
+配置光学字符识别(OCR),用于从图像和文档中提取文本。省略时默认关闭;内置的本地文档解析器仍会自动处理基于文本的文档。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'ocr',
+      'Object',
+      '配置光学字符识别(OCR)设置,用于从图像和文档中提取文本。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    ['apiKey', 'String', 'OCR 服务的 API 密钥。默认值:${OCR_API_KEY}。', ''],
+    ['baseURL', 'String', 'OCR 服务 API 的基础 URL。默认值:${OCR_BASEURL}。', ''],
+    [
+      'strategy',
+      'String',
+      'OCR 策略:mistral_ocr、azure_mistral_ocr、vertexai_mistral_ocr、document_parser 或 custom_ocr。默认值:mistral_ocr。',
+      '',
+    ],
+    ['mistralModel', 'String', '用于 OCR 处理的 Mistral 模型。留空时默认为 mistral-ocr-latest。', ''],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      '用于 OCR 连接时 SSRF 检查的受信任私有 host:port 豁免。公共目标地址仍可访问。仅限 YAML 配置。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+`allowedAddresses` 仅从 `librechat.yaml` 中读取,用于使受信任的私有端点免于连接时的 SSRF(服务端请求伪造)检查。有关策略详情和 `uploadResponseMaxBytes`,请参阅 [OCR 配置对象结构](/docs/configuration/librechat_yaml/object_structure/ocr)。
+
+## webSearch
+
+配置网络搜索提供商、网页抓取器、结果重排序器以及私有地址豁免。此项为可选配置;若省略凭据,用户可在界面中输入受支持的密钥。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'webSearch',
+      'Object',
+      '配置网络搜索提供商、内容抓取器和结果重排序器。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'serperApiKey',
+      'String',
+      'Serper API 密钥的环境变量参考。在 .env 中未设置时会在 UI 中提示用户。默认值:${SERPER_API_KEY}。',
+      '',
+    ],
+    [
+      'searxngInstanceUrl',
+      'String',
+      '用于 SearXNG 实例 URL 的环境变量参考。在 .env 中未设置时,会在界面中提示用户。默认值:${SEARXNG_INSTANCE_URL}。',
+      '',
+    ],
+    [
+      'searxngApiKey',
+      'String',
+      '用于可选 SearXNG API 密钥的环境变量参考。在 .env 中未设置时会在 UI 中提示用户。默认值:${SEARXNG_API_KEY}。',
+      '',
+    ],
+    [
+      'tavilyApiKey',
+      'String',
+      '用于 Tavily API 密钥(搜索与抓取)的环境变量参考。在 .env 中未设置时,用户会在界面中被提示输入。默认值:${TAVILY_API_KEY}。',
+      '',
+    ],
+    [
+      'tavilySearchUrl',
+      'String',
+      '用于自定义 Tavily 搜索 API URL 的环境变量参考。未设置时默认使用 Tavily 托管搜索。默认值:${TAVILY_SEARCH_URL}。',
+      '',
+    ],
+    [
+      'tavilyExtractUrl',
+      'String',
+      '用于自定义 Tavily Extract API URL 的环境变量参考。未设置时默认使用 Tavily 托管的 extract 服务。默认值:${TAVILY_EXTRACT_URL}。',
+      '',
+    ],
+    [
+      'firecrawlApiKey',
+      'String',
+      'Firecrawl API 密钥的环境变量参考。在 .env 中未设置时会在 UI 中提示用户。默认值:${FIRECRAWL_API_KEY}。',
+      '',
+    ],
+    [
+      'firecrawlApiUrl',
+      'String',
+      'Firecrawl API URL 的环境变量参考。在 .env 中未设置时将在界面中提示用户。默认值:${FIRECRAWL_API_URL}。',
+      '',
+    ],
+    [
+      'jinaApiKey',
+      'String',
+      'Jina API 密钥的环境变量参考。在 .env 中未设置时会在 UI 中提示用户。默认值:${JINA_API_KEY}。',
+      '',
+    ],
+    [
+      'cohereApiKey',
+      'String',
+      'Cohere API 密钥的环境变量参考。在 .env 中未设置时,将在界面中提示用户输入。默认值:${COHERE_API_KEY}。',
+      '',
+    ],
+    [
+      'searchProvider',
+      'String',
+      '搜索提供商。可选值:serper、searxng、tavily、keenable。默认值:未设置(自动检测)。',
+      '',
+    ],
+    [
+      'scraperProvider',
+      'String',
+      'Scraper 服务选择。可选值:firecrawl、serper、tavily、keenable。默认值:未设置(自动检测)。',
+      '',
+    ],
+    [
+      'firecrawlVersion',
+      'String',
+      'Firecrawl API 版本路径段。默认值:${FIRECRAWL_VERSION}(未设置时运行时为 v2)。',
+      '',
+    ],
+    [
+      'rerankerType',
+      'String',
+      '重排序服务选择,或设为 none 以跳过重排序。可选值:jina、cohere、none。默认值:未设置(自动检测)。',
+      '',
+    ],
+    [
+      'scraperTimeout',
+      'Integer',
+      'Scraper 请求的超时时间（毫秒，非负整数）。默认值：7500。',
+      '',
+    ],
+    [
+      'safeSearch',
+      'Number',
+      '安全搜索过滤级别:0(关闭)、1(中等)或 2(严格)。默认值:1。',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      '针对网络搜索、网页抓取和重排序连接时 SSRF 检查的受信任私有 host:port 豁免。公共目标地址仍可访问。仅支持 YAML。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+`allowedAddresses` 仅从 `librechat.yaml` 读取。有关提供商选项、URL 格式和凭据归属规则，请参阅 [Web Search Object Structure](/docs/configuration/librechat_yaml/object_structure/web_search)。
+
+## conversationImports
+
+限制对话导入，包括 ZIP 文件大小、允许的附件类型、预览有效期以及并发后台任务数。此项为可选配置；若省略，则使用内置默认值，且仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'conversationImports',
+      'Object',
+      '限制对话导入,包括 ZIP 文件大小、附件类型、预览时间和并发任务数。默认值:内置限制。',
+      'Optional',
+    ],
+  ]}
+/>
+
+请参阅 [会话导入对象结构](/docs/configuration/librechat_yaml/object_structure/conversation_imports) 了解每个子键、默认值和示例。
+
+## fileConfig
+
+配置文件上传大小限制、允许的 MIME 类型、图像处理以及提示词传递规则。可选配置;省略的字段将使用内置默认值。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'fileConfig',
+      'Object',
+      '配置文件处理设置，包括大小限制、MIME 类型白名单和文件处理。默认值：内置限制。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'endpoints',
+      'Record/Object',
+      '按端点的文件限制、MIME 类型白名单和交付覆盖设置。默认值:内置端点默认值。',
+      '',
+    ],
+    [
+      'serverFileSizeLimit',
+      'Number',
+      '全局最大上传大小（MB），适用于所有端点，除非在各端点中单独覆盖。默认值：512。',
+      '',
+    ],
+    ['avatarSizeLimit', 'Number', '用户头像上传的最大文件大小（MB）。默认值：2。', ''],
+    [
+      'clientImageResize',
+      'Object',
+      '浏览器端图片降采样设置，用于防止上传图片过大导致的错误。默认值：由用户控制（开启）。',
+      '',
+    ],
+    ['ocr', 'Object', '用于光学字符识别(OCR)文件处理的允许 MIME 类型。默认值:内置列表。', ''],
+    ['text', 'Object', '允许的 MIME 类型以及直接文本解析的编码回退。默认值:内置列表。', ''],
+    ['stt', 'Object', '用于语音转文字(STT)文件处理的允许音频 MIME 类型。默认值:内置音频列表。', ''],
+    [
+      'skills',
+      'Object',
+      '用于技能导入（.md、.zip 和 .skill 上传）的限制以及清理并发数。默认值：50 MB。',
+      '',
+    ],
+    [
+      'fileTokenLimit',
+      'Number',
+      '每个包含在提示词中的文本文件在被截断前的最大令牌数。默认值:100000。',
+      'fileTokenLimit: 100000',
+    ],
+    ['imageGeneration', 'Object', '输出尺寸、原图保留、水印和生成图像的内容凭证。默认:高分辨率。', ''],
+    [
+      'defaultLLMDeliveryPath',
+      'Object',
+      '控制未选择目标位置的上传内容如何进入模型上下文(提供方、文本或无)。默认值:内置规则。',
+      '',
+    ],
+    ['legacyFileUploadUX', 'Boolean', '恢复旧版目标选择器和即时上传行为。默认值:false。', ''],
+    ['fileContextSizeLimit', 'Number', '单次 Agent 对话轮次中模型可接收附件的最大总大小(MB)。默认值:128。', ''],
+    ['fileContextCharLimit', 'Number', '单次 Agent 对话轮次中提取文本的最大累计字符数。默认值:1000000。', ''],
+  ]}
+/>
+
+请参阅[文件配置对象结构](/docs/configuration/librechat_yaml/object_structure/file_config)获取完整参考，包括`textFallbackWithoutTools`、`codeEnvLivenessSafeWindowMs`、`legacySearchProbeTimeoutMs`、`vectorUploadSettleHours`、`pptxMetafile`、`pdfPageCount`、`remoteDocumentOrigins`和`deletionRetryLimit`。
+
+## clientImageResize
+
+在 `fileConfig.clientImageResize`(而非顶级键)下配置浏览器端的图片降采样,以防止上传超大图片时出现错误。若省略 `enabled`,则每位用户可在 **设置 > 聊天** 中自行控制(默认开启)。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'clientImageResize',
+      'Object',
+      '嵌套在 fileConfig 之下。配置上传前在浏览器端进行图片降采样。默认:由用户控制(开启)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      '强制为所有用户开启或关闭浏览器调整大小功能,并锁定设置中的开关。省略此项则由用户在设置中自行选择(默认开启)。默认值:未设置。',
+      'enabled: true',
+    ],
+    [
+      'maxWidth',
+      'Number',
+      '调整大小后图像的最大宽度(像素,最小值为 1)。默认值:1900。',
+      'maxWidth: 1900',
+    ],
+    [
+      'maxHeight',
+      'Number',
+      '调整大小后图片的最大高度（像素，最小值为 1）。默认值：1900。',
+      'maxHeight: 1900',
+    ],
+    [
+      'quality',
+      'Number',
+      '浏览器编码器质量，范围为 0 到 1。数值越高，保留的细节越多，生成的文件也越大。默认值：0.92。',
+      'quality: 0.92',
+    ],
+  ]}
+/>
+
+- 缩小尺寸时会保持宽高比,绝不会放大较小的图片;如果重新编码后的文件并不更小,则保留原始文件。
+- 当省略 `enabled` 时,每位用户可以在 **设置 > 聊天** 中切换 **上传前调整图片大小**(该设置保存在其浏览器中,默认开启)。设置 `enabled: true` 或 `false` 将覆盖所有用户的设置,并锁定该开关。
+- 支持在具备所需 Canvas API 的浏览器中上传 JPEG、PNG 和 WebP 格式。动画 PNG 和 WebP 文件将原样上传,以保持动画效果。
+- 输出保留源格式(不存在 `compressFormat` 选项),并且浏览器可能会对 PNG 等无损格式忽略 `quality` 参数。
+- 调整大小失败时会回退为使用原始文件;正常的服务器上传大小限制仍然适用。
+
+**示例：**
+
+```yaml filename="clientImageResize"
+fileConfig:
+  clientImageResize:
+    # Omit enabled so each user can choose under Settings > Chat.
+    maxWidth: 1900
+    maxHeight: 1900
+    quality: 0.92
+```
+
+在整个部署中强制启用某项设置,可添加 `enabled: true` 或 `enabled: false`。请参阅[文件配置对象结构](/docs/configuration/librechat_yaml/object_structure/file_config#clientimageresize)。
+
+## rateLimits
+
+设置对上传、导入、语音、Agents API 运行、MCP Apps、双因素认证管理、邮箱更改以及来自同一 IPv6 段的登录请求的速率限制。除 `ipv6Range.accountFactor` 外，所有限制默认均处于启用状态，且管理面板的覆盖设置无法更改这些限制。YAML 中的值会覆盖对应的 `.env` 变量，而 `twoFactorManagement` 和 `mcpApps` 仅可在 YAML 中配置。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'rateLimits',
+      'Object',
+      '上传、导入、语音、Agents API 运行、MCP Apps、双因素认证管理和邮箱更改的速率限制策略。默认：内置限制如下。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'ipv6Range',
+      'Object or false',
+      '按 IPv6 地址段统计登录和账户请求,与单个地址的限制一并计算。设为 false 或 0 可关闭此功能。默认值:以 /56 为地址段,限制为单个地址登录限制的 10 倍。',
+      '',
+    ],
+    [
+      'twoFactorManagement',
+      'Object',
+      '为已通过身份验证的双因素管理请求设置的共享账户预算。始终启用。默认值:每 5 分钟 7 次请求。',
+      '7 requests per 5 minutes',
+    ],
+    [
+      'fileUploads',
+      'Object',
+      '文件上传操作的速率限制。默认值:每个 IP 每 15 分钟 100 次,每个用户每 15 分钟 50 次。',
+      '',
+    ],
+    [
+      'conversationsImport',
+      'Object',
+      '导入对话操作的速率限制。默认值：每个 IP 每 15 分钟 100 次，每个用户每 15 分钟 50 次。',
+      '',
+    ],
+    [
+      'agentEvents',
+      'Object',
+      'API-key principal 准入限制，用于已认证的 Agent 事件请求。默认值：每分钟 40 次。',
+      '',
+    ],
+    [
+      'agentRuns',
+      'Object',
+      '限制通过 Agents API 启动的运行次数,包括每用户、每 API 密钥以及同时进行中的并发数。默认值:每分钟 40 次,并发 10 个。',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      '每位用户解析提示词组的速率限制。默认值:每分钟 60 次。',
+      '',
+    ],
+    [
+      'stt',
+      'Object',
+      '语音转文字(STT)请求的速率限制。默认值:每个 IP 每分钟 100 次,每个用户每分钟 50 次。',
+      '',
+    ],
+    [
+      'tts',
+      'Object',
+      'Rate limits for text-to-speech (TTS) requests. Default: 100 per IP and 50 per user per minute.',
+      '',
+    ],
+    [
+      'mcpApps',
+      'Object',
+      '针对 MCP App 浏览器路由的每用户限制，采用固定的一分钟时间窗口。默认值：120 次资源请求，60 次工具调用。',
+      '',
+    ],
+    [
+      'emailChange',
+      'Object',
+      '限制每位已登录用户更改已注册邮箱地址的请求次数。默认值:每 2 分钟 3 次。',
+      '',
+    ],
+    [
+      'emailChangeConfirm',
+      'Object',
+      '按 IP 和按账户限制电子邮件更改验证链接的打开次数。默认值:每 2 分钟每个 IP 20 次,每个账户 2 次。',
+      '',
+    ],
+  ]}
+/>
+
+**启动时的优先级:**
+
+- `librechat.yaml` 中的值会覆盖 `.env` 中对应的变量。省略的键将保留 `.env` 中的值或内置默认值。
+- 八个配置块与环境变量前缀一一对应:`fileUploads`(`FILE_UPLOAD`)、`conversationsImport`(`IMPORT`)、`tts`(`TTS`)、`stt`(`STT`)、`agentEvents`(`AGENT_EVENT`)、`promptResolve`(`PROMPT_RESOLVE`)、`emailChange`(`EMAIL_CHANGE`)以及 `emailChangeConfirm`(`EMAIL_CHANGE_CONFIRM`)。每个配置块均会添加 `_IP_MAX`、`_IP_WINDOW`、`_USER_MAX` 或 `_USER_WINDOW` 后缀的变量。
+- `agentRuns` 会写入 `AGENT_RUN_USER_MAX`、`AGENT_RUN_USER_WINDOW`、`AGENT_RUN_KEY_MAX`、`AGENT_RUN_KEY_WINDOW`、`AGENT_RUN_CONCURRENT_MAX` 和 `AGENT_RUN_CONCURRENT_LEASE`。
+- `ipv6Range` 会写入 `IPV6_RANGE_PREFIX`、`IPV6_RANGE_SIGN_IN_FACTOR` 和 `IPV6_RANGE_ACCOUNT_FACTOR`。
+- `twoFactorManagement` 和 `mcpApps` 没有对应的环境变量。
+
+**ipv6Range 子键:**
+
+登录和账户限制按每个网络地址进行计数。对于 IPv6 而言,一个家庭或办公网络通常拥有一整段地址范围,因此自 v0.9.0 起,LibreChat 也可以按该地址范围进行计数。一个地址范围的限制额度为单个地址限制额度的倍数。
+
+<OptionTable
+  options={[
+    [
+      'prefix',
+      'Integer',
+      '前缀长度范围,48 到 64。数值越小,范围越大。默认值:56。',
+      '56',
+    ],
+    [
+      'signInFactor',
+      'Number or false',
+      '如果在登录前对失败的密码登录、两步验证码和两步验证设置超过单个地址所能承受的次数限制（即同一地址的尝试次数上限），以下为相关说明：0 或 false 表示关闭，否则为 1 或更大的数值。默认值：10。',
+      '10',
+    ],
+    [
+      'accountFactor',
+      'Number or false',
+      '对于所有注册、密码重置、邮箱验证和邮箱变更确认操作,无论成功与否,返回内容均保持一致。0 或 false 表示关闭,其他情况(1 或更大的数值)表示开启。默认值:0。',
+      '0',
+    ],
+  ]}
+/>
+
+- 在默认设置下,同一地址段在 5 分钟内共享 70 次登录密码失败、70 次双因素验证码错误以及 200 次双因素设置步骤失败的额度:分别为 `LOGIN_MAX`、`TWO_FACTOR_TEMP_MAX` 和 `TWO_FACTOR_SETUP_MAX` 的十倍。登录成功的请求不计入。
+- 当某个地址段已满时,该段之后的请求将返回 HTTP `429`,并带有 `Retry-After` 头,直到时间窗口结束。这类请求不会计入封禁。每个服务器会针对每个地址段和时间窗口记录一条警告,内容包括该地址段和对应限制的名称。
+- 登录尝试在其密码经过校验后才会计入次数。如果同一地址段内有超过上限数量的用户同时登录,部分用户会被要求稍后重试。以这种方式被拒绝不计为登录失败。
+- IPv4 地址没有范围限制,即使它们以 `::ffff:0:0/96`、`64:ff9b::/96` 或 `64:ff9b:1::/48` 的形式到达也是如此。如果您的网络使用自定义前缀将 IPv4 转换为 IPv6,请设置 `ipv6Range: false`;否则,所有这些访问者将共享同一个范围。
+- Passkey、OAuth、OpenID 和 SAML 登录没有范围限制。
+- 在反向代理后面运行时,请设置 [`TRUST_PROXY`](/docs/configuration/dotenv#trust-proxy),以便 LibreChat 能够获取用户的真实地址。
+- 一个未知的键,或取值超出允许范围,都会使 `librechat.yaml` 无效,服务器也将无法启动。
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range:
+    prefix: 56
+    signInFactor: 10
+    accountFactor: 0
+```
+
+要关闭它:
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range: false
+```
+
+**twoFactorManagement 子键：**
+
+<OptionTable
+  options={[
+    [
+      'requestsPerFiveMinutes',
+      'Integer',
+      '在固定的五分钟窗口内，每个租户和每个账户允许的经身份验证的 2FA 管理请求数上限。最小值为 3。默认值：7。',
+      '7',
+    ],
+  ]}
+/>
+
+- 始终生效,即使未显式设置。统计启用、验证、确认、禁用以及备份码重新生成操作中的**成功和失败**请求。
+- 最小值 `3` 允许完成启用、验证和确认设置的流程;`0` 并不会禁用限制器。所有操作和登录会话共享同一配额。
+- 当预算耗尽时,会在进行因子验证或状态变更之前返回 HTTP `429`、`Retry-After` 以及代码 `TWO_FACTOR_RATE_LIMITED`。
+- 仅从部署级别的 `librechat.yaml` 读取;角色、组和用户级别的覆盖设置不生效。
+- 启用 Redis 后,各副本共享账户预算;否则每个进程使用各自的内存桶。多进程部署请使用共享 Redis。
+- 独立的临时令牌双因素认证**登录**限制器保持不变。参见[双因素认证](/docs/configuration/authentication#two-factor-authentication)。
+
+```yaml filename="rateLimits / twoFactorManagement"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+```
+
+**fileUploads 子键：**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', '每个 IP 地址在时间窗口内允许的最大上传次数。默认值:100。', '100'],
+    ['ipWindowInMinutes', 'Number', 'IP 上传限制的时间窗口长度（分钟）。默认值：15。', '15'],
+    ['userMax', 'Number', '每个用户在每个时间窗口内允许的最大上传次数。默认值:50。', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '用于单用户上传限制的时间窗口长度（单位：分钟）。默认值：15。',
+      '15',
+    ],
+  ]}
+/>
+
+**conversationsImport 子键：**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', '每个 IP 地址在每个时间窗口内允许的最大对话导入次数。默认值:100。', '100'],
+    ['ipWindowInMinutes', 'Number', 'IP 导入限制的时间窗口长度（单位：分钟）。默认值：15。', '15'],
+    ['userMax', 'Number', '每个用户在每个时间窗口内允许的最大对话导入数量。默认值:50。', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '每用户导入限制的时间窗口长度(分钟)。默认值:15。',
+      '15',
+    ],
+  ]}
+/>
+
+**agentEvents 子键：**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      '每个 Remote Agents API 密钥主体在每个时间窗口内允许的最大已认证 Agent 事件准入数。正整数。默认值:40。',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '以经过身份验证的 Agent 事件准入的时间窗口长度（以分钟为单位）。正数。默认值：1。',
+      '1',
+    ],
+  ]}
+/>
+
+- 与常规消息执行限制分开。持久化工作进程会在投递时使用常规的 message-user 桶,从而避免在准入时重复计费。
+- `AGENT_EVENT_USER_MAX` 和 `AGENT_EVENT_USER_WINDOW` 在省略时仍作为回退值使用;显式设置的 YAML 值优先。
+
+**tts 子键：**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', '每个 IP 地址在每个时间窗口内允许的最大文本转语音请求数。默认值:100。', '100'],
+    ['ipWindowInMinutes', 'Number', 'IP TTS 限制的时间窗口长度（以分钟为单位）。默认值：1。', '1'],
+    ['userMax', 'Number', '每个用户在每个时间窗口内允许的最大文本转语音请求数。默认值:50。', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '每用户 TTS 限制的时间窗口长度(以分钟为单位)。默认值:1。',
+      '1',
+    ],
+  ]}
+/>
+
+**stt 子键：**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', '每个 IP 地址在每个时间窗口内允许的最大语音转文字请求数。默认值:100。', '100'],
+    ['ipWindowInMinutes', 'Number', 'IP STT 限制的时间窗口长度（分钟）。默认值：1。', '1'],
+    ['userMax', 'Number', '每个用户在每个时间窗口内允许的最大语音转文字请求数。默认值:50。', '50'],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '用于每用户语音转文字（STT）限制的时间窗口长度（以分钟为单位）。默认值：1。',
+      '1',
+    ],
+  ]}
+/>
+
+**mcpApps 子键：**
+
+<OptionTable
+  options={[
+    [
+      'resourcesPerMinute',
+      'Integer',
+      '每用户每分钟允许的 MCP App 资源请求次数。正整数。默认值:120。',
+      '120',
+    ],
+    [
+      'toolCallsPerMinute',
+      'Integer',
+      '每位用户每分钟允许的 MCP 应用工具调用次数。正整数。默认值:60。',
+      '60',
+    ],
+  ]}
+/>
+
+**emailChange 子键：**
+
+<OptionTable
+  options={[
+    ['userMax', 'Number', '每个用户在时间窗口内允许的邮箱修改请求次数。回退至 EMAIL_CHANGE_USER_MAX。默认值:3。', '3'],
+    ['userWindowInMinutes', 'Number', '每个用户限制的时间窗口长度（分钟）。未设置时回退到 EMAIL_CHANGE_USER_WINDOW。默认值：2。', '2'],
+  ]}
+/>
+
+将值设为 `0` 或更小会拒绝所有请求并返回 HTTP `429`;这并不会取消该限制。若要使用默认值,请不要填写此键。若要关闭邮箱修改功能,请设置 `emailChange.enabled: false`。
+
+**emailChangeConfirm 子键：**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', '验证链接每个 IP 地址在每个时间窗口内允许打开的次数。默认值:20。', '20'],
+    ['ipWindowInMinutes', 'Number', '用于 IP 限制的时间窗口长度（分钟）。默认值：2。', '2'],
+    [
+      'userMax',
+      'Number',
+      '每个 IP 和账户在每个时间窗口内允许打开的验证链接次数。依次回退到 EMAIL_CHANGE_CONFIRM_USER_MAX、VERIFY_EMAIL_MAX。默认值：2。',
+      '2',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '每账户限制的时间窗口长度（以分钟为单位）。若未设置，则依次回退至 EMAIL_CHANGE_CONFIRM_USER_WINDOW，再回退至 VERIFY_EMAIL_WINDOW。默认值：2。',
+      '2',
+    ],
+  ]}
+/>
+
+确认端点无需身份验证,因此同时受到来源 IP 和指定账户的限制。与 `emailChange` 相同,若 `ipMax` 或 `userMax` 的值为 `0` 或更小,则会以 HTTP `429` 拒绝每一个验证链接的打开请求,而不是取消该限制;每个配置块仅作用于其对应的路由。参见 [邮箱地址变更](/docs/configuration/authentication/email#email-address-change)。
+
+**agentRuns 子键:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      '每个窗口内单个用户可在所有 API 密钥中启动的 Agents API 运行次数上限。正整数。未设置时回退至 AGENT_RUN_USER_MAX。默认值:40。',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'userMax 的时间窗口长度（分钟）。正数（允许小数）。未设置时回退至 AGENT_RUN_USER_WINDOW。默认值：1。',
+      '1',
+    ],
+    [
+      'keyMax',
+      'Integer',
+      '每个时间窗口内单个 API 密钥可启动的 Agents API 运行次数上限。正整数。未设置时回退到 AGENT_RUN_KEY_MAX。默认值:40。',
+      '40',
+    ],
+    [
+      'keyWindowInMinutes',
+      'Number',
+      '用于 keyMax 的时间窗口长度（分钟）。正数（允许小数）。未设置时回退到 AGENT_RUN_KEY_WINDOW。默认值：1。',
+      '1',
+    ],
+    [
+      'concurrentMax',
+      'Integer',
+      '用户在跨副本场景下可同时进行的 Agents API 运行任务的最大数量。正整数。若未设置则回退到 AGENT_RUN_CONCURRENT_MAX。默认值:10。',
+      '10',
+    ],
+    [
+      'concurrentLeaseInSeconds',
+      'Integer',
+      '在没有续期的情况下，进行中的并发槽位保持预留的秒数，用于限制崩溃副本的占用时长。最小值为 30。未设置时回退到 AGENT_RUN_CONCURRENT_LEASE。默认值：300。',
+      '300',
+    ],
+  ]}
+/>
+
+适用于 `/api/agents/v1/chat/completions` 和 `/api/agents/v1/responses`。
+
+**promptResolve 子键:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      '每个用户在时间窗口内的提示词分组解析请求最大次数。正整数。若未设置则回退到 PROMPT_RESOLVE_USER_MAX。默认值:60。',
+      '60',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      '用于 userMax 的时间窗口长度（分钟）。正数（允许小数）。若未设置，则回退到 PROMPT_RESOLVE_USER_WINDOW。默认值：1。',
+      '1',
+    ],
+  ]}
+/>
+
+适用于 `GET /prompts/groups/:groupId/resolve`。
+
+**示例：**
+
+```yaml filename="rateLimits"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+  agentEvents:
+    userMax: 40
+    userWindowInMinutes: 1
+  agentRuns:
+    userMax: 40
+    userWindowInMinutes: 1
+    keyMax: 40
+    keyWindowInMinutes: 1
+    concurrentMax: 10
+    concurrentLeaseInSeconds: 300
+  promptResolve:
+    userMax: 60
+    userWindowInMinutes: 1
+  fileUploads:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  conversationsImport:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  stt:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  tts:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  mcpApps:
+    resourcesPerMinute: 120
+    toolCallsPerMinute: 60
+  emailChange:
+    userMax: 3
+    userWindowInMinutes: 2
+  emailChangeConfirm:
+    ipMax: 20
+    ipWindowInMinutes: 2
+    userMax: 2
+    userWindowInMinutes: 2
+```
+
+## registration
+
+控制社交登录的显示顺序、允许注册的域名、登录回调超时时间、OpenID 发现重试次数、SAML 状态上限以及首位管理员引导租约。此项为可选配置;省略的键将使用内置默认值。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    ['registration', 'Object', '注册、社交登录、OpenID 发现、SAML 状态以及首个管理员引导设置。默认值:见下方内置默认值。', ''],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'socialLogins',
+      'Array of Strings',
+      '社交登录提供商及其在登录页面上的显示顺序。默认顺序:v0.9.0 中为 google、facebook、openid、github、discord、saml;v0.9.0 之后的版本还包括 apple。',
+      '',
+    ],
+    [
+      'allowedDomains',
+      'Array of Strings',
+      '允许注册和登录的电子邮件域名。默认值:未设置(允许任何域名)。',
+      '',
+    ],
+    [
+      'oauthStateTtlMs',
+      'Integer',
+      '启动后社交登录从开始到回调完成所允许的最长毫秒数（60000 至 3600000）。仅限启动时的 YAML 配置。默认值：600000。',
+      '600000',
+    ],
+    [
+      'openidDiscovery',
+      'Object',
+      'OpenID 发现重试:startupAttempts(0 至 100,默认值 1)和 retryDelayMs(100 至 3600000,默认值 5000)。仅限启动时的 YAML 配置。',
+      '',
+    ],
+    [
+      'samlPendingRequests',
+      'Integer',
+      'Redis 禁用时每个进程保留的待处理 SAML 登录数（1 至 100000）。仅限启动时的 YAML 配置。默认值：10000。',
+      '10000',
+    ],
+    [
+      'bootstrap',
+      'Object',
+      '数据库首位管理员初始化时的租约等待上限:waitMs(1000 至 60000,默认 12000)与 indexBuildWaitMs(1000 至 30000,默认 8000)。仅限 YAML。',
+      '',
+    ],
+  ]}
+/>
+
+- `openidDiscovery` 在设置后会覆盖 `OPENID_DISCOVERY_RETRY_ATTEMPTS` 和 `OPENID_DISCOVERY_RETRY_DELAY_MS`。
+- 在启用 Redis 后,待处理的 SAML(Security Assertion Markup Language,安全断言标记语言)登录会在各个副本之间共享,而不再局限于每个进程内部。
+- `bootstrap` 适用于并发的首次本地或 LDAP 注册。这些注册会获取一个共享的数据库租约，以确保只有一个账户会被授予管理员角色。
+- `oauthStateTtlMs`、`openidDiscovery`、`samlPendingRequests` 和 `bootstrap` 仅从 `librechat.yaml` 读取;配置覆盖无法更改这些项。
+- 参见 [socialLogins](/docs/configuration/librechat_yaml/object_structure/registration#sociallogins)、[allowedDomains](/docs/configuration/librechat_yaml/object_structure/registration#alloweddomains) 以及 [Registration Object Structure](/docs/configuration/librechat_yaml/object_structure/registration)(包括 `entraGroupIds`)。
+
+## nameChange
+
+控制用户是否可以在 **设置 > 账户** 中编辑其显示名称。默认在所有登录提供商中均为启用状态(`true`)。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'nameChange',
+      'Object',
+      '控制用户是否可以在“设置 > 账户”中编辑其显示名称。默认值:启用(true)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      '允许用户使用任意登录提供商编辑其显示名称。设置为 false 可关闭编辑功能。默认值：true。',
+      'true',
+    ],
+  ]}
+/>
+
+已保存的显示名称在之后的登录中会被保留，即使之后禁用了编辑功能也不会丢失。未被编辑过的名称会继续从 OpenID、LDAP 和 SAML 同步，而社交登录提供方则保留现有名称。
+
+```yaml filename="nameChange"
+nameChange:
+  enabled: false
+```
+
+## emailChange
+
+控制本地账户用户能否在 **设置 > 账户** 中更改其已注册的电子邮件地址，以及验证链接的有效时长。配置了邮件发送功能时，默认启用（`true`）。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'emailChange',
+      'Object',
+      '控制本地账户的电子邮件地址更改以及验证链接的有效期。默认值:启用(true),900 秒。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      '允许更改电子邮件地址。依次回退到 ALLOW_EMAIL_CHANGE,最后为 true。默认值:true。',
+      'true',
+    ],
+    [
+      'tokenTTLSeconds',
+      'Integer',
+      '验证链接的有效期（以秒为单位，范围 60 到 86400）。默认值：900。',
+      '900',
+    ],
+  ]}
+/>
+
+`emailChange.enabled` 的优先级高于 `ALLOW_EMAIL_CHANGE`。必须配置邮件发送功能，该选项才会显示。请参阅 [邮箱地址更改](/docs/configuration/authentication/email#email-address-change)。
+
+```yaml filename="emailChange"
+emailChange:
+  enabled: true
+  tokenTTLSeconds: 900
+```
+
+## backgroundSignIn
+
+允许 OpenID 用户存储单独的登录凭据,以便无人值守的运行任务能够发送其自身的访问令牌。默认关闭(`enabled: false`),且仅从基础 `librechat.yaml` 中读取。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'backgroundSignIn',
+      'Object',
+      '允许 OpenID 用户为在其离线期间运行的任务存储单独的登录凭据。默认值:未设置(enabled: false)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      '开启后存储的后台登录。对于没有后台登录的 OpenID 用户,列出的运行将被拒绝,除非 require 为 whenNeeded。默认值:false。',
+      'false',
+    ],
+    [
+      'maxAgeDays',
+      'Integer',
+      '距离用户必须重新登录的天数，与使用情况无关（1 至 365）。默认值：30。',
+      '30',
+    ],
+    [
+      'idleDays',
+      'Integer',
+      '距离用户必须重新登录前的无活动天数(1 至 365)。默认值:14。',
+      '14',
+    ],
+    [
+      'runs',
+      'Array',
+      '运行类型中使用已保存登录信息的有:channels、automations 和 apiKeys。默认值:channels 和 automations。',
+      '["channels", "automations"]',
+    ],
+    [
+      'require',
+      'String',
+      '始终会在没有已保存登录信息的情况下拒绝这些运行。whenNeeded 仅当某个 MCP 服务器或其中的请求头需要用户令牌时才会拒绝该运行。默认值:always。',
+      'always',
+    ],
+    [
+      'requireEmailMatch',
+      'Boolean',
+      '需要聊天平台发送者已确认的邮箱与已关联账户的邮箱一致，才能继续沿用已存储的登录状态。默认值：false。',
+      'false',
+    ],
+  ]}
+/>
+
+- 仅在每个服务器都运行支持该设置的版本后,再设置 `require: whenNeeded`。旧版本服务器会忽略该设置,从而拒绝这些运行,并关闭所有者未登录的计划任务。
+- 保持 `idleDays` 大于两次运行之间的间隔;按月运行的计划需要大于 `31`。
+- 将 `apiKeys` 添加到 `runs` 中后,所有未保存后台登录信息的 OpenID 用户的 Agents API 密钥都会被停用。
+- 当 `requireEmailMatch: true` 时,Slack 需要机器人权限范围 `users:read` 和 `users:read.email`。Discord 不会发送电子邮件,因此在此选项开启时,Discord 的运行不会携带已存储的登录信息。
+- 限制可以创建频道的用户。在开启 `backgroundSignIn` 之前,请先更新频道网关。参见[后台登录](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in)。
+
+```yaml filename="backgroundSignIn"
+backgroundSignIn:
+  enabled: true
+  maxAgeDays: 30
+  idleDays: 14
+  runs: ["channels", "automations"]
+```
+
+## twoFactor
+
+设置双因素认证(2FA)临时凭据的有效时长(以秒为单位),以及通过外部提供商登录时是否要求输入验证码。省略时始终以默认值生效,并且仅从基础 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    ['setupTtlSeconds', 'Integer', '两因素认证设置凭证的有效期（秒）。正整数。默认值：600。', '600'],
+    ['acknowledgementTtlSeconds', 'Integer', '确认凭证的有效期（秒）。正整数。默认值：300。', '300'],
+    ['finalizationTtlSeconds', 'Integer', '完成凭证的有效期(以秒为单位)。正整数。默认值:300。', '300'],
+    ['loginChallengeTtlSeconds', 'Integer', '登录挑战凭证的有效期（秒）。正整数。默认值：300。', '300'],
+    ['externalSignIn', 'Boolean', '在 v0.9.0 之后的版本中,开启双因素认证(2FA)的账户在通过 Google、OpenID、SAML 或其他外部身份提供方登录后,需要输入验证码。设置为 false 时,第二步验证交由身份提供方处理。默认值:true。', 'true'],
+  ]}
+/>
+
+```yaml filename="twoFactor"
+twoFactor:
+  setupTtlSeconds: 600
+  acknowledgementTtlSeconds: 300
+  finalizationTtlSeconds: 300
+  loginChallengeTtlSeconds: 300
+  externalSignIn: true
+```
+
+## audit
+
+控制当审计记录无法写入时，已审计的变更是否失败，以及是否记录工具调用的审批决定。仅从基础 `librechat.yaml` 读取；`toolDecisions` 默认关闭（`false`）。
+
+<OptionTable
+  options={[
+    [
+      'failClosed',
+      'Boolean',
+      '覆盖受审计路由的 AUDIT_LOG_FAIL_CLOSED 设置。省略则保留各路由的默认值。默认值:未设置。',
+      '',
+    ],
+    [
+      'toolDecisions',
+      'Boolean',
+      '记录审批、拒绝、编辑或回复等待审批的工具调用的操作者。默认值:false。',
+      'false',
+    ],
+  ]}
+/>
+
+- 工具决策条目记录操作人、工具名称和 ID。它们从不存储参数、结果或书面文本。
+- 如果无法记录工具决策,该决策仍然有效,失败情况会被记录到日志中。若在此处设置 `failClosed: true`,则拒绝该决策,审批保持打开状态。
+- 请参阅 [`AUDIT_LOG_FAIL_CLOSED`](/docs/configuration/dotenv) 了解默认情况下哪些路由会采用失败即关闭(fail closed)策略。
+
+```yaml filename="audit"
+audit:
+  failClosed: true
+  toolDecisions: true
+```
+
+## roleCache
+
+缓存 MongoDB 角色文档(按区域),并可选启用变更流(change-stream)失效机制。默认关闭(`enabled: false`),且仅在启动时从基础 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', '开启区域角色缓存。默认值:false。', 'false'],
+    [
+      'changeStreamsEnabled',
+      'Boolean',
+      '监听 roles 集合的变更流以使缓存条目失效。默认值:true。',
+      'true',
+    ],
+    ['ttlMs', 'Integer', '缓存条目的存活时间(毫秒,范围 1000 至 300000)。默认值:60000。', '60000'],
+    ['retryDelayMs', 'Integer', '在失败的变更流监听器重新连接之前的毫秒数(100 到 60000)。默认值:1000。', '1000'],
+    ['maxAwaitTimeMs', 'Integer', '一次 change-stream 读取等待事件的最长毫秒数（100 到 5000）。默认值：1000。', '1000'],
+  ]}
+/>
+
+- 在启动监听器之前，请为 `roles` 集合启用变更流（change streams）。冷角色读取和监听器使用主数据库，即使事件被遗漏，条目也会过期。
+- 将 `changeStreamsEnabled: false` 设置为仅在分阶段发布或数据源中断期间保留基于时间的缓存。
+- **跨副本启用:** 先升级所有副本,然后使用相同的设置同时重启所有副本。设置不一致会导致使用不同的缓存键。
+- **禁用（再次）：** 停止所有副本，清空各后端 Redis 存储中的 `ROLES` 命名空间，然后使用 `roleCache.enabled: false` 重新启动。
+
+```yaml filename="roleCache"
+roleCache:
+  enabled: true
+  changeStreamsEnabled: true
+  ttlMs: 60000
+  retryDelayMs: 1000
+  maxAwaitTimeMs: 1000
+```
+
+## agentPlugins
+
+自 v0.9.0 起,可配置对通过 `DEPLOYMENT_PLUGINS_DIR` 安装的 [Agent 插件](/docs/configuration/agent_plugins) 的符号链接限制和失败保护规则。插件加载时即以默认值生效,并且仅在启动时从基础 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    [
+      'maxLinkedFiles',
+      'Integer',
+      '通过符号链接在插件包内可读取的最大文件和文件夹数量（0 至 1000000）。默认值：10000。',
+      '10000',
+    ],
+    [
+      'onGuardFailure',
+      'String',
+      '当插件的 PreToolUse 或 UserPromptSubmit 守卫崩溃、未返回可用结果或超时时的处理方式:询问(ask)、拒绝(deny)或允许(allow)。默认值:ask。',
+      'ask',
+    ],
+    [
+      'requireGuards',
+      'Boolean',
+      '当为 true 时,如果已声明的插件守卫不会运行,则拒绝启动;同时,当插件、钩子、onGuardFailure 或 hookTimeoutMs 在不同进程之间存在差异时,拒绝运行 Agent Host。默认值:false。',
+      'false',
+    ],
+    [
+      'hookTimeoutMs',
+      'Integer',
+      '每个来自可移植 Agent Plugins 1.1.0 hooks.json 文件的钩子的最大运行时间(毫秒,范围 100 至 600000)。默认值:60000。',
+      '60000',
+    ],
+  ]}
+/>
+
+- **符号链接:** 超出 `maxLinkedFiles` 的任何符号链接都会被跳过并发出警告。`agentPlugins` 下的未知键会导致验证失败。
+- **护栏失败（`onGuardFailure`）：** `ask` 会在工具运行前询问用户，或为消息提供**重试**和**仍然发送**（对于已保存的编辑则为**仍然保存**）选项。在无法询问用户的情况下（没有工具审批，或 API、Slack、定时任务、事件及 A2A 运行），该调用或消息将被拒绝。
+- **插件需求与 Shell 失败：** 插件处理程序可以要求更严格的规则，即 `"onFailure": "ask"` 或 `"deny"`，但不能要求更宽松的规则。无法启动 Shell 的守卫在任何设置下都会被拒绝。
+- **必需防护 (`requireGuards`):** 当设置为 `true` 时,如果插件声明的防护未能运行(例如 `DEPLOYMENT_PLUGIN_HOOKS` 已关闭、hooks 文件存在错误,或 matcher 指定了 LibreChat 不具备的工具),LibreChat 将不会启动。
+
+  启动错误会列出每个受影响的文件，以及其中缺失的守卫数量，而之前的日志行会给出原因。
+- **独立的 Agent Host（`requireGuards`）：** 每次运行交接时，[Agent Host](/docs/configuration/agent_host) 会将其插件、钩子、`agentPlugins.onGuardFailure` 和 `agentPlugins.hookTimeoutMs` 与 Web 进程进行比对（钩子背后的程序不参与比对）。
+
+  当 `requireGuards` 为 `false` 时,仅记录差异(每个配置每十分钟最多记录一次)。当任一进程中的 `requireGuards` 为 `true` 时,不匹配的运行将不会启动:直接 API 调用会收到 HTTP `503`,聊天消息会短暂重试,而定时、事件、排队和后台运行则会在 `startWithinMinutes` 内重试。
+- **便携式钩子 (`hookTimeoutMs`):** 当 `DEPLOYMENT_PLUGIN_HOOKS=true` 时(默认关闭),LibreChat 会运行 Agent Plugins `1.1.0` 软件包中的根目录 `hooks.json`,每个钩子的超时时间上限为 `hookTimeoutMs`(默认 60 秒),每次运行最多执行八轮 `Stop`。在启用钩子之前更新已安装的 `1.1.0` 软件包时,请先审查这些软件包。
+- 请参阅 [命令钩子](/docs/configuration/agent_plugins#command-hooks),了解可移植的 `hooks.json` 事件、`UserPromptSubmit` 检查、哪些内容会被视为守卫应答,以及升级详情。
+
+```yaml filename="agentPlugins"
+agentPlugins:
+  maxLinkedFiles: 10000
+  onGuardFailure: ask
+  requireGuards: false
+  hookTimeoutMs: 60000
+```
+
+## passkeys
+
+限制每个用户账户可注册的 WebAuthn(基于浏览器的无密码)通行密钥数量。此项为可选配置;通行密钥登录本身通过 `.env` 中的 `ALLOW_PASSKEY_LOGIN` 启用。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    ['passkeys', 'Object', 'WebAuthn 通行密钥注册次数上限。默认值:每位用户 20 个。', ''],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'perUserMax',
+      'Integer',
+      '每个账户可注册的最大通行密钥数量（1 至 100）。未设置时依次回退到 MAX_PASSKEYS_PER_USER，再到 20。默认值：20。',
+      '20',
+    ],
+  ]}
+/>
+
+查看 [Passkeys](/docs/configuration/authentication/passkeys)。
+
+```yaml filename="passkeys"
+passkeys:
+  perUserMax: 20
+```
+
+## memory
+
+启用并限制每个用户的对话记忆以及自动记忆提取。省略时默认关闭;添加 `memory` 配置块即会开启记忆功能,除非设置 `disabled: true`。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'memory',
+      'Object',
+      '配置对话记忆与个性化功能。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    ['disabled', 'Boolean', '设置为 true 时禁用记忆功能。默认值:未设置(存在 memory 配置块时生效)。', ''],
+    ['validKeys', 'Array of Strings', '可存储的记忆键允许列表。默认值:未设置(允许任何键)。', ''],
+    [
+      'tokenLimit',
+      'Number',
+      '用于记忆存储与处理的最大 token 数。默认值:未设置。',
+      '',
+    ],
+    [
+      'charLimit',
+      'Number',
+      '用于记忆存储的最大字符数。默认值:10000。',
+      '10000',
+    ],
+    [
+      'maxInputTokens',
+      'Integer',
+      '限制发送给自动记忆代理（memory agent）进行提取前的最近对话令牌数。正整数。默认值：12000。',
+      '12000',
+    ],
+    ['personalize', 'Boolean', '启用或禁用用户个性化控制。默认值:true。', 'true'],
+    [
+      'messageWindowSize',
+      'Number',
+      '包含在记忆上下文中的最近消息数量。默认值:5。',
+      '5',
+    ],
+    [
+      'agent',
+      'Object | Union',
+      '可选的自动记忆代理配置。将 agent.enabled 设置为 true 以运行该代理。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+See [Memory Object Structure](/docs/configuration/librechat_yaml/object_structure/memory)。
+
+## summarization
+
+默认情况下,自动摘要和手动压缩均处于开启状态。将 `enabled: false` 设置为关闭这两项功能。之后,您可以单独启用基于位置的上下文修剪。此配置块替代了旧版的按端点配置字段 `summarize` 和 `summaryModel`。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'summarization',
+      'Object',
+      '控制对话摘要(默认开启)和基于位置的上下文修剪(默认关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', '启用或禁用摘要和手动上下文压缩。默认值:true。', 'true'],
+    [
+      'provider',
+      'String',
+      '用于摘要调用的 LLM 提供商。默认值:智能体自身的提供商。',
+      '',
+    ],
+    ['model', 'String', '用于摘要调用的模型。默认值:智能体自身的模型。', ''],
+    ['parameters', 'Object', 'Summarization 请求的额外 LLM 参数。默认值：未设置。', ''],
+    ['prompt', 'String', '用于初始摘要的自定义提示词。默认值:内置提示词。', ''],
+    ['updatePrompt', 'String', '用于在已有先前摘要时重新压缩的自定义提示词。默认值:内置提示词。', ''],
+    [
+      'trigger',
+      'Object',
+      '在修剪后可选的检查中,会从请求里移除消息。可使用 token_ratio、remaining_tokens 或 messages_to_refine。',
+      '',
+    ],
+    [
+      'maxSummaryTokens',
+      'Number',
+      '用于摘要模型响应的最大输出令牌数。正数。默认值:未设置。',
+      '',
+    ],
+    [
+      'reserveRatio',
+      'Number',
+      '用于剪枝时预留的输入预算比例。默认值:0.05。设为 0 或 1 时均不预留任何预算。',
+      '0.05',
+    ],
+    [
+      'contextPruning',
+      'Object',
+      '在摘要功能关闭时,按位置修剪或清除较早的工具结果。默认值:未设置。',
+      '',
+    ],
+    [
+      'retainRecent',
+      'Object',
+      '保留最近的完整对话轮次和/或生成摘要之外的令牌数。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+请参阅 [Summarization Object Structure](/docs/configuration/librechat_yaml/object_structure/summarization) 了解完整选项,包括 `compaction`。
+
+## actions
+
+控制 Agent OpenAPI 操作的出站域名、私有地址豁免以及响应大小上限。此项为可选配置;默认情况下,允许所有公共域名,并阻止私有地址。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    ['actions', 'Object', 'Agent 操作的出站域名、私有地址及响应大小规则。默认值:采用下述内置限制。', ''],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'Actions 的域名白名单。设置后,每个目标地址都必须匹配列表中的某个域名。默认值:未设置(允许所有公共域名)。',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      '私有 host:port SSRF 豁免列表。这是允许私有服务的唯一方式，无论是否配合 allowedDomains 使用。仅支持 YAML 配置。默认值：未设置。',
+      '',
+    ],
+    [
+      'maxResponseBytes',
+      'Integer',
+      '接受的最大解码动作响应大小（以字节为单位，最大值 67108864，即 64 MiB）。默认值：8388608（8 MiB）。',
+      '8388608',
+    ],
+  ]}
+/>
+
+`allowedAddresses` 仅从 `librechat.yaml` 中读取。请参阅 [allowedDomains](/docs/configuration/librechat_yaml/object_structure/actions#alloweddomains)、[allowedAddresses](/docs/configuration/librechat_yaml/object_structure/actions#allowedaddresses) 以及 [Actions Object Structure](/docs/configuration/librechat_yaml/object_structure/actions)。
+
+## interface
+
+控制 LibreChat 中显示哪些界面功能、控件以及预设的角色权限。此项为可选配置;省略的子键将保留下方的内置默认值。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'interface',
+      'Object',
+      '自定义 UI 功能的可见性、默认值以及预置角色权限。默认值:见下方内置默认设置。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'privacyPolicy',
+      'Object',
+      '隐私政策链接的设置。默认值:未设置。',
+      '',
+    ],
+    [
+      'termsOfService',
+      'Object',
+      '服务条款链接与弹窗确认的设置。默认值:未设置。',
+      '',
+    ],
+    [
+      'modelSelect',
+      'Boolean',
+      '显示或隐藏模型选择器。默认值:true(当设置了 modelSpecs.list 且未设置 addedEndpoints 时为 false)。',
+      'true',
+    ],
+    [
+      'parameters',
+      'Boolean',
+      '显示或隐藏对话参数设置。默认值:true(当设置了 modelSpecs.list 时为 false)。',
+      'true',
+    ],
+    [
+      'presets',
+      'Boolean',
+      '启用或禁用预设菜单。默认值:true(当设置了 modelSpecs.list 时为 false)。',
+      'true',
+    ],
+    [
+      'prompts',
+      'Boolean or Object',
+      '启用提示词功能或设置提示词角色权限。默认值：USER 的使用和创建权限为 true，共享权限为 false；ADMIN 的所有权限均为 true。',
+      '',
+    ],
+    [
+      'bookmarks',
+      'Boolean',
+      '为所有用户启用或禁用书签功能。默认值:true。',
+      'true',
+    ],
+    [
+      'memories',
+      'Boolean',
+      '启用或禁用所有用户的记忆界面。默认值:true(当 memory.disabled 为 true 时为 false)。',
+      'true',
+    ],
+    [
+      'multiConvo',
+      'Boolean',
+      '启用或禁用并排多响应流式传输。默认值:true。',
+      'true',
+    ],
+    [
+      'agents',
+      'Boolean or Object',
+      '启用智能体功能或设置智能体角色权限。默认值:USER 的使用和创建权限为 true,共享权限为 false;ADMIN 的所有权限均为 true。',
+      '',
+    ],
+    ['temporaryChat', 'Boolean', '启用或禁用临时聊天。默认值:true。', 'true'],
+    [
+      'temporaryChatRetention',
+      'Number',
+      '临时聊天的保留时长（小时，范围 1 到 8760）。默认值：720（30 天）。',
+      '720',
+    ],
+    [
+      'autoSubmitFromUrl',
+      'Boolean',
+      '控制 /c/new?prompt=...&submit=true 是否自动提交。为 false 时,仅预填提示词。默认值:false。',
+      'false',
+    ],
+    [
+      'mcpServers',
+      'Object',
+      'MCP server UI 选择、刷新间隔以及预设角色权限。默认值:USER 的 use 为 true,create 和 sharing 为 false;ADMIN 全部为 true。',
+      '',
+    ],
+    [
+      'customWelcome',
+      'String or Object',
+      '自定义聊天欢迎消息，可设置为单个字符串或按语言设置。默认值：未设置。',
+      '',
+    ],
+    [
+      'runCode',
+      'Boolean',
+      '启用或禁用 Markdown 代码块的运行代码按钮。默认值:true。',
+      'true',
+    ],
+    ['webSearch', 'Boolean', '在输入框工具面板中启用或禁用网络搜索。默认值:true。', 'true'],
+    [
+      'fileSearch',
+      'Boolean',
+      '在输入框工具面板中启用或禁用文件搜索。默认值：true。',
+      'true',
+    ],
+    ['fileCitations', 'Boolean', '全局启用或禁用文件引用。默认值:true。', 'true'],
+    [
+      'feedback',
+      'Boolean',
+      '显示或隐藏回复上的点赞和点踩反馈按钮。默认值：true。',
+      'true',
+    ],
+    [
+      'peoplePicker',
+      'Object',
+      '主体类型在人员选择器中显示。默认值:USER 用户,groups 和 roles 为 false;ADMIN 全部为 true。',
+      '',
+    ],
+    [
+      'marketplace',
+      'Object',
+      'Seeds Marketplace 角色权限(使用、发布)和客户端重试延迟。默认值:USER 的 use 和 publish 为 false;ADMIN 两者均为 true。',
+      '',
+    ],
+  ]}
+/>
+
+参见 [Interface 对象结构](/docs/configuration/librechat_yaml/object_structure/interface) 了解完整的子键列表,包括 `theme`、`logo`、`playground`、`projects`、`skills`、`artifacts`、`insights` 和 `usageStats`。
+
+## modelSpecs
+
+定义用于模型选择器的精选模型预设。省略时默认关闭;添加 specs 可能会隐藏自由格式的模型选择,除非 `interface` 启用该功能。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'modelSpecs',
+      'Object',
+      '为模型选择器提供精选的模型规格和预设。默认:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'enforce',
+      'Boolean',
+      '严格使用模型规格(Model Specs)覆盖其他端点和界面设置。默认值:false。',
+      'false',
+    ],
+    [
+      'prioritize',
+      'Boolean',
+      '优先使用模型规格(Model Specs)而非默认端点配置(当两者同时适用时)。默认值:true。',
+      'true',
+    ],
+    [
+      'list',
+      'Array of Objects',
+      '单个模型规格条目，包含预设、标签和工具选项。默认值：空数组。',
+      '',
+    ],
+  ]}
+/>
+
+请参阅 [Model Specs 对象结构](/docs/configuration/librechat_yaml/object_structure/model_specs) 了解完整选项,包括 `addedEndpoints`。
+
+## endpoints
+
+配置内置 AI 提供商、自定义 OpenAI 兼容端点、共享端点默认值以及私有地址豁免。此项为可选配置;内置提供商也可通过其环境变量自动启用。
+
+**密钥：**
+
+<OptionTable
+  options={[['endpoints', 'Object', '为特定提供商、自定义及共享 AI endpoint 的设置。默认值:未设置。', '']]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'custom',
+      'Array of Objects',
+      '自定义 OpenAI 兼容端点配置。默认值:未设置。',
+      '',
+    ],
+    ['openAI', 'Object', 'OpenAI endpoint 配置。默认值:未设置。', ''],
+    ['google', 'Object', 'Google 端点配置。默认值:未设置。', ''],
+    ['anthropic', 'Object', 'Anthropic endpoint 配置。默认值：未设置。', ''],
+    ['bedrock', 'Object', 'AWS Bedrock 端点配置。默认值:未设置。', ''],
+    ['azureOpenAI', 'Object', 'Azure OpenAI 端点配置。默认值:未设置。', ''],
+    ['assistants', 'Object', '已退役的 endpoint 密钥。在配置加载时会被剔除并忽略。默认值:未设置。', ''],
+    ['azureAssistants', 'Object', '已退役的 endpoint 密钥。在配置加载时会被剔除并忽略。默认值:未设置。', ''],
+    ['agents', 'Object', 'Agents endpoint 配置。默认值：未设置。', ''],
+    [
+      'all',
+      'Object',
+      '跨所有端点通用的共享默认值。忽略 baseURL。默认值:未设置。',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      '允许用户提供的以及管理面板中配置的端点地址所使用的私有 host:port 服务。仅限 YAML 配置。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+- **共享设置（`all`）：** 支持[共享端点设置](/docs/configuration/librechat_yaml/object_structure/shared_endpoint_settings)，包括 `streamRate`、`headers`、`titleModel`、`titleMethod`、`titlePrompt`、`titlePromptTemplate`、`titleEndpoint`、`maxToolResultChars`、`promptCacheKey`、`promptCacheScope` 和 `promptCacheRetention`。
+- **优先级:** `headers` 会与端点级别的值合并,发生键冲突时以端点级别的值为准。提示词缓存按字段逐一解析,端点级别的值优先于 `all`。`all` 会忽略 `baseURL`。
+- **提供商文档:** 请参阅 [OpenAI](/docs/configuration/pre_configured_ai/openai)、[Google](/docs/configuration/pre_configured_ai/google)、[Anthropic](/docs/configuration/pre_configured_ai/anthropic) 和 [AWS Bedrock](/docs/configuration/librechat_yaml/object_structure/aws_bedrock)。
+- **Pull requests (`endpoints.agents.pullRequests`):** 配置对话拉取请求标签（chip）和侧边栏标记。参见 [`pullRequests`](/docs/configuration/librechat_yaml/object_structure/agents#pullrequests)。
+- **Google 代理 (`endpoints.google.baseURL`):** 设置聊天和智能体使用的 [Google](/docs/configuration/pre_configured_ai/google) 代理 URL，并覆盖 `GOOGLE_REVERSE_PROXY`。仅适用于基础 `librechat.yaml`；数据库和管理面板的覆盖设置无法更改该项。
+- **私有地址(`endpoints.allowedAddresses`):** 适用于 `baseURL: 'user_provided'` 以及管理面板中的地址(自定义端点、Azure OpenAI 分组和 `summarization.parameters`),例如自托管的 Ollama。
+- **私有地址规则：** 除非列在 `host:port` 中，这些地址必须是公共地址（对于 Azure Private Link，请列出 `my-resource.openai.azure.com:443`）。`librechat.yaml` 中的每个 `baseURL` 无需添加条目即可正常工作。仅从 `librechat.yaml` 读取，不适用于代码环境。有关条目格式，请参阅 [`mcpSettings.allowedAddresses`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#allowedaddresses)。
+- 另请参阅 [`endpoints.catalogModelsTtlMs`](#admin-catalog-model-cache)。
+
+## mcpSettings
+
+为 Model Context Protocol (MCP) 服务器设置全局安全与行为规则。此项为可选配置;默认情况下,LibreChat 会阻止指向私有网络的目标地址,并保持 MCP 二进制文件传输处于关闭状态。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'mcpSettings',
+      'Object',
+      '为 MCP 服务器配置全局安全、发现和文件传输设置。默认值:使用下方的内置默认值。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'MCP 服务器连接的域名白名单。当服务器将凭据发送到按用户或按请求指定的主机时必须配置。默认值:未设置。',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      '私有 host:port SSRF 豁免列表。这是允许私有服务的唯一方式，无论是否配合 allowedDomains 使用。仅支持 YAML 配置。默认值：未设置。',
+      '',
+    ],
+    [
+      'catalogRecovery',
+      'Object',
+      '界定被动 MCP 发现、OAuth 恢复以及跨副本授权隔离的边界。默认值:内置限制。',
+      '',
+    ],
+    [
+      'fileTransfer',
+      'Object',
+      '默认禁用的选择加入策略,用于将嵌入式 MCP 二进制资源(resource.blob)传输到文件存储和代码环境。',
+      '',
+    ],
+    [
+      'questions',
+      'Object',
+      'Limits questions a server with protocol: auto may ask during a tool call: maxRounds (default 5), and in releases after v0.9.0 maxOpenCalls (5), maxResultBytes (33554432), and maxWaitMs (600000).',
+      '',
+    ],
+    [
+      'programs',
+      'Object',
+      '在 v0.9.0 之后的版本中:运行带命令(type: stdio)的 MCP 服务器的服务地址和令牌文件,该服务位于 LibreChat 容器之外。仅限 YAML。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+- **默认 SSRF 防护:** 默认情况下,LibreChat 会阻止 MCP 服务器连接到内部、本地或私有网络地址(服务器端请求伪造,即 SSRF,防护)。
+- **私有目标:** 内部或本地 MCP 服务器需要在 `allowedAddresses` 中提供精确的 `host:port` 条目(仅限 YAML)。当同时设置了 `allowedDomains` 时,私有目标必须同时匹配域名规则和 `allowedAddresses`;仅有域名规则永远不足以允许访问私有目标。
+- **允许的域名模式:** `allowedDomains` 接受域名、通配符子域名(`*.example.com` 或 `https://*.example.com:8443`)、Docker 主机名以及 IP 地址。
+- 重启 LibreChat 以使 YAML 更改生效。有关 `apps`、`questions`、`programs`、`oauthFailureRetentionMs` 及详细规则,请参阅 [MCP 设置对象结构](/docs/configuration/librechat_yaml/object_structure/mcp_settings)。
+
+**示例：**
+
+```yaml filename="mcpSettings"
+mcpSettings:
+  # Optional domain allowlist:
+  # allowedDomains:
+  #   - "example.com"           # Specific domain
+  #   - "*.example.com"         # Domain and all subdomains
+  #   - "https://*.example.com" # The same, over HTTPS only
+  #   - "http://mcp-server:3000" # Internal service: also needs an allowedAddresses entry
+
+  # Private services MCP servers may reach:
+  allowedAddresses:
+    - 'host.docker.internal:8080' # Permit one private host on one port
+    - '10.0.0.5:8000' # Permit one private IP on one port
+```
+
+## mcpServers
+
+定义可供聊天和智能体使用的 Model Context Protocol (MCP) 工具服务器。省略时默认关闭;在 `librechat.yaml` 中定义的服务器会在启动时初始化,修改后需要重启。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'mcpServers',
+      'Object',
+      '以唯一服务器名称为键的已配置 MCP 工具服务器映射。默认值:未设置(无)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      '<serverName>',
+      'Object',
+      '为每个 MCP 服务器配置一个以唯一服务器名称为键的独立设置。默认值:未设置。',
+      '',
+    ],
+  ]}
+/>
+
+- 支持四种传输方式:`stdio`(仅限 YAML)、`websocket`、`sse` 和 `streamable-http`(别名 `http`)。
+- 如果省略 `type`,`http`/`https` URL 默认为 `sse`,`ws`/`wss` URL 默认为 `websocket`,`command` 默认为 `stdio`。
+- 常用选项包括 `timeout`、`initTimeout`、`serverInstructions` 和 `customUserVars`。有关所有子键、默认值以及 OAuth 设置的详细信息,请参阅 [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_servers)。
+
+**示例：**
+
+```yaml filename="mcpServers"
+mcpServers:
+  everything:
+    # type: sse # type can optionally be omitted
+    url: http://localhost:3001/sse
+    timeout: 30000
+    initTimeout: 10000
+    serverInstructions: true # Use server-provided instructions
+  puppeteer:
+    type: stdio
+    command: npx
+    args:
+      - -y
+      - '@modelcontextprotocol/server-puppeteer'
+    timeout: 30000
+    initTimeout: 10000
+    serverInstructions: 'Do not access any local files or local/internal IP addresses'
+  filesystem:
+    # type: stdio
+    command: npx
+    args:
+      - -y
+      - '@modelcontextprotocol/server-filesystem'
+      - /home/user/LibreChat/
+    iconPath: /home/user/LibreChat/client/public/assets/logo.svg
+  mcp-obsidian:
+    command: npx
+    args:
+      - -y
+      - 'mcp-obsidian'
+      - /path/to/obsidian/vault
+  streamable-http-example:
+    type: streamable-http
+    url: https://example.com/mcp
+    headers:
+      Authorization: 'Bearer ${API_TOKEN}'
+    timeout: 30000
+  per-user-crendentials-example:
+    type: sse
+    url: 'https://some.mcp/sse'
+    headers:
+      X-Custom-Auth-Token: '{{USER_API_KEY}}' # Placeholder for the user-provided API key, defined in `customUserVars` below.
+    customUserVars:
+      USER_API_KEY:
+        title: 'Service API Key'
+        description: "Your personal API key for this service. You can get it <a href='https://example.com/api-keys' target='_blank'>here</a>."
+    serverInstructions: true
+```
+
+## speech
+
+配置服务端文本转语音(TTS)、语音转文本(STT)以及默认语音标签页设置。省略时默认关闭。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'speech',
+      'Object',
+      '服务端文本转语音 (TTS)、语音转文本 (STT) 及语音界面默认设置。默认值：未设置（关闭）。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    [
+      'tts',
+      'Object',
+      'Text-to-Speech 提供商设置(OpenAI、Azure OpenAI、ElevenLabs、LocalAI)。默认:未设置。',
+      '',
+    ],
+    ['stt', 'Object', 'Speech-to-Text 提供商设置(OpenAI、Azure OpenAI)。默认值:未设置。', ''],
+    ['speechTab', 'Object', '语音功能的默认 UI 设置。默认值:未设置。', ''],
+  ]}
+/>
+
+两者 `speech.tts` 和 `speech.stt` 都接受 `allowedAddresses`(仅限 YAML),用于为受信任的私有 `host:port` 设置豁免。语音请求会在连接时强制执行默认的私有地址拦截。参见 [SSRF 防护](/docs/configuration/librechat_yaml/object_structure/speech#ssrf-protection) 和 [Speech 对象结构](/docs/configuration/librechat_yaml/object_structure/speech)。
+
+## turnstile
+
+配置在注册和登录表单上的 Cloudflare Turnstile 机器人防护。省略时默认关闭,且仅从 `librechat.yaml` 中读取。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'turnstile',
+      'Object',
+      'Cloudflare Turnstile 机器人防护,用于注册和登录表单。仅支持 YAML 配置。默认值:未设置(关闭)。',
+      '',
+    ],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[
+    ['siteKey', 'String', '必需的 Cloudflare Turnstile 站点密钥。默认值:未设置。', ''],
+    ['options', 'Object', '可选的 Turnstile 组件选项。默认值:未设置。', ''],
+  ]}
+/>
+
+查看 [Turnstile 对象结构](/docs/configuration/librechat_yaml/object_structure/turnstile)。
+
+## transactions
+
+控制是否将 token 用量交易记录保存到 MongoDB。默认启用(`enabled: true`),并且在 `balance.enabled` 为 `true` 时始终保持启用。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    ['transactions', 'Object', '控制令牌用量交易的数据库存储。默认值:启用(true)。', ''],
+  ]}
+/>
+
+**子键 (Subkeys):**
+
+<OptionTable
+  options={[['enabled', 'Boolean', '将token用量交易记录保存到MongoDB。默认值:true。', 'true']]}
+/>
+
+参见 [Transactions 对象结构](/docs/configuration/librechat_yaml/object_structure/transactions)。
+
+## telemetry
+
+控制错误堆栈深度、浏览器真实用户监控(RUM)以及宿主提供的产品事件追踪。仅从基础 `librechat.yaml` 读取;未知键将导致验证失败。
+
+<OptionTable
+  options={[
+    [
+      'stackTraceLimit',
+      'Integer',
+      'V8 记录的错误堆栈帧数(1 到 1000)。默认值:未设置(保留 Node 进程的默认值,通常为 10,或使用 NODE_OPTIONS --stack-trace-limit)。',
+      '',
+    ],
+    [
+      'rum.enabled',
+      'Boolean',
+      '启用浏览器 RUM。若省略,则由 RUM_ENABLED 决定。默认值:未设置。',
+      '',
+    ],
+    [
+      'rum.sessionReplay.enabled',
+      'Boolean',
+      '启用浏览器 RUM 时开启会话回放。默认值:false。',
+      'false',
+    ],
+    [
+      'productTracking.enabled',
+      'Boolean',
+      '启用由宿主提供的接收器进行产品事件追踪。需要重启服务器并刷新浏览器。默认值:false。',
+      'false',
+    ],
+    [
+      'productTracking.maxPendingDeliveries',
+      'Integer',
+      '服务端未确认投递的事件数量上限（超出前丢弃新事件前可保留的数量，范围 1 至 1000000）。默认值：1000。',
+      '1000',
+    ],
+    [
+      'productTracking.session.shareAcrossTabs',
+      'Boolean',
+      '在同一浏览器配置文件、用户和租户下,跨标签页共享同一个跟踪会话。默认值:true。',
+      'true',
+    ],
+    [
+      'productTracking.session.idleTimeoutMs',
+      'Integer',
+      '在没有用户活动的情况下,会话结束前的毫秒数(60000 至 2147483647)。默认值:1800000。',
+      '1800000',
+    ],
+    [
+      'productTracking.session.activityIntervalMs',
+      'Integer',
+      '毫秒级活动时间戳检查点间隔(1000 至 2147483647)。不收集点击或文本内容。默认值:60000。',
+      '60000',
+    ],
+  ]}
+/>
+
+如果 `productTracking.enabled` 为 `true`,但未提供宿主端配置的事件接收器(即部署宿主接入的自定义事件接收端),启动时会记录一条警告,且跟踪功能保持关闭。
+
+```yaml filename="telemetry"
+telemetry:
+  rum:
+    enabled: true
+    sessionReplay:
+      enabled: false
+  productTracking:
+    enabled: false
+    maxPendingDeliveries: 1000
+    session:
+      shareAcrossTabs: true
+      idleTimeoutMs: 1800000
+      activityIntervalMs: 60000
+```
+
+## credentials
+
+选择新写入的用户凭据(工具、网页搜索和 MCP 自定义用户变量)的存储格式。默认为 `v3`,并拒绝未知的键。
+
+<OptionTable
+  options={[
+    [
+      'writeFormat',
+      'String',
+      '新用户凭据的存储格式:v3 或 legacy。两种格式均可读取。默认值:v3。',
+      'v3',
+    ],
+  ]}
+/>
+
+在滚动升级期间设置 `writeFormat: legacy`,使新写入的凭据仍可被旧版本的副本读取。
+
+```yaml filename="credentials"
+credentials:
+  writeFormat: v3
+```
+
+## envDestinations
+
+列出可能让管理面板中保存的设置发送特定环境变量(`${NAME}`)的 URL。省略时默认关闭,且仅在启动时从 `librechat.yaml` 读取。
+
+**密钥：**
+
+<OptionTable
+  options={[
+    [
+      'envDestinations',
+      'Object',
+      '将环境变量名称映射到允许的目标 URL 列表，用于 Admin Panel 覆盖。仅支持 YAML。默认值：未设置。',
+      '',
+    ],
+  ]}
+/>
+
+- 每个列出的地址涵盖其下方使用相同协议、主机和端口的路径。
+- 在 `librechat.yaml` 中的设置以及平台管理员保存的各项配置无需填写条目,但位于租户基础配置文件(Base profile)内的除外。
+- Config overrides cannot change `envDestinations`.
+
+```yaml filename="envDestinations"
+envDestinations:
+  MY_GATEWAY_KEY:
+    - 'https://gateway.example.com/v1'
+```
+
+## toolCallPreviews
+
+限制对话加载时发送的已完成工具调用输出和参数的大小。默认启用(`enabled: true`);浏览器仅在展开时才获取完整内容。
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', '启用对已完成工具调用的有限预览。设置为 false 则完整发送每次加载的内容。默认值:true。', 'true'],
+    [
+      'outputChars',
+      'Integer',
+      '每次工具调用输出中保留的字符数,开头和结尾各保留一半(范围 256 至 1000000)。默认值:512。',
+      '512',
+    ],
+    [
+      'argsChars',
+      'Integer',
+      '每个序列化工具调用参数值保留的字符数(256 至 1000000)。默认值:512。',
+      '512',
+    ],
+    [
+      'attachmentWorkLimit',
+      'Integer',
+      '单条消息在构建附件预览时可处理的最大转录节点数和唯一作用域查询数(范围为 1 到 1000000)。默认值:100000。',
+      '100000',
+    ],
+  ]}
+/>
+
+一旦某条消息的 `attachmentWorkLimit` 耗尽,其余的工具调用仍会保留完整的对话记录。
+
+```yaml filename="toolCallPreviews"
+toolCallPreviews:
+  enabled: true
+  outputChars: 512
+  argsChars: 512
+  attachmentWorkLimit: 100000
+```
+
+## meiliRetention
+
+控制后台清理任务,该任务会在保留期限到期后,从 Meilisearch 中移除已过期的聊天记录。启用 Meilisearch 时,将以默认配置生效;出现未知键时,配置验证将失败。
+
+<OptionTable
+  options={[
+    ['intervalMs', 'Integer', '扫描间隔的毫秒数(0 到 2147483647)。设为 0 则关闭扫描。默认值:60000。', '60000'],
+    ['batchSize', 'Integer', '在单次清理中，每个索引最多删除的过期文档数（1 到 1000）。默认值：100。', '100'],
+  ]}
+/>
+
+同一时间只有一个实例会使用现有的数据库租约来执行清理任务。它只会从 Meilisearch 中删除数据,绝不会从 MongoDB 中删除。参见 [Meilisearch](/docs/configuration/meilisearch#expired-search-documents)。
+
+```yaml filename="meiliRetention"
+meiliRetention:
+  intervalMs: 60000
+  batchSize: 100
+```
+
+## githubCompare
+
+控制 GitHub Compare 工具,该工具可在无需工作区的情况下比较公共 GitHub 仓库中的提交祖先关系。仅供智能体使用,默认关闭(`enabled: false`),并会拒绝未知的键。
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', '让代理可以使用 GitHub Compare 工具。默认值:false。', 'false'],
+    ['timeoutMs', 'Integer', '请求超时时间(毫秒,范围 1 到 30000)。默认值:10000。', '10000'],
+  ]}
+/>
+
+```yaml filename="githubCompare"
+githubCompare:
+  enabled: true
+  timeoutMs: 10000
+```
+
+## passwordHashing
+
+控制用于在 Node.js 事件循环之外对密码和身份验证令牌进行哈希处理的工作线程池。省略时始终以默认值启用,并且仅在启动时从 `librechat.yaml` 读取。
+
+<OptionTable
+  options={[
+    [
+      'maxWorkers',
+      'Integer',
+      '最大哈希工作线程数(1 到 32)。默认值:CPU 核心数减 1,最小为 1,最大为 4。',
+      '',
+    ],
+  ]}
+/>
+
+```yaml filename="passwordHashing"
+passwordHashing:
+  maxWorkers: 2
+```
+
+## timeouts
+
+为请求内发出的外部调用设置时间预算（单位：毫秒）。此项为可选配置；每个键均接受不超过 `2147483647` 的正整数，超出预算时将返回错误，错误信息中会注明对应的键名。
+
+<OptionTable
+  options={[
+    ['ragMs', 'Integer', '用于文件搜索和消息上下文的 RAG API 查询次数。默认值:30000。', '30000'],
+    ['directoryMs', 'Integer', '整个权限目录验证阶段的时长上限,包括令牌交换和分页。默认值:30000。', '30000'],
+    ['ocrMs', 'Integer', '每次 OCR 提供商调用(上传、签名 URL、OCR、删除)。默认值:300000。', '300000'],
+    ['actionsMs', 'Integer', '每个操作(OpenAPI 工具)的 HTTP 调用。默认值:300000。', '300000'],
+    ['moderationMs', 'Integer', 'OpenAI 审核检查在聊天轮次之前运行。默认值:10000。', '10000'],
+    ['titleMs', 'Integer', '为回复后生成 Agent 对话标题。默认值:180000。', '180000'],
+    ['imageFetchMs', 'Integer', '从 URL 或 Blob 存储读取已保存的图片以便为提供方编码。默认值:30000。', '30000'],
+    ['fileFetchMs', 'Integer', '读取已存储的文档、音频或视频文件以便为提供商进行编码。默认值:300000。', '300000'],
+    ['toolsMs', 'Integer', '每个内置工具 API 调用（天气、Wolfram、网络搜索）的超时时间。默认值：60000。', '60000'],
+    ['speechMs', 'Integer', '每个文本转语音或语音转文本提供商请求的超时时间。默认值:300000。', '300000'],
+    ['imageGenerationMs', 'Integer', '每次 Stable Diffusion、image_gen_oai 或 image_edit_oai 请求。默认值:300000。', '300000'],
+  ]}
+/>
+
+```yaml filename="timeouts"
+timeouts:
+  ragMs: 30000
+  ocrMs: 300000
+```
+
+## violationLog
+
+限制 LibreChat 为每个用户保留的通用违规记录条数。若省略此项,则默认启用(`maxEntries: 100`)。
+
+<OptionTable
+  options={[
+    [
+      'maxEntries',
+      'Integer',
+      '每个用户在通用违规日志中保留的最新条目数。下次追加时,较旧的条目将被删除。正整数。默认值:100。',
+      '100',
+    ],
+  ]}
+/>
+
+```yaml filename="violationLog"
+violationLog:
+  maxEntries: 100
+```
+
+## messages
+
+为消息读取设置分页大小上限，并为 playground 恢复设置批处理限制。省略时始终以默认值生效。
+
+<OptionTable
+  options={[
+    [
+      'maxPageSize',
+      'Integer',
+      'GET /api/messages 接受的最大 pageSize(1 到 10000)。默认值:1000。',
+      '1000',
+    ],
+    [
+      'playgroundRepairBatchSize',
+      'Integer',
+      '每个 30 秒恢复批次中可处理的最大待处理 playground 操作数及孤立暂存记录访问数(1 至 1000)。默认值:32。',
+      '32',
+    ],
+  ]}
+/>
+
+在启动时,一个有界的后台恢复工作进程会每 30 秒(即 playground 租约 TTL)运行一次,每个周期最多处理 `messages.playgroundRepairBatchSize` 条已过期的发布记录以及孤立的 `playgroundStaging` 记录。
+
+- 在发布完成消息实体化并移动子边之后发生崩溃,会保留已完成的结果;在发布之前发生崩溃,则会回滚已预留的行和边,并使暂存记录过期。
+- 如果对话已被删除但仍存在暂存记录,恢复操作会移除孤立的暂存记录以及所有未关联的已插入行。
+- Recovery 在 `interface.playground` 设置为 `false` 后仍会继续运行,以便之前中断的写入能够完成落盘。
+- **恢复延迟:** 工具、音频、恢复、分叉以及已禁用部署的读取方在写入崩溃后,可能要等到 30 秒租约过期且下一次恢复扫描完成后才能看到该写入(若待处理记录数超过 `playgroundRepairBatchSize`,则可能需要多个周期)。
+
+请参阅 [`interface.playground`](/docs/configuration/librechat_yaml/object_structure/interface#playground) 了解发布和 MongoDB 的详细信息。
+
+```yaml filename="messages"
+messages:
+  maxPageSize: 1000
+  playgroundRepairBatchSize: 32
+```
+
+## concurrency
+
+设置单个请求中可同时执行的独立查找的上限。此项为可选配置;每个键可取 `1` 到 `32` 之间的整数,设为 `1` 时恢复为串行查找。
+
+<OptionTable
+  options={[
+    ['permissionPrincipalLookups', 'Integer', '主体验证与权限更新期间的配置。默认值:4。', '4'],
+    ['connectedAgentLoads', 'Integer', '在发现交接图的同时，连接的代理按层级一起初始化。默认值：4。', '4'],
+    ['mcpCatalogLookups', 'Integer', 'Agent 组装工具时读取 MCP 工具目录的次数。默认值：4。', '4'],
+    ['skillNameLookups', 'Integer', 'Model Spec 技能名称解析。默认值:8。', '8'],
+    ['skillFileInspections', 'Integer', '打开技能包内的文件检查,在技能启用前进行检查。默认值:4。', '4'],
+    ['resumeAgentLoads', 'Integer', 'Agent 在构建暂停运行的简历快照时读取的数量。默认值:4。', '4'],
+    ['codeOutputDownloads', 'Integer', '生成的代码解释器输出文件在返回工具结果之前并发下载。默认值:4。', '4'],
+  ]}
+/>
+
+```yaml filename="concurrency"
+concurrency:
+  connectedAgentLoads: 4
+  skillNameLookups: 8
+```
+
+## persistence
+
+仅为工具收藏选择存储位置，默认为 `mongo`。所有其他 LibreChat 数据仍然必须使用 MongoDB，并且只有 `librechat.yaml` 可以设置此配置块（管理员基础配置、角色、群组和用户配置文件均无法更改它）。
+
+- `favorites` 接受 `mongo`(默认值)或 `postgres`。未知的键会导致验证失败。
+- PostgreSQL 模式需要 PostgreSQL 16，并且需要已完成迁移且经过校验的收藏数据库。LibreChat 不会回退到 MongoDB，也不会在两个后端之间同步写入。
+- 在环境变量 `connectionStringEnv` 所指定的变量名中设置连接字符串。请勿在 `librechat.yaml` 中填写字面的 DSN(数据源名称)。
+- 连接池大小与队列上限:`max`(`1` 至 `100`,默认 `10`)和 `maxWaiting`(`1` 至 `1000`,默认 `100`)。
+- 连接池超时时间（毫秒）：`acquireTimeoutMs`（`1` 至 `60000`，默认 `5000`）、`queryTimeoutMs`（`1` 至 `300000`，默认 `15000`）和 `idleTimeoutMs`（`1` 至 `300000`，默认 `30000`）。
+
+```yaml filename="persistence"
+persistence:
+  favorites: mongo
+  postgres:
+    connectionStringEnv: LIBRECHAT_POSTGRES_DSN
+    max: 10
+    maxWaiting: 100
+    acquireTimeoutMs: 5000
+    queryTimeoutMs: 15000
+    idleTimeoutMs: 30000
+```
+
+**迁移到 PostgreSQL:**
+
+1. 保持 `favorites: mongo` 配置在准备阶段不变。在导入或验证快照之前,停止所有应用、工作进程和迁移写入程序。
+2. 按顺序执行迁移、导入和验证:
+
+```bash
+npm run postgres -- migrate
+npm run postgres -- import --offline --dry-run
+npm run postgres -- import --offline
+npm run postgres -- verify --offline
+```
+
+3. 在所有步骤成功完成后,设置 `favorites: postgres`,并一致地重启每个实例。
+4. 一旦激活,导入器将拒绝重放。请勿选择新的空数据库来绕过迁移检查;仅当明确验证源为空时,才使用 `--verified-empty`。
+
+**返回 MongoDB:**
+
+1. 在 PostgreSQL 写入完成后停止所有写入进程,并先备份两个存储。
+2. 将当前的 PostgreSQL 快照回同步（协调）回 MongoDB：
+
+```bash
+npm run postgres -- reconcile-mongo --offline --dry-run
+npm run postgres -- reconcile-mongo --offline
+```
+
+3. 协调（reconciliation）会替换 MongoDB 中的 favorites 集合（包括删除操作），且不会修改 `librechat.yaml`。仅在协调成功后，才切换回 `favorites: mongo` 并重启服务。
+
+## spreadsheetParsing
+
+使用独立进程提取内置电子表格文本,并设置截止时间和准入限制,以此约束其资源占用。省略时始终以默认值启用;遇到未知键时验证失败。
+
+<OptionTable
+  options={[
+    ['timeoutMs', 'Integer', '解析最长时长(毫秒,范围 100 至 60000)。默认值:5000。', '5000'],
+    ['maxConcurrent', 'Integer', '每个 API 进程的最大并发电子表格解析数（1 至 8）。默认值：2。', '2'],
+  ]}
+/>
+
+- 超时或饱和的解析会失败，而不是在没有任何限制的情况下继续运行。
+- 适用于电子表格以文本形式提取的情况(关闭 Code Interpreter、选择了**Upload as text**,或 `defaultLLMDeliveryPath` 将电子表格路由到 `text`)。
+- 默认情况下，统一电子表格上传会跳过上传时的文本提取。当启用并授权 Code Interpreter（**Run code**）时，文件会直接进入代码环境。
+
+```yaml filename="spreadsheetParsing"
+spreadsheetParsing:
+  timeoutMs: 5000
+  maxConcurrent: 2
+```
+
+## clientLimits
+
+设置浏览器请求超时时间(以毫秒为单位)以及项目文件上传并发数。此项为可选配置;省略的键将保持默认值。仅从 `librechat.yaml` 读取,未知的键将导致验证失败。
+
+<OptionTable
+  options={[
+    ['refreshMs', 'Integer', 'Token 刷新截止时间(1 至 3600000)。到期后用户将被重定向至登录页面。默认值:30000。', '30000'],
+    ['ttsMs', 'Integer', '文本转语音响应开始的截止时间(1 到 3600000)。默认值:60000。', '60000'],
+    ['sharepointMs', 'Integer', 'SharePoint 文件下载截止时间（1 到 3600000）。默认值：300000。', '300000'],
+    ['sharepointPickerMs', 'Integer', 'SharePoint 文件选择器加载超时时间，超时后将显示带有重试按钮的错误提示（范围：1 到 3600000）。默认值：20000。', '20000'],
+    ['cloudfrontMs', 'Integer', 'CloudFront 签名 Cookie 刷新的截止时间(1 至 3600000)。默认值:15000。', '15000'],
+    ['logoutRetryMs', 'Integer', '截止时间:登录时等待重试登出请求响应的时长(1 到 3600000)。默认值:3000。', '3000'],
+    ['codeStatusMs', 'Integer', '在 v0.9.0 之后的版本中:代码工作区状态请求的单次超时时间(1 至 3600000)。失败的请求最多重试三次。默认值:15000。', '15000'],
+    ['uploadConcurrency', 'Integer', '同时上传的项目文件数量(1 到 10)。默认值:3。', '3'],
+  ]}
+/>
+
+- 只有当您的基础设施确实需要更长时间时,才应提高超时时间。
+- 第一次向带有代码工作区的智能体发送消息时,会等待该工作区的状态。当所有尝试均失败(使用默认 `codeStatusMs` 时约为 48 秒)后,输入框会显示 **Workspace unavailable**,此时可以在没有工作区的情况下发送消息。服务器本身会等待 10 秒以获取机器状态,因此请将 `codeStatusMs` 设置为大于 `10000`。
+- After an incomplete logout, the browser stays signed out until a retry clears session cookies or a new sign-in replaces the session.
+
+```yaml filename="clientLimits"
+clientLimits:
+  refreshMs: 30000
+  uploadConcurrency: 3
+```
+
+## openapi
+
+控制 LibreChat 是否为公共 Agents API 提供 OpenAPI 规范和交互式文档。默认关闭(`enabled: false`),且仅从 `librechat.yaml` 中读取。
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', '为公开的 Agents API 提供 OpenAPI 规范和文档。仅限 YAML。默认值:false。', 'false'],
+  ]}
+/>
+
+```yaml filename="openapi"
+openapi:
+  enabled: true
+```
+
+## sessionHandoff
+
+允许对话所有者将可见的聊天分支以文本形式复制到与另一个智能体的新聊天中。默认关闭(`false`),且仅从 `librechat.yaml` 中读取。
+
+- **用户流程:** 聊天页眉显示 **Hand off session**。所有者选择目标智能体,输入新内容,查看对话记录,然后确认 **Copy and start agent**。
+- **复制内容:** 仅复制到该分支最后一条消息为止的文本,并将其粘贴到一个新对话中。文件、工具和同级分支均不会被复制,原始对话保持不变。
+- **检查结果:** **检查状态**会在页面重新加载后读取已记录的结果,而不会重复复制或重新启动任何操作。
+- **资格要求:** 仅提供给拥有使用智能体权限且对目标智能体具有 `VIEW` 访问权限的会话所有者。以下情况下不可用:子智能体会话、已停用的 Assistants 会话,或启用了 [`modelSpecs.enforce`](/docs/configuration/librechat_yaml/object_structure/model_specs#enforce) 或 `outputProtection.toolText` 的情况。
+- Config overrides cannot change `sessionHandoff`.
+
+**默认值：** `false`
+
+```yaml filename="sessionHandoff"
+sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+设置 LibreChat 保留会话交接回执的天数,以便所有者在重新加载后检查处理结果。默认值为 `7`,接受 `1` 至 `365` 之间的整数,且仅从 `librechat.yaml` 中读取。
+
+**默认值：** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
+```
+
+## skillDeletion
+
+控制已删除 Skills 的后台最终处理与清理。仅在启动时从 `librechat.yaml` 读取(`finalizationEnabled` 默认为 `false`)。参见 [Skill 删除](/docs/configuration/librechat_yaml/object_structure/skill_sync#skill-deletion)。
+
+## exhibits
+
+配置独立的 Artifact Library，包括其独立的内容来源、存储与版本限制、公开链接、React 构建、实时 MCP 数据、嵌入内容以及标记说明。默认关闭（`enabled: false`）。所有子键及其默认值请参阅 [独立 Artifact Library](/docs/configuration/artifacts#standalone-artifact-library)。
+
+## visuals
+
+智能体自行绘制的视觉内容的限制，适用于 v0.9.0 之后的版本。仅当 `custom_visuals` 功能开启时才会生效。参见 [自定义视觉内容](/docs/features/visuals#turn-on-custom-visuals)。
+
+<OptionTable
+  options={[
+    [
+      'custom.maxCharacters',
+      'Integer',
+      '自定义可视化内容的最大字符数（包括标题），范围为 1000 至 24000。超过该长度的内容将仅显示其标题和句子。默认值：24000。',
+      '24000',
+    ],
+    [
+      'custom.maxPerAnswer',
+      'Integer',
+      '为每个回答绘制的自定义视觉效果(1 到 10 个)。其他内容将以其标题和句子的形式显示。默认值:2。',
+      '2',
+    ],
+    [
+      'custom.maxHeight',
+      'Integer',
+      '最大高度(像素,范围 100 到 2000)。较高的可视内容会在其框架内滚动。默认值:800。',
+      '800',
+    ],
+    [
+      'custom.silentMs',
+      'Integer',
+      '可视自定义视图在无响应多少毫秒后被 LibreChat 关闭(范围 1000 至 60000)。默认值:3000。',
+      '3000',
+    ],
+  ]}
+/>
+
+```yaml filename="visuals"
+visuals:
+  custom:
+    maxCharacters: 24000
+    maxPerAnswer: 2
+    maxHeight: 800
+    silentMs: 3000
+```
+
+## mcpAppSandbox
+
+配置聊天中渲染的 MCP Apps 专用沙盒源、大小限制和速率限制。此项为可选配置，内置默认值，且仅从 `librechat.yaml` 中读取。参见 [MCP App Sandbox 对象结构](/docs/configuration/librechat_yaml/object_structure/mcp_app_sandbox)。
+
+## balance
+
+配置令牌积分余额、自动充值、充值模式以及余额显示。默认关闭(`enabled: false`)。请参阅[余额对象结构](/docs/configuration/librechat_yaml/object_structure/balance)。
+
+## 其他链接 [#additional-links]
+
+- [摘要对象结构](/docs/configuration/librechat_yaml/object_structure/summarization)
+- [AWS Bedrock 对象结构](/docs/configuration/librechat_yaml/object_structure/aws_bedrock)
+- [自定义 Endpoint 对象结构](/docs/configuration/librechat_yaml/object_structure/custom_endpoint)
+- [Azure OpenAI 端点对象结构](/docs/configuration/librechat_yaml/object_structure/azure_openai)
+- [Assistants Endpoint 对象结构](/docs/configuration/librechat_yaml/object_structure/assistants_endpoint)
+- [Agents](/docs/configuration/librechat_yaml/object_structure/agents)
+- [OCR 配置对象结构](/docs/configuration/librechat_yaml/object_structure/ocr)
+- [语音对象结构](/docs/configuration/librechat_yaml/object_structure/speech)
+- [Turnstile 对象结构](/docs/configuration/librechat_yaml/object_structure/turnstile)
+- [Transactions 对象结构](/docs/configuration/librechat_yaml/object_structure/transactions)
+- [余额对象结构](/docs/configuration/librechat_yaml/object_structure/balance)
+- [Web Search 对象结构](/docs/configuration/librechat_yaml/object_structure/web_search)
+- [内存对象结构](/docs/configuration/librechat_yaml/object_structure/memory)
+
+## Langfuse 提示词同步 [#langfuse-prompt-synchronization]
+
+`langfuse.promptSync` 用于配置从 Langfuse 同步提示词目录的功能。在运维人员将 `LANGFUSE_PROMPT_SYNC_AVAILABLE=true` 设置为 true,并且经授权的管理员在 **设置 > 集成 > Langfuse** 中启用已保存的 Base 开关之前,该功能默认处于关闭状态。
+
+| 字段 | 默认值 | 可接受的值 |
+| --- | --- | --- |
+| `enabled` | 在设置中启用前为关闭 | 布尔值;需要部署可用且连接可用 |
+| `lockLeaseMs` | `300000` | 整数 `60000` 到 `3600000`,单位为毫秒,用于每个租户的同步租约 |
+| `maxPages` | `50` | 整数 `1` 到 `1000`,每页最多 100 个文本提示 |
+
+- 仅有 YAML 中的值并不会替换当前生效的已存储 Base 设置。
+- 同步是仅追加的。受页数上限限制的运行在重试时会从第 1 页重新开始;若要获取超出上限的提示词,请提高 `maxPages`。请参阅 [Langfuse 指南](/docs/configuration/langfuse#prompt-catalog)。
+
+## 管理员目录模型缓存 [#admin-catalog-model-cache]
+
+`endpoints.catalogModelsTtlMs` 控制在端点配置未变更的情况下，管理员面板的范围目录复用模型列表的时长。默认值为 `120000` 毫秒（取值范围为 `0` 至 `3600000`），且仅从部署的 `librechat.yaml` 中读取。
+
+将设置为 `0` 时,每次读取模型目录都会重新解析模型,不过获取到的模型列表仍可能来自单独的两分钟提供商模型列表缓存。
