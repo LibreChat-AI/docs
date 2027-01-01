@@ -1,30 +1,78 @@
 ---
 title: 自动审核
+seoTitle: LibreChat 速率限制与封禁设置
 icon: Shield
-description: >-
-  自动化审核系统配置。该系统使用评分机制来追踪用户违规行为。当用户进行频繁登录、注册或发送消息等操作时，会累积违规分数。一旦达到设定的阈值，该用户及其 IP
-  将被暂时封禁。此系统通过监控并惩罚快速或可疑的活动来确保平台安全。
+description: LibreChat 速率限制、违规评分与封禁，以及使用 OpenAI 文本审核 endpoint 检查消息的环境变量。
 ---
 
-自动审核系统使用评分机制来跟踪用户的违规行为。当用户进行诸如频繁登录、注册或发送消息等操作时，他们会积累违规分数。一旦达到设定的阈值，该用户及其 IP 地址将被暂时封禁。该系统通过监控并惩罚快速或可疑的活动，确保了平台的安全性。
+LibreChat 会监控速率限制和访问违规行为，为每次违规在用户账户上记录一个违规分数，并对分数超过封禁阈值的账户和 IP 地址进行临时封禁。该机制旨在减缓单个恶意用户的行为，而非应对流量洪峰。对于公开部署的实例，请在其前面部署反向代理或 DDoS 防护服务，例如 Cloudflare。
 
-在生产环境中，您应该部署 Cloudflare 或其他 DDoS 防护措施，以真正保护服务器免受过量请求的影响，但这些更改将在很大程度上保护您免受针对您已部署实例进行代理的个别或少数恶意行为者的攻击。
+这些设置是 `.env` 文件中的环境变量。登录和注册限制始终生效,[`.env.example`](https://github.com/danny-avila/LibreChat/blob/dev/.env.example) 还会启用封禁以及并发和单 IP 消息限制。上传、语音、导入、IPv6 范围、邮箱更改、双因素认证管理、智能体运行、智能体事件、提示词解析和 MCP 应用限制也可以在 `librechat.yaml` 中的 [`rateLimits`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) 中设置(其对应的[环境变量](/docs/configuration/dotenv#moderation)同样可用)。
 
-**有关更多详细信息，请参阅此处提供的用户指南：[自动审核](/docs/features/mod_system)**
+## 什么算作违规行为 [#what-counts-as-a-violation]
+
+大多数违规行为源于速率限制;超出限制的请求会收到"请求过多"错误,并累计到用户的违规分数中:
+
+- **登录和注册:** 按 IP 限制;多次登录失败时会显示 `"Too many attempts. Try again in a few minutes."`
+- **消息：** 每位用户的并发响应数（当 `CONCURRENT_MESSAGE_MAX` 大于 `1` 时，提示为 `"Only <N> messages can run at once. Wait for the other responses to finish."`；否则为 `"Only one message can run at a time. Wait for the current response to finish."`），以及每个 IP（可选地，也可按用户）每分钟的消息数。
+- **账户流程:**密码重置与邮箱验证的请求及链接提交、两步验证码尝试,以及通行密钥注册。
+- **数据和媒体操作：** 对话导入（每个 IP 每 15 分钟 100 次，每个用户每 15 分钟 50 次）、分支（每个 IP 每分钟 30 次，每个用户每分钟 7 次）、共享链接查看（按 IP 和按用户）、文件上传、文本转语音、语音转文本以及工具调用。
+- **非速率限制违规：** 并非来自浏览器的请求、针对端点未提供的模型的请求，以及尝试打开不属于该用户的对话的行为。
+
+每种违规类型都有各自的分数。默认情况下,非浏览器请求的分数较高(`20`),而 `.env.example` 中有几种类型默认为 `0`,因此超出限制的请求会被拦截,但不会使用户朝封禁方向累积。
+
+## 封禁 [#bans]
+
+每当用户的分数达到 `BAN_INTERVAL`(默认为 `20`)的倍数时,就会触发一次封禁。该用户的会话会立即结束,其账户和 IP 都将被锁定 `BAN_DURATION`(默认为 2 小时)。
+
+在登录界面,用户会看到 `"This account is suspended."`;在聊天界面中,会显示封禁通知 `"Your account is temporarily banned for violating the terms of service."`
+
+- **过期与分数衰减:** 封禁会在 `BAN_DURATION` 到期后自动解除。默认情况下,如果一小时内没有新的违规行为,分数将重置(`VIOLATION_SCORE_TTL`);每次新的违规都会重新开始计时。
+- **存储与提前解除：** 封禁记录存储在 MongoDB 的 `logs` 集合中；如需提前解除，请在其中删除对应条目。违规分数保存在 `data/violations.json` 中（当启用 `USE_REDIS` 时则保存在 Redis 中，以便所有副本共享分数），每位用户的违规历史保存在 `data/logs.json` 中（最多保留 [`violationLog.maxEntries`](/docs/configuration/librechat_yaml/object_structure/config#violationlog) 条，默认值为 `100`）。
+- **已登录页面和 API 路由:** 对账户或 IP 的封禁会作用于每个已登录页面和 API 路由(包括管理面板),直到封禁过期或被解除。封禁解除或过期后,下一次请求将在所有服务器上恢复正常。
+- **共享 IP 地址:** 由于已登录路由会同时检查账户和 IP,因此与被封禁 IP 共享同一地址的任何人(例如办公网络中的用户)在封禁结束或解除之前,都将无法访问已登录页面,包括管理员。
+- **退出登录与公开页面:** 即使在被限制的情况下,退出登录仍然可用。启动设置、横幅、公开分享链接和公开图片仍然对访客开放,正在被删除的账户也按相同方式处理。
+
+服务器管理员可以直接使用 `npm run ban-user` 封禁账户。传入邮箱地址和以毫秒为单位的整数时长(例如 `7200000` 表示两小时)即可;如果不带参数运行,脚本会询问邮箱地址以及以分钟为单位的封禁时长。
+
+<Tabs items={['docker-compose.yml', 'deploy-compose.yml', '本地']}>
+  <Tabs.Tab>
+
+```bash
+docker compose exec api npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+docker exec -it LibreChat-API /bin/sh -c "cd .. && npm run ban-user <email> <duration>"
+```
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+
+```bash
+npm run ban-user <email> <duration>
+```
+
+  </Tabs.Tab>
+</Tabs>
+
+- `BAN_VIOLATIONS` 必须启用;否则脚本不会做任何更改,并会给出相应提示。
+- 每个使用该邮箱的账户都会被封禁(每个租户中各有一个),并且其会话全部结束。
+- 该脚本只封禁账户，不封禁 IP 地址。它不使用 `BAN_INTERVAL`，也不会停止已在生成中的回答。
 
 ## 设置 [#setup]
-
-以下是用于使用和配置 mod 系统相关的所有环境变量。请注意，这些变量也可在 [/.env.example](https://github.com/LibreChat-AI/LibreChat/blob/main/.env.example) 文件中找到，需在您自己的 `.env` 文件中进行设置。
-
-**注意：** 目前，这些值大多通过 .env 文件进行配置，但它们很快可能会迁移到仅通过 [`librechat.yaml` 配置文件](/docs/configuration/librechat_yaml/object_structure/config#ratelimits)进行配置。
 
 ### 违规、间隔、持续时间 [#violation-interval-duration]
 
 <OptionTable
   options={[
-    ['BAN_VIOLATIONS', 'boolean', '是否启用对违规用户的封禁（他们仍会被记录在案）。','BAN_VIOLATIONS=true'],
+    ['BAN_VIOLATIONS', 'boolean', '是否启用对违规用户的封禁(违规记录仍会被记录)。未设置时默认为 false;.env.example 中设置为 true。','BAN_VIOLATIONS=true'],
     ['BAN_DURATION', 'integer', '用户及关联 IP 被封禁的时长（以毫秒为单位）。','BAN_DURATION=1000 * 60 * 60 * 2'],
     ['BAN_INTERVAL', 'integer', '每当用户的分数达到或超过区间阈值时，该用户都将被封禁。','BAN_INTERVAL=20'],
+    ['VIOLATION_SCORE_TTL', 'integer', '违规分数在没有新违规记录的情况下保留的时长(毫秒)。每次出现新的违规都会重新开始倒计时。设置为 0 时分数将永久保留(即旧版行为)。默认值:一小时。','VIOLATION_SCORE_TTL=1000 * 60 * 60'],
   ]}
 />
 
@@ -37,37 +85,76 @@ description: >-
     ['CONCURRENT_VIOLATION_SCORE', 'integer', '并发违规评分。','CONCURRENT_VIOLATION_SCORE=1'],
     ['MESSAGE_VIOLATION_SCORE', 'integer', '消息违规评分。','MESSAGE_VIOLATION_SCORE=1'],
     ['NON_BROWSER_VIOLATION_SCORE', 'integer', '非浏览器违规评分','NON_BROWSER_VIOLATION_SCORE=20'],
-    ['IMPORT_VIOLATION_SCORE', 'integer', '导入对话违规的评分。','IMPORT_VIOLATION_SCORE=1'],
-    ['FORK_VIOLATION_SCORE', 'integer', '对话分支违规的评分。','FORK_VIOLATION_SCORE=1'],
+    ['IMPORT_VIOLATION_SCORE', 'integer', '导入对话违规的评分。','IMPORT_VIOLATION_SCORE=0'],
+    ['FORK_VIOLATION_SCORE', 'integer', '对话分支违规的评分。','FORK_VIOLATION_SCORE=0'],
     ['TTS_VIOLATION_SCORE', 'integer', '文本转语音违规评分。','TTS_VIOLATION_SCORE=0'],
     ['STT_VIOLATION_SCORE', 'integer', '语音转文字违规评分。','STT_VIOLATION_SCORE=0'],
     ['FILE_UPLOAD_VIOLATION_SCORE', 'integer', '文件上传违规评分。','FILE_UPLOAD_VIOLATION_SCORE=0'],
-    ['RESET_PASSWORD_VIOLATION_SCORE', 'integer', '密码重置违规得分。','RESET_PASSWORD_VIOLATION_SCORE=0'],
-    ['VERIFY_EMAIL_VIOLATION_SCORE', 'integer', '电子邮件验证违规的评分。','VERIFY_EMAIL_VIOLATION_SCORE=0'],
+    ['SHARE_VIOLATION_SCORE', 'integer', '超出共享链接查看次数限制的扣分值。默认值:0。','SHARE_VIOLATION_SCORE=0'],
+    ['RESET_PASSWORD_VIOLATION_SCORE', 'integer', '为超出密码重置请求次数限制所扣的分数。默认值:1。','RESET_PASSWORD_VIOLATION_SCORE=1'],
+    ['RESET_PASSWORD_SUBMISSION_VIOLATION_SCORE', 'integer', '为超过密码重置链接提交次数限制而扣除的分数。默认值:1。','RESET_PASSWORD_SUBMISSION_VIOLATION_SCORE=1'],
+    ['VERIFY_EMAIL_VIOLATION_SCORE', 'integer', '超出邮箱验证请求次数上限时的扣分值。默认值:1。','VERIFY_EMAIL_VIOLATION_SCORE=1'],
+    ['VERIFY_EMAIL_SUBMISSION_VIOLATION_SCORE', 'integer', '为超出邮箱验证链接提交次数限制的违规行为所设定的分数。默认值:1。','VERIFY_EMAIL_SUBMISSION_VIOLATION_SCORE=1'],
     ['TOOL_CALL_VIOLATION_SCORE', 'integer', '工具调用违规评分。','TOOL_CALL_VIOLATION_SCORE=0'],
     ['CONVO_ACCESS_VIOLATION_SCORE', 'integer', '会话访问违规的评分。','CONVO_ACCESS_VIOLATION_SCORE=0'],
   ]}
 />
 
-### 登录与注册速率限制。 [#login-and-registration-rate-limiting]
+当分数变量未设置时,该违规计为 1 分,但非浏览器请求(20 分)以及对话访问和共享链接查看(0 分)除外。`.env.example` 将其中若干项设为 0,因此超出这些限制会被阻止,但不会使用户接近封禁。
+
+### 登录和注册速率限制 [#login-and-registration-rate-limiting]
 
 <OptionTable
   options={[    
-    ['LOGIN_MAX', 'number', '每个 IP 在每个 LOGIN_WINDOW 内允许的最大登录次数。默认为 `7`。'],
-    ['LOGIN_WINDOW', 'number', '以分钟为单位，确定 LOGIN_MAX 次登录的时间窗口。默认为 `5`。'],
-    ['REGISTER_MAX', 'number', '每个 IP 在每个 REGISTER_WINDOW 内允许的最大注册次数。默认为 `5`。'],
-    ['REGISTER_WINDOW', 'number', '以分钟为单位，确定 REGISTER_MAX 注册的时间窗口。默认为 `60`。'],
+    ['LOGIN_MAX', 'number', '每个 IP 在 LOGIN_WINDOW 内允许的最大登录次数。默认值:7。'],
+    ['LOGIN_WINDOW', 'number', '在 LOGIN_MAX 次登录尝试所限定的时间窗口内,以分钟为单位进行设定。默认值:5。'],
+    ['REGISTER_MAX', 'number', '每个 IP 在 REGISTER_WINDOW 时间窗口内允许的最大注册次数。默认值:5。'],
+    ['REGISTER_WINDOW', 'number', '在分钟内设置 REGISTER_MAX 注册次数的时间窗口。默认值:60。'],
   ]}
 />
+
+### 双重验证与通行密钥速率限制 [#two-factor-and-passkey-rate-limiting]
+
+<OptionTable
+  options={[
+    ['TWO_FACTOR_TEMP_MAX', 'number', '每 TWO_FACTOR_TEMP_WINDOW 内的双重验证码尝试次数（登录挑战和注册确认）。默认为 LOGIN_MAX。'],
+    ['TWO_FACTOR_TEMP_WINDOW', 'number', '以分钟为单位，TWO_FACTOR_TEMP_MAX 的时间窗口。默认为 LOGIN_WINDOW。'],
+    ['TWO_FACTOR_SETUP_MAX', 'number', '检查不可猜测代码的双重身份验证注册步骤。默认为 20。'],
+    ['TWO_FACTOR_SETUP_WINDOW', 'number', '以分钟为单位，TWO_FACTOR_SETUP_MAX 的窗口期。默认为 TWO_FACTOR_TEMP_WINDOW。'],
+    ['PASSKEY_MAX', 'number', '每个 IP 在每个 PASSKEY_WINDOW 内的 Passkey 登录请求数（一次登录占用两个请求）。超过限制的请求将收到 HTTP 429 错误，但不会被计为违规，因为此时尚未登录任何用户。默认值为 20。'],
+    ['PASSKEY_WINDOW', 'number', 'PASSKEY_MAX 的窗口期（以分钟为单位）。默认为 5。'],
+    ['PASSKEY_STEPUP_MAX', 'number', '每个用户在每个 PASSKEY_STEPUP_WINDOW 时间窗口内尝试添加或移除已验证密码的通行密钥（passkey）的次数。不会记录为违规。默认值为 20。'],
+    ['PASSKEY_STEPUP_WINDOW', 'number', 'PASSKEY_STEPUP_MAX 的窗口期（以分钟为单位）。默认为 15。'],
+  ]}
+/>
+
+双重验证违规分数分别为 `TWO_FACTOR_TEMP_VIOLATION_SCORE`（其回退至 `LOGIN_VIOLATION_SCORE`）和 `TWO_FACTOR_SETUP_VIOLATION_SCORE`（其依次回退至 `TWO_FACTOR_TEMP_VIOLATION_SCORE` 和 `LOGIN_VIOLATION_SCORE`）。请参阅 [Required Two-Factor Authentication](/docs/configuration/authentication#required-two-factor-authentication) 和 [Passkeys](/docs/configuration/authentication/passkeys)。
+
+### 电子邮件更改速率限制 [#email-change-rate-limiting]
+
+<OptionTable
+  options={[
+    ['EMAIL_CHANGE_USER_MAX', 'number', '每个用户在 EMAIL_CHANGE_USER_WINDOW 期间内可请求更改电子邮件的次数。默认为 3。'],
+    ['EMAIL_CHANGE_USER_WINDOW', 'number', '以分钟为单位，EMAIL_CHANGE_USER_MAX 的时间窗口。默认为 2。'],
+    ['EMAIL_CHANGE_CONFIRM_IP_MAX', 'number', '每个 IP 在 EMAIL_CHANGE_CONFIRM_IP_WINDOW 时间窗口内可打开的验证链接次数。默认为 20。'],
+    ['EMAIL_CHANGE_CONFIRM_IP_WINDOW', 'number', '以分钟为单位，EMAIL_CHANGE_CONFIRM_IP_MAX 的时间窗口。默认为 2。'],
+    ['EMAIL_CHANGE_CONFIRM_USER_MAX', 'number', '每个 IP 和账户的验证链接打开次数。默认为 VERIFY_EMAIL_MAX，其次为 2。'],
+    ['EMAIL_CHANGE_CONFIRM_USER_WINDOW', 'number', '以分钟为单位，EMAIL_CHANGE_CONFIRM_USER_MAX 的窗口期。默认为 VERIFY_EMAIL_WINDOW，其次为 2。'],
+  ]}
+/>
+
+这些也可以在 `librechat.yaml` 中的 [`rateLimits.emailChange` 和 `rateLimits.emailChangeConfirm`](/docs/configuration/librechat_yaml/object_structure/config#ratelimits) 下进行设置，它们的优先级高于环境变量。超过请求限制会被计入 `EMAIL_CHANGE_VIOLATION_SCORE`（默认值为 `1`）。验证链接限制仅返回 HTTP 429：因为打开链接的人并未登录，所以没有账户可以计分。
 
 ### 消息速率限制 [#message-rate-limiting]
 
 <OptionTable
   options={[    
-    ['LIMIT_CONCURRENT_MESSAGES', 'boolean', '是否限制用户每次请求可发送的消息数量。','LIMIT_CONCURRENT_MESSAGES=true'],
-    ['CONCURRENT_MESSAGE_MAX', 'integer', '用户每次请求可发送的最大消息数量。','CONCURRENT_MESSAGE_MAX=2'],
+    ['LIMIT_CONCURRENT_MESSAGES', 'boolean', '是否限制用户同时运行的消息数量。未设置时默认为 false;.env.example 中设置为 true。','LIMIT_CONCURRENT_MESSAGES=true'],
+    ['CONCURRENT_MESSAGE_MAX', 'integer', '每位用户同时处理中的最大消息数。默认值:2。','CONCURRENT_MESSAGE_MAX=2'],
   ]}
 />
+
+自动事件触发器运行使用其自身的并发限制，该限制配置于 [`endpoints.agents.events.runs`](/docs/configuration/librechat_yaml/object_structure/agents#eventsruns)，且不占用聊天名额；当启用 `LIMIT_CONCURRENT_MESSAGES` 时，事件触发器或定时任务上的**立即运行**仍会占用聊天名额。
 
 > 注意：您可以同时使用这两种限制器，但默认情况下仅按 IP 进行限制。
 
@@ -75,97 +162,110 @@ description: >-
 
 <OptionTable
   options={[    
-    ['LIMIT_MESSAGE_IP', 'boolean', '是否限制每个 IP 在 `MESSAGE_IP_WINDOW` 内可以发送的消息数量。','LIMIT_MESSAGE_IP=true'],
-    ['MESSAGE_IP_MAX', 'integer', '一个 IP 在 `MESSAGE_IP_WINDOW` 内可以发送的最大消息数量。','MESSAGE_IP_MAX=40'],
-    ['MESSAGE_IP_WINDOW', 'integer', '以分钟为单位，确定 `MESSAGE_IP_MAX` 条消息的时间窗口。','MESSAGE_IP_WINDOW=1'],
+    ['LIMIT_MESSAGE_IP', 'boolean', '是否限制每个 IP 在 MESSAGE_IP_WINDOW 时间窗口内可发送的消息数量。未设置时默认为 false;.env.example 中设置为 true。','LIMIT_MESSAGE_IP=true'],
+    ['MESSAGE_IP_MAX', 'integer', '每个 IP 在 MESSAGE_IP_WINDOW 时间窗口内可发送的最大消息数。','MESSAGE_IP_MAX=40'],
+    ['MESSAGE_IP_WINDOW', 'integer', '在分钟内确定 MESSAGE_IP_MAX 条消息的时间窗口。','MESSAGE_IP_WINDOW=1'],
   ]}
 />
 
 #### 消息速率限制（按用户） [#message-rate-limiting-per-user]
 <OptionTable
   options={[    
-    ['LIMIT_MESSAGE_USER', 'boolean', '是否限制用户在每个 `MESSAGE_USER_WINDOW` 内可以发送的消息数量。','LIMIT_MESSAGE_USER=false'],
-    ['MESSAGE_USER_MAX', 'integer', '用户在 `MESSAGE_USER_WINDOW` 时间窗口内可以发送的最大消息数量。','MESSAGE_USER_MAX=40'],
-    ['MESSAGE_USER_WINDOW', 'integer', '以分钟为单位，确定 `MESSAGE_USER_MAX` 消息的时间窗口。','MESSAGE_USER_WINDOW=1'],
+    ['LIMIT_MESSAGE_USER', 'boolean', '是否限制用户在每个 MESSAGE_USER_WINDOW 时间窗口内可发送的消息数量。默认值:false。','LIMIT_MESSAGE_USER=false'],
+    ['MESSAGE_USER_MAX', 'integer', '用户在每个 MESSAGE_USER_WINDOW 内可发送的最大消息数。','MESSAGE_USER_MAX=40'],
+    ['MESSAGE_USER_WINDOW', 'integer', '在分钟内确定 MESSAGE_USER_MAX 条消息的时间窗口。','MESSAGE_USER_WINDOW=1'],
   ]}
 />
 
 ### 导入对话速率限制 [#import-conversation-rate-limiting]
 
-限制用户导入对话的频率，以防止滥用。
-
-> 注意：您可以同时使用这两种限制器，但默认情况下仅按 IP 进行限制。
-
-#### 导入对话速率限制（按 IP） [#import-conversation-rate-limiting-per-ip]
+两个限制器始终同时生效,没有任何开关可以将其中任何一个关闭。
 
 <OptionTable
-  options={[    
-    ['LIMIT_IMPORT_IP', 'boolean', '是否限制每个 IP 在 `IMPORT_IP_WINDOW` 时间窗口内可以执行的对话导入次数。','LIMIT_IMPORT_IP=true'],
-    ['IMPORT_IP_MAX', 'integer', '每个 IP 在 `IMPORT_IP_WINDOW` 时间段内可以执行的最大对话导入次数。','IMPORT_IP_MAX=100'],
-    ['IMPORT_IP_WINDOW', 'integer', '以分钟为单位，确定 `IMPORT_IP_MAX` 导入的时间窗口。','IMPORT_IP_WINDOW=1'],
-  ]}
-/>
-
-#### 导入对话速率限制（按用户） [#import-conversation-rate-limiting-per-user]
-
-<OptionTable
-  options={[    
-    ['LIMIT_IMPORT_USER', 'boolean', '是否限制用户在每个 `IMPORT_USER_WINDOW` 内可以执行的对话导入次数。','LIMIT_IMPORT_USER=false'],
-    ['IMPORT_USER_MAX', 'integer', '用户在每个 `IMPORT_USER_WINDOW` 期间可以执行的最大对话导入次数。','IMPORT_USER_MAX=50'],
-    ['IMPORT_USER_WINDOW', 'integer', '以分钟为单位，确定 `IMPORT_USER_MAX` 导入的时间窗口。','IMPORT_USER_WINDOW=1'],
+  options={[
+    ['IMPORT_IP_MAX', 'integer', '每个 IP 在 IMPORT_IP_WINDOW 时间窗口内允许的对话导入次数。默认值:100。', 'IMPORT_IP_MAX=100'],
+    ['IMPORT_IP_WINDOW', 'integer', 'IMPORT_IP_MAX 的时间窗口(以分钟为单位)。默认值:15。', 'IMPORT_IP_WINDOW=15'],
+    ['IMPORT_USER_MAX', 'integer', '每个用户在 IMPORT_USER_WINDOW 时间窗口内允许的对话导入次数。默认值:50。', 'IMPORT_USER_MAX=50'],
+    ['IMPORT_USER_WINDOW', 'integer', 'IMPORT_USER_MAX 的时间窗口（以分钟为单位）。默认值：15。', 'IMPORT_USER_WINDOW=15'],
   ]}
 />
 
 ### 会话分叉速率限制 [#conversation-forking-rate-limiting]
 
-限制用户分叉对话的频率，以防止滥用。
-
-> 注意：您可以同时使用这两种限制器，但默认情况下仅按 IP 进行限制。
-
-#### 对话分叉速率限制（按 IP） [#conversation-forking-rate-limiting-per-ip]
+两个限制器始终同时生效,没有任何开关可以将其中任何一个关闭。
 
 <OptionTable
-  options={[    
-    ['LIMIT_FORK_IP', 'boolean', '是否限制每个 IP 在 `FORK_IP_WINDOW` 内可以创建的对话分支数量。','LIMIT_FORK_IP=true'],
-    ['FORK_IP_MAX', 'integer', '一个 IP 在 `FORK_IP_WINDOW` 时间内可以创建的最大对话分支数量。','FORK_IP_MAX=30'],
-    ['FORK_IP_WINDOW', 'integer', '以分钟为单位，确定 `FORK_IP_MAX` 分叉的时间窗口。','FORK_IP_WINDOW=1'],
+  options={[
+    ['FORK_IP_MAX', 'integer', '每个 IP 在 FORK_IP_WINDOW 时间窗口内允许的会话分叉次数。默认值:30。', 'FORK_IP_MAX=30'],
+    ['FORK_IP_WINDOW', 'integer', '用于 FORK_IP_MAX 的时间窗口(以分钟为单位)。默认值:1。', 'FORK_IP_WINDOW=1'],
+    ['FORK_USER_MAX', 'integer', '每个用户在 FORK_USER_WINDOW 时间窗口内允许的会话分叉次数。默认值:7。', 'FORK_USER_MAX=7'],
+    ['FORK_USER_WINDOW', 'integer', 'FORK_USER_MAX 的时间窗口(以分钟为单位)。默认值:1。', 'FORK_USER_WINDOW=1'],
   ]}
 />
 
-#### 对话分叉速率限制（按用户） [#conversation-forking-rate-limiting-per-user]
+### 共享链接速率限制 [#shared-link-rate-limiting]
+
+查看共享链接无需登录,因此会按 IP 进行限制;对于已登录的查看者,则按用户进行限制。
 
 <OptionTable
-  options={[    
-    ['LIMIT_FORK_USER', 'boolean', '是否限制用户在 `FORK_USER_WINDOW` 时间内可以创建的对话分支数量。','LIMIT_FORK_USER=false'],
-    ['FORK_USER_MAX', 'integer', '用户在每个 `FORK_USER_WINDOW` 内可以创建的最大对话分支数量。','FORK_USER_MAX=7'],
-    ['FORK_USER_WINDOW', 'integer', '以分钟为单位，确定 `FORK_USER_MAX` 分叉的时间窗口。','FORK_USER_WINDOW=1'],
+  options={[
+    ['SHARE_IP_MAX', 'integer', '每个 IP 在 SHARE_IP_WINDOW 时间窗口内允许的共享链接访问次数。默认值:100。', 'SHARE_IP_MAX=100'],
+    ['SHARE_IP_WINDOW', 'integer', '用于 SHARE_IP_MAX 的时间窗口（分钟）。默认值：1。', 'SHARE_IP_WINDOW=1'],
+    ['SHARE_USER_MAX', 'integer', '每个用户在 SHARE_USER_WINDOW 时间窗口内允许的共享链接查看次数。默认值:60。', 'SHARE_USER_MAX=60'],
+    ['SHARE_USER_WINDOW', 'integer', '用于 SHARE_USER_MAX 的时间窗口(以分钟为单位)。默认值:1。', 'SHARE_USER_WINDOW=1'],
   ]}
 />
 
-#### 非法模型请求 [#illegal-model-requests]
+### 文件使用速率限制 [#file-usage-rate-limiting]
 
-> 注意：非法的模型请求几乎总是恶意的，这意味着第三方正试图通过自动化脚本访问服务器。为此，我建议设置一个相对较高的分数，不低于 5。
+排队中的 Agent 消息会通过调用一个轻量级的文件使用端点来保持其附件处于有效状态。该端点有自己的每用户限制,并使用 `FILE_UPLOAD_VIOLATION_SCORE` 对违规行为进行评分。
 
 <OptionTable
-  options={[    
+  options={[
+    ['FILE_USAGE_USER_MAX', 'integer', '每个用户在 FILE_USAGE_USER_WINDOW 时间窗口内允许的文件使用请求次数。默认值:120。', 'FILE_USAGE_USER_MAX=120'],
+    ['FILE_USAGE_USER_WINDOW', 'integer', 'FILE_USAGE_USER_MAX 的时间窗口（以分钟为单位）。默认值：15。', 'FILE_USAGE_USER_WINDOW=15'],
+  ]}
+/>
+
+### 密码重置和邮箱验证的速率限制 [#password-reset-and-email-verification-rate-limiting]
+
+对邮件的请求以及提交该邮件中链接的操作分别进行限制。提交的数值默认与对应的请求数值相同。
+
+<OptionTable
+  options={[
+    ['RESET_PASSWORD_MAX', 'integer', '每个 RESET_PASSWORD_WINDOW 内可请求的密码重置邮件。默认值:2。', 'RESET_PASSWORD_MAX=2'],
+    ['RESET_PASSWORD_WINDOW', 'integer', 'RESET_PASSWORD_MAX 的时间窗口(以分钟为单位)。默认值:2。', 'RESET_PASSWORD_WINDOW=2'],
+    ['RESET_PASSWORD_SUBMISSION_MAX', 'integer', '密码重置链接提交次数限制由 RESET_PASSWORD_SUBMISSION_WINDOW 控制。', 'RESET_PASSWORD_SUBMISSION_MAX=2'],
+    ['RESET_PASSWORD_SUBMISSION_WINDOW', 'integer', '为 RESET_PASSWORD_SUBMISSION_MAX 设置的时间窗口(以分钟为单位)。', 'RESET_PASSWORD_SUBMISSION_WINDOW=2'],
+    ['VERIFY_EMAIL_MAX', 'integer', '可按 VERIFY_EMAIL_WINDOW 请求的验证邮件次数。默认值:2。', 'VERIFY_EMAIL_MAX=2'],
+    ['VERIFY_EMAIL_WINDOW', 'integer', 'VERIFY_EMAIL_MAX 的时间窗口(以分钟为单位)。默认值:2。', 'VERIFY_EMAIL_WINDOW=2'],
+    ['VERIFY_EMAIL_SUBMISSION_MAX', 'integer', '每个 VERIFY_EMAIL_SUBMISSION_WINDOW 内允许的验证链接提交次数。', 'VERIFY_EMAIL_SUBMISSION_MAX=2'],
+    ['VERIFY_EMAIL_SUBMISSION_WINDOW', 'integer', '用于 VERIFY_EMAIL_SUBMISSION_MAX 的分钟时间窗口。', 'VERIFY_EMAIL_SUBMISSION_WINDOW=2'],
+  ]}
+/>
+
+### 非法模型请求 [#illegal-model-requests]
+
+当请求的模型不在该 endpoint 提供的列表中时,这几乎总是来自脚本而非 UI,因此应给予相对较高的分数,即 5 或更高。未设置时计为 1。
+
+<OptionTable
+  options={[
     ['ILLEGAL_MODEL_REQ_SCORE', 'integer', '非法模型请求的评分。','ILLEGAL_MODEL_REQ_SCORE=5'],
   ]}
 />
 
 ## OpenAI 文本审核 [#openai-text-moderation]
 
-<OptionTable
-  options={[    
-    ['OPENAI_MODERATION', 'boolean', '是否在 **OpenAI** 和 **Plugins** endpoint 上启用 OpenAI 审核功能。','OPENAI_MODERATION=false'],
-    ['OPENAI_MODERATION_API_KEY', 'string', '您的 OpenAI API key。','OPENAI_MODERATION_API_KEY='],
-  ]}
-/>
+<span id="message-moderation" className="scroll-m-28" />
 
+启用后,聊天消息(包括引用的文本、恢复的回答以及被引导或排队的对话轮次)在发送给模型之前,都会通过 OpenAI 审核 API 进行检查。被标记的消息不会被发送,用户会看到 `"This message was flagged by the moderation system, so it was not sent. Edit the message or start a new conversation."`
 
-请注意，这可能无法在所有反向代理上正常工作：
+远程 Agents API 请求同样会经过审核检查,若未通过,将返回 HTTP `400` 状态码及 `"This request was refused by the moderation check."` 提示信息。审核请求的超时时间由 [`timeouts.moderationMs`](/docs/configuration/librechat_yaml/object_structure/config#timeouts) 控制(默认为 `10000` 毫秒)。
 
 <OptionTable
-  options={[    
-    ['OPENAI_MODERATION_REVERSE_PROXY', 'string', '注意：默认情况下已注释，此功能并非适用于所有反向代理。','# OPENAI_MODERATION_REVERSE_PROXY='],
+  options={[
+    ['OPENAI_MODERATION', 'boolean', '在发送聊天消息之前，使用 OpenAI 审核 API 对其进行检查。','OPENAI_MODERATION=false'],
+    ['OPENAI_MODERATION_API_KEY', 'string', '用于审核请求的 OpenAI API 密钥。','OPENAI_MODERATION_API_KEY='],
+    ['OPENAI_MODERATION_REVERSE_PROXY', 'string', '用于替代 https://api.openai.com/v1/moderations 的完整审核请求 URL。默认已注释掉;并非所有反向代理都支持此端点。','# OPENAI_MODERATION_REVERSE_PROXY='],
   ]}
 />

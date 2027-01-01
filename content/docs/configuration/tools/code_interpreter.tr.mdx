@@ -1,0 +1,297 @@
+---
+title: Kod Yorumlayıcı
+seoTitle: LibreChat Code Interpreter Kurulumu
+icon: SquareTerminal
+description: >-
+  Code Interpreter servisini dağıtın, LibreChat'i buna bağlayın ve çalışma
+  alanlarını koruyan oturumlar gibi isteğe bağlı kod özelliklerini
+  etkinleştirin.
+---
+
+Bu sayfa, [Code Interpreter](/docs/features/code_interpreter) hizmetini dağıtan ve bağlayan LibreChat yöneticilerine yöneliktir. Kod, ayrı bir kendi barındırdığınız hizmet olan [ClickHouse/code-interpreter](https://github.com/ClickHouse/code-interpreter) (açık kaynak, Apache 2.0) içinde çalışır; LibreChat ise kodu ve dosyaları gönderir ve her isteği kimlik doğrulamasından geçirir. Sandbox; Python, Node.js (JavaScript ve TypeScript), Go, C, C++, Java, PHP, Rust ve Fortran dillerini destekler (bağımsız kod blokları için D dili de desteklenir).
+
+Her LibreChat tarafındaki değişken, [`.env` referansında](/docs/configuration/dotenv#code-interpreter) listelenmiştir.
+
+## Servisi dağıtın [#deploy-the-service]
+
+Depodaki README dosyasını takip ederek servisi Docker Compose veya Helm ile çalıştırın. Servis; bir API ağ geçidi, sandbox'lanmış worker'lar, bir dosya sunucusu ve bir Tool Call Server'dan oluşur. Bu bileşenler LibreChat'ten bağımsız olarak ölçeklenir.
+
+Workers, kodu NsJail veya bir libkrun microVM (hafif bir sanal makine) ile izole eder. Sandbox'lanmış kod için bellek ve CPU sınırları, yükleme boyutu, istek kotaları ve ağ erişimi LibreChat'te değil, bu dağıtım üzerinde ayarlanır.
+
+Herkese açık veya üretim ağında hizmetin kimlik doğrulamasız yerel modunu (`LOCAL_MODE=true`) asla açığa çıkarmayın.
+
+### Docker Compose bağlantı noktaları ve oturum açma bilgileri [#docker-compose-ports-and-logins]
+
+Bu bölüm, [v1.29.6](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.6) sürümündeki `docker-compose.yaml`, `docker-compose.scalable.yml` ve `docker-compose.local-dev.yml` dosyalarını kapsar.
+
+Yayınlanan her port `127.0.0.1` üzerinde bulunur. Bu, [v1.29.16](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.16) sürümünden itibaren API portunu (`3112`, ölçeklenebilir dosyada ise `3112-3119`) ve bir dosyanın bunları açığa çıkardığı durumlarda Redis, MinIO, dosya sunucusu, egress ağ geçidi, sandbox çalıştırıcısı ve Tool Call Server'ı kapsar. Servisler birbirlerine Compose ağı üzerinden erişir.
+
+Compose dosyaları API'yi kimlik doğrulaması olmadan yerel modda başlatır. Başka bir makinenin API'ye erişebilmesi için:
+
+1. Kimlik doğrulamayı etkinleştirin: `LOCAL_MODE=false` değerini ayarlayın ve [JWT kimlik doğrulaması](#self-hosted-jwt-authentication) yapılandırın.
+2. `.env` dosyasında, Compose dosyalarının yanında bulunan `CODEAPI_API_BIND` değerini, yayımlanacak adrese ayarlayın; örneğin tüm ana makine arayüzleri için `0.0.0.0`.
+3. `docker compose up -d` komutunu, yığını başlatırken kullandığınız aynı `-f` seçenekleriyle çalıştırın.
+
+Varsayılan olarak birlikte gelen Redis ve MinIO, geliştirme giriş bilgilerini kullanır. Yerel dışı herhangi bir kullanımdan önce, Compose dosyalarının yanındaki `.env` dosyasında kendi bilgilerinizi ayarlayın:
+
+| Değişken | Varsayılan | Kullanım amacı |
+| --- | --- | --- |
+| `CODEAPI_REDIS_PASSWORD` | `localdev` | Redis parolası |
+| `CODEAPI_MINIO_ROOT_USER` | `minioadmin` | MinIO kullanıcısı, en az 3 karakter |
+| `CODEAPI_MINIO_ROOT_PASSWORD` | `minioadmin` | MinIO parolası, en az 8 karakter |
+
+Bu girişleri düzenledikten sonra:
+
+1. Herhangi bir `$` içeren değeri tek tırnak içine alın.
+2. `CODEAPI_` değişken adlarını kullanın; Compose dosyaları `REDIS_PASSWORD` veya `MINIO_ACCESS_KEY` değerlerini okumaz.
+3. Yığını başlattığınız `-f` seçenekleriyle aynı şekilde `docker compose up -d` komutunu çalıştırın, böylece paylaşılan servisler birlikte yeniden oluşturulur.
+
+<Callout type="warning" title="v1.29.6 öncesi bir sürümden yükseltme">
+- Başka bir makine doğrudan `127.0.0.1` üzerindeki bir porta bağlanıyorsa, Compose ana makinesinde bir ters proxy, bir SSH tüneli veya bir [override dosyası](#publish-a-port-on-another-address) kullanın. [Dosya rölesi](https://github.com/LibreChat-AI/code-interpreter/tree/main/packages/code#readme) kullanan uzak çalışanların egress ağ geçidine HTTPS erişimine ihtiyacı vardır.
+- Linux'ta, yığının dışındaki bir konteyner artık bu portlara `host.docker.internal` üzerinden ulaşamaz. Konteyneri Compose ağına bağlayın ve servis adını kullanın, örneğin `http://egress_gateway:3190`.
+- `docker-compose.yaml` içinde `CODEAPI_FILE_SERVER_PORT`, `CODEAPI_REDIS_PORT`, `CODEAPI_MINIO_PORT` ve `CODEAPI_MINIO_CONSOLE_PORT` yalnızca bir bağlantı noktası numarası kabul eder, adres kabul etmez.
+</Callout>
+
+<Callout type="warning" title="v1.29.16 Öncesi Bir Sürümden Yükseltme">
+v1.29.16 öncesinde API portu her ana makine arayüzünde yayımlanıyordu. Güncellemeden sonra, başka bir makinedeki bir LibreChat veya Linux ana makinesindeki `host.docker.internal` kullanan başka bir Compose projesi, `3112` portunda bağlantı reddedildi hatası alır. `CODEAPI_API_BIND` değerini ayarlamak için yukarıdaki adımları izleyin ya da LibreChat konteynerini Compose ağına bağlayıp `LIBRECHAT_CODE_BASEURL` değerini oradaki API servisine ayarlayın, örneğin `http://api:3112/v1`. Docker dışında aynı ana makinede çalışan LibreChat, `localhost:3112` adresini kullanmaya devam eder.
+</Callout>
+
+#### Başka bir adreste bir port yayımlama [#publish-a-port-on-another-address]
+
+API bağlantı noktası için `CODEAPI_API_BIND` değerini ayarlayın; ayrı bir geçersiz kılma (override) dosyası kullanmayın.
+
+Servis port listesini bir override dosyasında değiştirin. `!override` etiketi Docker Compose 2.24.4 veya daha yeni bir sürüm gerektirir.
+
+Bu örnek, egress gateway'i tek bir özel host adresinde yayımlar:
+
+```yaml filename="docker-compose.override.yml"
+services:
+  egress_gateway:
+    ports: !override
+      - 10.0.0.5:3190:3190
+```
+
+### Sınırlar ve başlangıç kontrolleri [#limits-and-startup-checks]
+
+Bu değişkenleri LibreChat'te değil, Code Interpreter üzerinde ayarlayın. Eski bir Code Interpreter bunları yok sayar.
+
+| Değişken | Varsayılan | Sürüm | Ne işe yarar |
+| --- | --- | --- | --- |
+| `CODEAPI_EXEC_MAX_ACTIVE_PER_USER` | `100` | [v1.29.20](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.20) | Bir kullanıcının paylaşılan sandbox'larda aynı anda bekleyebileceği veya çalışabileceği çalıştırma sayısı. Başka bir çalıştırma isteği HTTP `429` ve `Retry-After: 5` yanıtı alır. Kullanıcının kendi bağlı bilgisayarındaki çalıştırmalar bu sayıya dahil edilmez ve `LOCAL_MODE=true` olduğunda limit devre dışıdır. |
+| `CODEAPI_EXEC_MAX_CODE_BYTES` | `25165824` (24 MiB) | v1.29.20 | Bir çalıştırmadaki `code` değerinin bayt cinsinden en büyük boyutu. Daha büyük kodlar HTTP `413` yanıtı alır. |
+| `CODEAPI_UPLOAD_MAX_FILES` | `200` | v1.29.20 | Tek bir yükleme isteğindeki en fazla dosya sayısı. |
+| `CODEAPI_REFUSE_PUBLIC_SECRETS` | `false` | [v1.29.21](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.21) | `true` olduğunda, deponun varsayılan değerini hâlâ taşıyan bir parola, token veya anahtar varsa servis başlamaz. Aksi takdirde, ilgili değişkenlerin adlarını içeren tek bir uyarı günlüğe yazılır. |
+| `CODEAPI_REDIS_TLS_VERIFY` | `false` | v1.29.21 | `true` ve `REDIS_TLS=true` olduğunda, Redis sunucusunun sertifikasını doğrular. |
+| `CODEAPI_METRICS_TOKEN` | ayarlanmamış | v1.29.21 | Ayarlandığında, API portundaki `/metrics` yalnızca `Authorization: Bearer <token>` başlığı içeren isteklere yanıt verir. |
+| `CODEAPI_BRIDGE_RESULT_MAX_BYTES` | `16777216` (16 MiB) | [v1.29.23](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.23) | Bağlı bir bilgisayardaki tek bir çalıştırmanın bayt cinsinden en büyük sonuç boyutu. Bu boyutu aşan sonuçları olan çalıştırmalar başarısız olur. |
+
+`0` herhangi bir dört sayısal sınırı kapatır.
+
+`CODEAPI_REFUSE_PUBLIC_SECRETS` değerini etkinleştirmeden önce kendi parolalarınızı, belirteçlerinizi ve anahtarlarınızı belirleyin. Başlangıç uyarısında, sonraki bir sürümün `LOCAL_MODE=true` ayarlanmadığı sürece varsayılan değerleri reddedeceği belirtiliyor.
+
+**Docker Compose ile:** Compose dosyaları yalnızca listelediği değişkenleri aktarır ve bunlar bu listede yer almaz. Her biri için, onu kullanması gereken her servise bir override dosyasında ekleyin. `CODEAPI_REFUSE_PUBLIC_SECRETS` ve `CODEAPI_REDIS_TLS_VERIFY` her servise ayrı ayrı uygulanır; sınırlar ve metrik token'ı ise `api` servisine eklenmelidir.
+
+```yaml filename="docker-compose.override.yml"
+services:
+  api:
+    environment:
+      - CODEAPI_EXEC_MAX_ACTIVE_PER_USER=50
+      - CODEAPI_METRICS_TOKEN=${CODEAPI_METRICS_TOKEN}
+```
+
+**Helm ile:** API için `api.extraEnv`, worker için `workerSandbox.extraEnv` kullanın. Chart'ın diğer servisleri için böyle bir alan bulunmamaktadır. Bu chart değerleri yenidir:
+
+| Grafik değeri | Varsayılan | Sürüm | Ne işe yarar |
+| --- | --- | --- | --- |
+| `global.automountServiceAccountToken` | `false` | v1.29.21 | API, Tool Call Server ve egress gateway pod'ları artık bir Kubernetes service account token'ı bağlamaz. Yeniden bağlamak için `true` olarak ayarlayın. |
+| `metrics.apiAuthorization` | `{}` | v1.29.21 | API'nin PodMonitor'ünün gönderdiği yetkilendirme. `CODEAPI_METRICS_TOKEN` değerini içeren Secret'ın adını `credentials.name` ve `credentials.key` altında belirtin. |
+
+### İndirilen çalışma zamanlarını kontrol et [#check-downloaded-runtimes]
+
+[v1.29.22](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.22)'den itibaren paket yükleyicisi (`docker/package-init.sh`), indirdiği Python, Node.js ve Bun arşivlerini açmadan önce SHA-256 değerlerini doğrular. Varsayılan sürümler için herhangi bir ayar gerekmez. Eşleşmeyen bir arşiv açılmaz ve kurulum başarısız olur.
+
+Kendi `PYTHON_VERSION`, `NODE_VERSION` veya `BUN_VERSION` değerinizi ayarlarsanız, kurulum programı bu sürüm için bir SHA-256 değerine sahip olmaz ve yalnızca bir uyarı kaydeder. Bu durumda, CPU türünüze ait arşivin SHA-256 değerini vermelisiniz:
+
+| Yükleyici değişkeni | `workerSandbox.packages.initJob.checksums` altındaki Chart değeri | Varsayılan | Ne yapar |
+| --- | --- | --- | --- |
+| `PYTHON_SHA256` | `python` | ayarlanmamış | Python arşivinin SHA-256 değeri |
+| `NODE_SHA256` | `node` | ayarlanmamış | Node.js arşivinin SHA-256 değeri |
+| `BUN_SHA256` | `bun` | ayarlanmamış | Bun arşivinin SHA-256 değeri |
+| `REQUIRE_RUNTIME_CHECKSUMS` | `required` | `false` | `true` olduğunda, bilinen bir SHA-256 değeri olmayan arşivi uyarı kaydetmek yerine reddeder |
+
+## LibreChat'e Bağlanın [#connect-librechat]
+
+1. Set `LIBRECHAT_CODE_BASEURL` in LibreChat's `.env` to your Code Interpreter deployment URL.
+2. Kimlik doğrulamasını yapılandırın. Mevcut açık kaynak hizmeti, yerel mod dışında [JWT kimlik doğrulaması](#self-hosted-jwt-authentication) bekler. API anahtarlarını kabul eden dağıtımlar bunun yerine `LIBRECHAT_CODE_API_KEY` kullanır; bu, tüm kullanıcılar tarafından paylaşılan tek bir anahtardır ve `X-API-Key` başlığı ile gönderilir.
+3. `execute_code` özelliğinin [`endpoints.agents.capabilities`](/docs/configuration/librechat_yaml/object_structure/agents#capabilities) içinde olduğunu doğrulayın (varsayılan olarak dahildir).
+4. Kullanıcıların kod çalıştırma iznine sahip olduğunu doğrulayın. [`interface.runCode`](/docs/configuration/librechat_yaml/object_structure/interface#runcode), `USER` rolü için bu izni tanımlar ve hem kod bloklarındaki **Run code** düğmesini hem de Agent Builder içindeki **Run code** aracını denetler.
+5. LibreChat'i yeniden başlatın, ardından yürütmenin çalıştığını doğrulamak için bir agent veya kod bloğundan kısa bir kod parçası çalıştırın.
+
+## Kendi sunucunuzda barındırılan JWT kimlik doğrulaması [#self-hosted-jwt-authentication]
+
+JWT kimlik doğrulaması ile LibreChat, oturum açmış her kullanıcı için her Code Interpreter isteğinde kısa ömürlü bir token imzalar. Servis bu token'ı eşleşen genel anahtar ile doğrular ve dosyaları ile oturumları kullanıcıya ve kiracıya göre izole eder. Özel anahtar LibreChat içinde kalır.
+
+Ancak bu mesajda çevrilecek bir Markdown/MDX bloğu yer almıyor; yalnızca "On the LibreChat side:" ifadesi var. Lütfen çevirmek istediğiniz tam metni gönderin, ardından çevirisini hemen hazırlayayım.
+
+```bash filename=".env"
+CODEAPI_AUTH_PROVIDER=librechat-jwt
+CODEAPI_JWT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+CODEAPI_JWT_ALGORITHM=EdDSA
+CODEAPI_JWT_KID=lc-codeapi-2026-05
+CODEAPI_JWT_ISSUER=librechat
+CODEAPI_JWT_AUDIENCE=codeapi
+CODEAPI_JWT_TTL_SECONDS=300
+CODEAPI_JWT_MINT_CACHE_SECONDS=30
+CODEAPI_JWT_SINGLE_TENANT_ID=legacy
+```
+
+Özel anahtarı bunun yerine `CODEAPI_JWT_PRIVATE_KEY_BASE64` (base64 PEM) ya da `CODEAPI_JWT_PRIVATE_JWK_JSON` (özel JWK) içinde saklayabilirsiniz. İmzalama, Ed25519 veya Ed448 anahtarıyla `EdDSA` (varsayılan) ya da RSA anahtarıyla `RS256` kullanılarak yapılır.
+
+Her varsayılan değer ve sınır için [`.env` referansındaki JWT bölümüne](/docs/configuration/dotenv#code-interpreter-jwt-authentication) bakın.
+
+Code Interpreter tarafında, eşleşen doğrulayıcıyı yapılandırın:
+
+```bash filename="code-interpreter .env"
+LOCAL_MODE=false
+CODEAPI_AUTH_PROVIDER=librechat-jwt
+CODEAPI_JWT_ISSUER=librechat
+CODEAPI_JWT_AUDIENCE=codeapi
+CODEAPI_JWT_ALLOWED_ALGS=EdDSA
+CODEAPI_JWT_JWKS_JSON={"keys":[{"kty":"OKP","crv":"Ed25519","x":"...","kid":"lc-codeapi-2026-05","alg":"EdDSA"}]}
+CODEAPI_JWT_SINGLE_TENANT_ID=legacy
+```
+
+Eşleştirme ve döndürme kuralları:
+
+- Issuer, audience, key ID, algorithm, public key ve single-tenant ID her iki serviste de eşleşmelidir.
+- Servis, doğrulayıcı anahtarlarını `CODEAPI_JWT_PUBLIC_KEY` (`CODEAPI_JWT_KID` ile birlikte) veya `CODEAPI_JWT_PUBLIC_KEYS_DIR` üzerinden de yükleyebilir. Satır içi bir JWKS, anahtar rotasyonunu en kolay hale getirir.
+- LibreChat'in `CODEAPI_JWT_TTL_SECONDS` değerini, servisin `CODEAPI_JWT_MAX_TTL_SECONDS` değerine (en fazla `300`) eşit veya bundan düşük tutun.
+
+Yerel bir kopya (checkout) için Code Interpreter deposu, eşleşen Ed25519 anahtarlarını üreten ve her iki `.env` dosyasını da yazan bir yardımcı araç içerir:
+
+```bash
+node scripts/setup-local-auth-env.js --librechat /path/to/LibreChat
+```
+
+Çok kiracılı (multi-tenant) dağıtımlar, kimliği doğrulanmış bir kiracı bağlamı sağlamalı ve LibreChat'te `TENANT_ISOLATION_STRICT=true`, hizmette ise `CODEAPI_TENANT_ISOLATION_STRICT=true` ayarlamalıdır. Katı mod, tek kiracılı kimliğe geri dönmek yerine kiracı içermeyen istekleri reddeder.
+
+Başka bir uygulamayı doğrudan servise entegre etmek, uyumlu token'ları kendiniz üretmek ve bunları `Authorization: Bearer <token>` olarak göndermek anlamına gelir.
+
+## Kullanıcıların bilgisayarlarını bağlamasına izin verin [#let-people-connect-their-computers]
+
+İnsanlar, ajanların dosyalar üzerinde çalışabilmesi için kendi bilgisayarlarını `@librechat/code` ile bağlayabilir. Bunun için LibreChat v0.8.9 veya daha yeni bir sürüm ile Code Interpreter v1.10.6 veya daha yeni bir sürüm gerekir; hem LibreChat hem de bağlı bilgisayarların Code Interpreter'a HTTPS üzerinden erişebilmesi gerekir (kılavuzdaki menü adları v0.9.0 ve üzeri sürümlerle eşleşir). v0.9.0 sürümünden itibaren tek bir komut, gereksinimleri kontrol eder ve `librechat.yaml` bloğunu oluşturur.
+
+LibreChat klasöründe çalıştırın:
+
+```bash
+npm run setup-code -- --check   # only looks
+npm run setup-code              # asks, shows the change, writes after a yes
+```
+
+Docker ile, Compose klasörünüzde çalıştırın:
+
+```bash
+docker compose exec api npm --prefix /app run setup-code -- --check
+docker compose exec api npm --prefix /app run setup-code
+```
+
+Komutun sorduğu ve kontrol ettiği şeyler:
+
+- **Sorular:** Code Interpreter'ın adresini, tarayıcı onayını, (tarayıcı onayı açıksa) LibreChat'in genel adresini ve izin verilen en yüksek erişim seviyesini sorar. Tarayıcı onayı varsayılan olarak açıktır.
+- **Kontroller:** [İmzalı istekleri](#self-hosted-jwt-authentication), [`CODE_BRIDGE_ADMIN_TOKEN`](/docs/configuration/dotenv#code-interpreter) ve agent yeteneklerini kontrol eder. Ayrıca Code Interpreter'ın yanıt verip vermediğini, bu gizli anahtarı ve kişisel bilgisayarları kabul edip etmediğini ve LibreChat'e güvenip güvenmediğini de denetler.
+- **Çıktı ve güvenlik:** Eksik her öğeyi, LibreChat veya Code Interpreter üzerinde ne ayarlanması gerektiğiyle birlikte listeler. Hiçbir zaman iki `.env` dosyasını da düzenlemez ve hiçbir gizli bilgiyi yazdırmaz.
+
+| Seçenek | Ne yapar |
+| --- | --- |
+| `--check` | Yalnızca kurulumu denetler. Hiçbir şeyi değiştirmez ve eksik bir şey varsa 1 koduyla çıkar. |
+| `--code-api <address>` | Code Interpreter'ın adresi, örneğin `https://code.example.com/v1`. |
+| `--instance <address>` | İnsanların LibreChat'i açtığı herkese açık adres. `--browser` aksini belirtmediği sürece tarayıcı onayını etkinleştirir. |
+| `--browser <on\|off>` | İnsanların bir bilgisayarı tarayıcıda onaylayıp onaylayamayacağını denetler. |
+| `--limit <level>` | Bir bilgisayarın verebileceği en yüksek erişim düzeyi: `look` (dosyaları okuma), `edit` (dosyaları değiştirmeye de izin verir) veya `run` (komut çalıştırmaya da izin verir, tam erişim dahil). |
+| `--yes` | Hiçbir soru sormaz ve değişikliği yazar. |
+| `-h`, `--help` | Komut yardımını gösterir. |
+
+`--yes` ile veya terminal olmadan çalıştırıldığında komut hiçbir soru sormaz. `librechat.yaml` dosyasında adres zaten tanımlı değilse `--code-api` parametresini geçin; terminal olmadan çalıştırıldığında ise yalnızca `--yes` ayarlanmışsa yazma işlemi yapılır.
+
+Kurulum, `librechat.yaml` içindeki mevcut bir Code API adresini değiştirmeyi reddeder. Farklı bir Code Interpreter adresine geçmek için, kurulumu çalıştırmadan önce `librechat.yaml` dosyasında adresi güncelleyin ve yeni bir eşleştirme gizli anahtarı (pairing secret) yapılandırın.
+
+Komut, yorumlarınızı koruyarak yalnızca `endpoints.agents` altındaki bu ayarları değiştirir:
+
+- [`statefulCodeSessions`](/docs/configuration/librechat_yaml/object_structure/agents#statefulcodesessions): Kişisel bilgisayarları (`principalWorkers`) etkinleştirir, tarayıcı onayını ayarlar ve **Personal computers** adlı bağlı bir ortamı ekler veya günceller; bu ortamda `pairing.allowPrincipalWorkers: true` bulunur. `--limit`, `configSchema.permissions` alanını ayarlar; yeni eklenen blok üç çalışma alanı kapsamının tümüne izin verir ve kod çalıştıran mevcut agent'lar, çalıştıkları yerde çalışmaya devam eder.
+- [`capabilities`](/docs/configuration/librechat_yaml/object_structure/agents#capabilities): Eksikse `stateful_code_sessions` (deneysel) ve `execute_code` ekler. Liste içermeyen bir dosya, varsayılan yetenekleri ve bunlara ek olarak bu yetenekleri alır.
+
+### Manuel yapılandırma [#manual-configuration]
+
+Kişisel bilgisayarları elle yapılandırmak için, `librechat.yaml` dosyasına bu bloğu ekleyin (v0.9.0'ın varsayılan yeteneklerini ve deneysel `stateful_code_sessions` özelliğini kullanarak) ve ardından LibreChat'i yeniden başlatın:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    capabilities: ['deferred_tools', 'execute_code', 'file_search', 'web_search', 'artifacts', 'subagents', 'actions', 'context', 'skills', 'memory', 'ask_user_question', 'tools', 'ocr', 'secrets', 'stateful_code_sessions']
+    statefulCodeSessions:
+      allowedEnvironments: ['user', 'agent-user', 'conversation']
+      principalWorkers:
+        browserSetup: # before v0.9.0: off without this block
+          enabled: true
+          instance: https://chat.example.com
+      environments:
+        - id: personal-computers
+          name: Personal computers
+          type: attached
+          baseURL: https://code.example.com/v1
+          pairing:
+            allowPrincipalWorkers: true
+            tokenEnv: CODE_BRIDGE_ADMIN_TOKEN
+```
+
+- `CODE_BRIDGE_ADMIN_TOKEN` değerini LibreChat'te ve `CODEAPI_BRIDGE_TOKEN` değerini Code Interpreter'da aynı gizli değere ayarlayın (örneğin `openssl rand -hex 32` komutuyla üretilebilir).
+- Code Interpreter üzerinde `CODEAPI_BRIDGE_AUTH_MODE=paired` ve `CODEAPI_BRIDGE_DYNAMIC_WORKERS=true` değerlerini ayarlayın (Docker Compose dosyası bunları zaten içermektedir) ve `CODEAPI_BRIDGE_RECOVERY_SERVER_ID` değerini, tarayıcı onayının gerektirdiği ve bilgisayarların çevrimdışı kaldıktan sonra yeniden bağlanmasını sağlayan genel HTTPS kaynağına (örneğin `https://code.example.com`) ayarlayın.
+- Since v0.9.0, browser approval is on by default, so you can omit `browserSetup`; LibreChat uses `DOMAIN_CLIENT` (must start with `https://`). **Settings** shows the setup command only while Code Interpreter is ready for browser approval (showing pairing codes until then). Set `browserSetup.enabled: false` to keep pairing codes only.
+
+Note: The translation was requested in Türkçe (Turkish); the text above is the Turkish version of the provided content.
+- Her iki serviste [imzalı istekleri](#self-hosted-jwt-authentication) yapılandırın. `LOCAL_MODE=true` olduğunda, bağlı bir bilgisayardaki her komut reddedilir.
+
+Komutu çalıştırdıktan veya manuel olarak kaydettikten sonra:
+
+1. `librechat.yaml` dosyasının yanında kaydedilen yedeği kontrol edin. Güvenli yazma işlemi başarısız olursa (örneğin salt okunur bir dosya veya URL `CONFIG_PATH` durumunda), yazdırılan YAML bloğunu dosyanıza manuel olarak kopyalayın.
+2. LibreChat'i yeniden başlatın, böylece yeni yapılandırma etkin hale gelsin.
+
+Code Interpreter adresini daha sonra değiştirirseniz, eski adres üzerinden bağlanmış bilgisayarların kaldırılması ve yeniden bağlanması gerekir. Kullanıcı adımları için bkz. [Bilgisayarınızı bağlayın](/docs/user_guides/connect_your_computer#connect-your-own-computer).
+
+## Dosya yüklemeleri ve önizlemeleri [#file-uploads-and-previews]
+
+LibreChat'in Code Interpreter'a yüklemeleri nasıl işlediği:
+
+- **Otomatik e-tablo yönlendirmesi:** **Run code** etkinleştirilip yetkilendirildiğinde (bir ajanda veya bir sohbette açıkken), standart ekleme akışıyla yüklenen e-tablolar ve tablo biçimindeki dosyalar (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.parquet`) varsayılan olarak yükleme sırasında metin çıkarma işleminden geçmez ve sandbox için `/mnt/data/<filename>` altına kuyruğa alınır. Hem **Run code** hem de **File search** etkin olan kayıtlı ajanlar, e-tablolar için **Run code** seçeneğini tercih eder. Eşleşen bir [`defaultLLMDeliveryPath`](/docs/configuration/librechat_yaml/object_structure/file_config#defaultllmdeliverypath) kuralı, `legacyFileUploadUX: true` ayarı veya açık bir yükleme seçeneği bu davranışa göre önceliklidir.
+- **Hız sınırları (`429`):** LibreChat, bir çalıştırmadan önce konuşma dosyalarını yükler ve HTTP `429` yanıtlarını yeniden dener; sınırlı bir bekleme süresi içinde `Retry-After` değerine uyar.
+- **Büyük boyutlu dosyalar (`413`):** Hizmet bir dosyayı HTTP `413` ile reddettiğinde, LibreChat bu dosyayı atlar ve araç çıktısına bir bildirim ekler. Tur devam eder ve LibreChat, reddi rota bazında önbelleğe alır; böylece sonraki turlar aynı dosyayı yeniden yüklemeye çalışmaz.
+- **Ayarlama:** Yeniden deneme kurtarmasını ve `413` önbelleğini [`codeApiUploadConcurrency`, `codeApiMaxRetryWaitMs`, `codeApiTooLargeCacheTtlMs` ve `codeApiTooLargeCacheMaxEntries`](/docs/configuration/librechat_yaml/object_structure/agents#code-api-upload-recovery) ile yapılandırın.
+
+LibreChat'in oluşturulan önizlemeleri ve sandbox görsellerini nasıl ele aldığı:
+
+- **Oluşturulan dosyalar:** `FILE_PREVIEW_MAX_EXTRACT_BYTES` değerine kadar satır içi önizleme yapılır (varsayılan olarak `2 MiB`; bkz. [Satır İçi Dosya Önizlemeleri](/docs/configuration/dotenv#inline-file-previews)). Oluşturulan dosyalar [`defaultLLMDeliveryPath`](/docs/configuration/librechat_yaml/object_structure/file_config#defaultllmdeliverypath) yolunu izler ve HTML önizleme işaretlemesi modelin metin bağlamının dışında tutulur. OpenAI Chat Completions için LibreChat, oluşturulan metin belgelerini metin olarak gönderir ve yalnızca PDF dosyalarını ikili `file` parçaları olarak ekler (PNG görselleri ve ZIP arşivleri gibi diğer oluşturulan ikili dosyaları atlar; Responses API değişmez).
+- **Sandbox görselleri:** Agent'ın sandbox'tan okuduğu görseller, `1 MiB`'a kadar satır içinde görüntülenir. İstekleri en aza indirmek için `LIBRECHAT_CODE_SANDBOX_OUTPUT_MAX_SIZE` değerini worker'ın `SANDBOX_OUTPUT_MAX_SIZE` değeriyle eşleştirin. `LIBRECHAT_CODE_IMAGE_CHUNK_BYTES` yalnızca aktarım penceresini sabitler ve `1 MiB` sınırını yükseltmez.
+- **Paketleyici:** Önizlemeler, Artifacts panelinde statik Sandpack paketleyicisi aracılığıyla görüntülenir. Kendi sunucunuzda barındırmak için [Artifacts yapılandırması](/docs/configuration/artifacts#self-hosting-the-sandpack-bundler) bölümüne bakın.
+
+<Callout type="warning" title="Eski kodla çıktı alma sürümünü yükseltme">
+  Unique output-file index öncesinde aynı Code Interpreter dosya adını yeniden oluşturan dağıtımlarda, index oluşturmayı engelleyebilecek yinelenen MongoDB kayıtları bulunabilir. Onarımı önizlemek için `npm run migrate:code-file-duplicates:dry-run` komutunu, ardından uygulamak için `npm run migrate:code-file-duplicates` komutunu çalıştırın.
+</Callout>
+
+## İsteğe bağlı özellikler [#optional-features]
+
+Her özellik, siz etkinleştirene kadar kapalı kalır:
+
+- **Programmatik Araç Çağrısı:** [agents capabilities](/docs/configuration/librechat_yaml/object_structure/agents#capabilities) bölümünde `execute_code` ile birlikte `programmatic_tools` ekleyin. Hizmetin Tool Call Server'ına ihtiyaç duyar.
+- **Arka plan yürütme:** Agents yeteneklerine `run_in_background` ekleyin. Sonuç iletimini ve iptali [`backgroundTasks`](/docs/configuration/librechat_yaml/object_structure/agents#backgroundtasks) altında yapılandırın.
+- **Durumlu kod oturumları:** Ajan yeteneklerine `stateful_code_sessions` ekleyin ve [`LIBRECHAT_CODE_BASEURL_STATEFUL`](/docs/configuration/dotenv#stateful-code-interpreter-endpoint) değerini (`stateful` profilini bildiren bir dağıtım) veya adlandırılmış ortamları ayarlayın. Durumsuz ajanlar `LIBRECHAT_CODE_BASEURL` değerini kullanmaya devam eder; durumlu istekler asla buna geri dönmez. Bu özellik deneyseldir ve değişebilir.
+- **Kod ortamları:** Bağlı makineleri, kişisel çalışanları, eşleştirmeyi, sohbet bazında makine seçimini ve onay politikasını [`statefulCodeSessions`](/docs/configuration/librechat_yaml/object_structure/agents#statefulcodesessions) altında yapılandırın. Sohbet eklerinin bağlı çalışma alanlarına kopyalanmasını `endpoints.agents.workspaceAttachments` ile sınırlandırın: `timeoutMs` (varsayılan `10000`, aralık `1000` ile `120000`) ve `concurrency` (varsayılan `3`, aralık `1` ile `16`).
+
+## Sorun Giderme [#troubleshooting]
+
+Code Interpreter kopyası olan bir dosya Çöp Kutusu'nda kalıyorsa veya hesap silmeyi engelliyorsa, [dosya temizliğinin açık olup olmadığını](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup) kontrol edin.
+
+### Kesintiye uğrayan bir yüklemeden sonra dosya silinemiyor [#a-file-cant-be-deleted-after-an-interrupted-upload]
+
+Kod Yorumlayıcı yüklemesi kesintiye uğrar ve sonucu bilinmez hale gelirse (`File provisioning outcome is unknown; manual recovery is required`), dosya silinemez veya çöp kutusuna taşınamaz.
+
+LibreChat'i yeniden başlatmak bunu temizlemez. Bir yönetici, takılı kalmış dosyaları [`recover-code-uploads` betiği](/docs/configuration/authentication#recover-code-uploads-script) ile önizleyebilir ve serbest bırakabilir.

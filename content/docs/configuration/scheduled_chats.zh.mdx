@@ -1,0 +1,187 @@
+---
+title: 定时聊天
+seoTitle: 在 LibreChat 中启用并配置定时对话
+icon: CalendarClock
+description: '启用定时对话,设置限制和项目规则,允许无人值守的 MCP 访问,并满足 Redis 和 checkpointer 的要求。'
+---
+
+[定时对话](/docs/features/scheduled_chats)目前为实验性功能,需要您主动开启后才会生效。定时运行会在无人值守时占用模型、工具以及代码解释器资源,因此在启用之前,请先查看下方的部署要求。
+
+<ThemeImage
+  light="/images/user_guides/automations/automations-panel-menu-light.webp"
+  dark="/images/user_guides/automations/automations-panel-menu-dark.webp"
+  alt="侧边面板中的&quot;自动化&quot;列表,显示已启用和已暂停的计划任务,其时钟图标上带有状态圆点,并打开&quot;更多选项&quot;菜单,其中包含&quot;编辑&quot;、&quot;关闭&quot;、&quot;立即运行&quot;和&quot;删除&quot;"
+/>
+
+## 启用 [#enable]
+
+在 `librechat.yaml` 中添加 `interface.schedules` 配置,然后重启 LibreChat:
+
+```yaml filename="librechat.yaml"
+interface:
+  schedules:
+    use: true
+    create: true
+    maxPerUser: 10
+    minIntervalMinutes: 60
+    autoDisableAfterFailures: 5
+    fireConcurrency: 5
+    requireProject: false
+    # projectId: '000000000000000000000000'
+```
+
+`use` 和 `create` 会在启动时以及管理员从管理面板重新加载 `librechat.yaml` 时，为内置的 `USER` 和 `ADMIN` 角色设置 `SCHEDULES` 权限。每次启动和重新加载时，都会重新写入显式配置的键，因此在[管理面板](/docs/features/admin_panel)中按角色所做的更改，只有在 `librechat.yaml` 中省略该键时才会保留。`use` 允许用户查看自己的定时任务，`create` 还允许用户创建、编辑、启用、运行和删除定时任务。
+
+其余的键用于设置运行时限制:
+
+<OptionTable
+  options={[
+    ['maxPerUser', 'Number', '每位用户可拥有的最大计划数量（包括已禁用的计划，已完成的计划不计入）。设置为 0 可阻止创建。', '10'],
+    ['minIntervalMinutes', 'Number', '同一计划两次运行之间允许的最短间隔。适用于所有执行频率,包括自定义 cron。', '60'],
+    ['autoDisableAfterFailures', 'Number', '连续失败运行次数达到此值后,计划将自动禁用。', '5'],
+    ['fireConcurrency', 'Number', '在整个部署中同时允许执行的计划任务最大数量。', '5'],
+    ['requireProject', 'Boolean', '每个计划都必须解析到一个 Chat Project,在保存时以及每次运行之前进行检查。', 'false'],
+    ['projectId', 'String', '将每个定时对话固定到一个聊天项目,并隐含 requireProject。', ''],
+  ]}
+/>
+
+`schedules: true` 会以以下默认值启用该功能。设置 `schedules: false` 或 `use: false` 将在全局范围内停止 schedules,并且角色、组或用户级别的覆盖设置无法解除这一限制。
+
+每次运行前都会重新检查项目规则。如果某个计划任务不再满足 `requireProject`,或其所属项目已被删除,该计划任务会自行禁用,而不会启动一个未限定范围的对话。
+
+一个全局范围的 `projectId` 对任何能够打开该聊天项目的人（其所有者或与其共享该项目的用户）都有效。当所有者需要不同的目标位置时，可以在角色、用户组或用户的覆盖配置中设置 `projectId`。
+
+有关完整的字段列表（包括 `admissionConcurrency`、`mcpPreflightConcurrency`、`mcpPreflightTimeoutMs`、`once.keepDays` 以及 `history.pageSize` / `history.maxPageSize`），请参阅 [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules)。
+
+## 错过的运行 [#missed-runs]
+
+在 v0.9.0 之前,如果一次运行无法在 15 分钟内启动,该运行会被跳过,且仅在服务器日志中留下一行记录。
+
+自 v0.9.0 起,当所有运行槽位都被占用时,已到期的计划任务会等待,并在有槽位空闲后开始运行:
+
+- **重复计划:** 最多等待 `startWithinMinutes`(默认 `60` 分钟,范围为 `5` 到 `1440`,位于 [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules) 中)。无法关闭等待,因为最小值为 `5` 分钟;如需增加时段,请提高 `fireConcurrency`(默认 `5`)。
+- **一次性计划任务:** 改为最多等待 `once.lateMinutes`(默认为 `1440` 分钟;小于 `2` 的值仍保留 2 分钟的准时窗口)。
+- **轮次顺序:** 空闲名额优先分配给当前活跃运行数最少的用户,其次分配给等待时间最长的用户。若某个计划的下次到期时间在等待期间到达,则该计划保留其轮次。
+
+根据运行是否按时启动,LibreChat 随后记录的内容会有所不同:
+
+- **迟开始的运行仍在其时间窗口内：** 对于重复性计划，还会列出最多 12 个最新已过的时间点（早于任何最后一天之前）。一次性计划没有更晚的时间需要跳过。
+- **错过的时间（当上一次运行仍在等待时）：** 当所有时段均被占用时，这些已过去的时间会显示为 **已跳过**（**上一次运行仍在等待**）。其他已过去的时间（例如服务器停机）则显示为 **已错过**（**未能按时开始**）。这两者都不会替换卡片的最后一次运行记录，也不计入 `autoDisableAfterFailures`。
+- **窗口期内未启动:** LibreChat 会为第一个到期时间写入一条 **Missed** 记录,并省略更早的错过时间。若自该时间到期起至最近 5 分钟内所有时间槽均已占满,原因为 **No free run slot in time**;否则,原因为 **Not started in time**。
+- **错过运行后的计划状态:** 重复计划保持开启,并移动到仍处于 `startWithinMinutes` 范围内的第一个时间点,或下一个未来时间点(或在其最后一天之后结束)。一次性计划将以错过状态结束。错过的运行永远不计入 `autoDisableAfterFailures`。
+- **Schedule is off:** 未列出任何内容。
+
+当服务器被强制终止时,其占用的调度时段如何释放,取决于您的 Redis 和租约设置:
+
+| 设置 | 硬杀进程后何时释放槽位 |
+| --- | --- |
+| 已启用 Redis 流和 [`endpoints.agents.redisGenerationLease`](/docs/configuration/librechat_yaml/object_structure/agents#redisgenerationlease)(默认),运行已开始 | 其他服务器会在 `ttlMs` 加上 `recoverAfterMs` 之后结束该运行(默认为 40 秒,每 15 秒检查一次)。 |
+| 同样的设置,服务器在获取第一个租约之前已崩溃 | 其他服务器会在 `startWithinMs`(默认为 2 分钟,另加 15 秒的扫描周期)之后释放该槽位。 |
+| 未启用 Redis 流(例如 `SCHEDULES_SINGLE_PROCESS=true`),或服务器在创建 Redis 任务之前已崩溃且没有失败投递 | 已崩溃的服务器会将其计划槽位占用长达 30 分钟。 |
+| `redisGenerationLease: false` | 其他服务器不会自动结束其 Redis 运行。 |
+
+如果计划所有者持续看到 **Missed**,请根据显示的原因进行排查:
+
+- **没有可用的空闲运行时段：** `fireConcurrency`（默认值为 `5`）下的每个时段都已被定时运行或**立即运行**占用。请提高 `fireConcurrency` 或 `startWithinMinutes`，将定时任务分散到不同时间，或检查是否存在运行时间过长的任务。
+- **每用户的槽位限制:**当启用 `LIMIT_CONCURRENT_MESSAGES` 时,定时任务的 **立即运行** 同样会占用所有者的一个聊天槽位。角色、用户组或用户级别的覆盖设置还可以为特定用户设置更低的 `fireConcurrency`。
+- **未按时启动：** 确认 LibreChat 正在运行，并且定时任务未被 `SCHEDULES_DISABLED` 或 `interface.schedules: false` 停用。当启动较晚且名额未满时，对于在延迟运行开始之前已经过去的时间点，也会出现此原因。
+- **读取服务器日志:** 日志会隐去计划名称和原因,输出 `[schedules] Protected worker diagnostic (details withheld)`。在到期时间附近出现此类 `error` 条目,仍可确认调度器发生了故障。
+
+### 升级时存在等待中的运行任务 [#upgrading-with-waiting-runs]
+
+在 v0.9.0 之前的服务器与较新的服务器同时运行时,较旧的服务器仍会将延迟超过 15 分钟的计划任务标记为已跳过。请在启动新服务器之前停止所有旧服务器,或在业务空闲期间进行升级。
+
+## 无人值守的 MCP 访问 [#unattended-mcp-access]
+
+在运行开始之前,LibreChat 会检查定时智能体及其子智能体所需的每一个 MCP 工具。需要用户登录或设置的服务器永远不会被等待;请参阅[需要登录的 MCP 服务器](/docs/user_guides/automations#mcp-servers-that-need-a-sign-in)。
+
+自 v0.9.0 起,到期的计划任务在遇到无法访问的服务器时,会最多等待 [`interface.schedules.mcpWaitMinutes`](/docs/configuration/librechat_yaml/object_structure/interface#schedules)(整数 `0` 至 `60`,默认值为 `5`;`0` 表示跳过等待)。系统大约每分钟重新检查一次。等待结束后,任务将在没有该服务器的情况下运行,或根据 **If a tool is unavailable(工具不可用时)** 的设置跳过本次运行。
+
+该等待时间上限为 `startWithinMinutes` 的一半(若为一次性计划,则为 `once.lateMinutes`)。如果同一服务器在上一次运行时已无法访问,LibreChat 不会再次等待。
+
+要让用户为无人值守运行授权 MCP 工具,请配置 `interface.schedules.mcpConsent`:
+
+| Key | Details |
+| --- | --- |
+| `mcpConsent.enabled` | 启用无人值守的 MCP 授权。 |
+| `mcpConsent.maxLifetimeHours` | 限制授权的有效时长,取值范围为 `1` 至 `8760` 小时(默认值为 `168`)。 |
+| `mcpConsent.resources` | 列出所有者可以授权的 MCP 资源。请参阅 [`schedules.mcpConsent.resources`](/docs/configuration/librechat_yaml/object_structure/interface#schedulesmcpconsentresources)。 |
+| `mcpConsent.requireAfter` | 带时区的引号时间戳,例如 `'2027-01-31T00:00:00Z'`。在此时间之后,未获得授权的计划任务将无法使用 MCP 工具;若未设置此项,现有计划任务将持续运行,直至被编辑。 |
+| `mcpConsent.renewOnSignIn` | 自 v0.9.0 起,默认值为 `true`(位于 [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules) 中)。在新的登录(而非刷新标签页会话)时,为未暂停且未更改的访问授权续期,续期时长至少为 `168` 小时(若 `maxLifetimeHours` 更短,则以其为准)。 |
+| `mcpReceiptRetry.baseMs`, `mcpReceiptRetry.maxMs` | 设置授权回执的重试退避时间(默认值分别为 `250` 毫秒和 `30000` 毫秒)。 |
+
+当启用 `mcpConsent.renewOnSignIn` 时,重新登录还会恢复那些仅因访问权限过期而停止的计划任务。请在 [`endpoints.agents.signInRenewal`](/docs/configuration/librechat_yaml/object_structure/agents#signinrenewal) 下设置每次登录的并发数和超时时间。
+
+一旦启用,计划所有者可在计划编辑器中的 **Scheduled MCP authorization** 下授权工具。有关用户操作步骤,请参阅 [需要登录的 MCP 服务器](/docs/user_guides/automations#mcp-servers-that-need-a-sign-in)。
+
+所有者可以选择特定的服务器和工具、整个智能体、整个服务器，或将 Skills 作为一个整体项目进行选择（包括之后新增的内容）。授权仅涵盖所选内容，且仅在截止日期前有效；如果所有者允许，也包括写入类工具。
+
+每个智能体最多可以授权 1,000 个工具和技能(每个智能体在每个已声明的 MCP 服务器上最多 256 个)。超出数量的选择将被拒绝,并显示明确的提示信息。
+
+### 事件触发工具访问 [#event-trigger-tool-access]
+
+事件触发器始终需要通过单个工具和技能名称进行显式访问。无需配置任何键即可启用此功能。
+
+**运行整个智能体**不适用于事件触发器。保存触发器或在**工具访问**中确认后,会更新已存储的访问权限;请参阅[允许智能体的工具](/docs/user_guides/event_triggers#allow-the-agents-tools)。
+
+<ThemeImage
+  light="/images/user_guides/automations/event-tool-access-light.webp"
+  dark="/images/user_guides/automations/event-tool-access-dark.webp"
+  alt="为事件触发器显示“已授权”状态及“允许至”时间戳的工具访问对话框,“工具”下包含各工具复选框,并设有“授权有效期(小时)”“每次登录时续期”以及“确认授权”和“撤销授权”按钮"
+  width={460}
+/>
+
+- **登录续期:** 默认启用,由 [`endpoints.agents.events.renewGrantsOnSignIn`](/docs/configuration/librechat_yaml/object_structure/agents#eventsrenewgrantsonsignin)(`true`)控制。新的登录(而非刷新的标签页会话)会为至少 168 小时内已授予的已启用(以及服务器暂停的,保持暂停状态)触发器续期,若最长允许时间更短,则按最长允许时间续期。
+- **续期排除项:** 已被撤销或更改的触发器，或仍具有整个 Agent 或整个群组访问权限的触发器，在登录时不会续期。定时任务和事件触发器的每次登录并发数及总时长，均通过 [`endpoints.agents.signInRenewal`](/docs/configuration/librechat_yaml/object_structure/agents#signinrenewal) 进行配置。
+- **选择上限：** 每个智能体最多可选择 **1,000** 个工具和技能，每次触发最多可包含 **100** 个智能体（包括子智能体），有效期最长为 **168 小时**（7 天）。选择超出上限的内容将被拒绝，且不会保存。
+- **列表与 API 密钥上限：**服务器或技能列表超过 1,000 项时，将被视为无法列出。智能体 API 密钥以及在已声明的 MCP 服务器上选择的工具，每个智能体和服务器的上限仍为 **256**。
+- **服务器列表超时：** 当触发器的代理选择了一个未缓存的完整 MCP 服务器时，列表获取会使用 [`mcpSettings.catalogRecovery.discoveryTimeoutMs`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#catalogrecovery)（默认值为 `3000` 毫秒）作为检查服务器、加载配置和列出工具各步骤的单步超时时间。
+- **滚动更新:** 在用户创建或保存事件触发器之前,完成所有服务器的更新。请参阅[升级与滚动部署](/docs/configuration/upgrade#details-for-some-setups)。
+
+### 以用户身份运行的服务器 [#servers-that-act-as-the-user]
+
+需要使用 [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo) 的 MCP 服务器,需要在计划所有者不在场时完成其登录。请在 `librechat.yaml` 中启用 [后台登录](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in):
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['automations']
+```
+
+`automations` 涵盖定时任务和事件触发器两类。启用后,每个由 OpenID 用户拥有的定时任务和事件触发器都需要已存储的登录凭证,无论是否使用 MCP。配置 [`require: whenNeeded`](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in#ask-for-it-only-when-a-run-needs-it) 后,只有使用用户令牌的任务才需要。用户可在 **Settings > Integrations > Background sign-in** 中存储凭证;详见 [Background sign-in](/docs/user_guides/automations#background-sign-in)。
+
+- 当后台登录关闭时,对于 `obo` MCP 服务器,消息会提示管理员为定时任务进行设置;在聊天中重新连接该服务器无济于事。
+- 在启用后台登录,并在**如果工具不可用**下选择了**跳过本次运行**,且未保存任何登录信息的情况下,保存或启用计划时,系统会提示用户前往**设置 > 集成**进行登录。
+
+退出登录会移除已保存的登录信息。如果超过 `maxAgeDays`(默认为 `30`)或在 `idleDays`(默认为 `14`)内没有运行记录,登录信息也会过期,因此请让 `idleDays` 的值大于两次运行之间的间隔。未设置 `runs` 时,还会包含用于每用户 [智能体渠道](/docs/features/agent_channels) 的 `channels`。
+
+一个将 `{{LIBRECHAT_OPENID_ACCESS_TOKEN}}` 作为其 Bearer 令牌发送的服务器,无论是否保存了登录凭据,都无法被定时任务使用。其提示信息会要求用户请管理员设置一个可续期的凭据提供方,并说明在聊天中重新连接并不能解决该问题。
+
+## 固定聊天计划 [#fixed-chat-schedules]
+
+默认情况下,每次计划任务运行都会启动一个新对话。若要让计划任务改为继续某个已有的智能体对话,请在 [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules) 下启用这两个配置项(两者默认均为 `false`):
+
+- `interface.schedules.fixed: true` 可在创建定时任务时，在 **Chat destination** 下选择已有的对话。
+- `interface.schedules.fixedDispatch: true` 可在整个部署范围内将运行任务分派到固定的聊天会话中。
+
+在启用 `fixedDispatch` 之前,请先升级并排空旧版本的调度器与聊天写入组件;同时,对于可能暂停的运行,请使用跨副本共享的 Redis 流以及持久化的共享检查点存储器。在禁用 `fixedDispatch` 或降级之前,请先停止新的运行,结束或停止所有正在进行的固定调度运行,并在对话写入围栏仍然生效时排空写入操作。
+
+## 部署要求 [#deployment-requirements]
+
+自 v0.9.0 起,`filters.messages.pii.action: redact` 会替换计划任务提示词、订阅提示词以及订阅事件数据中的匹配内容。参见 [Redaction](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction)。
+
+定时对话通过 MongoDB 租约进行协调,因此多个副本可以共同分担工作。同时还需要:
+
+- **多副本部署中的 Redis 流:** 设置 `USE_REDIS=true`(`USE_REDIS_STREAMS` 未设置或为 `true`)。若设置了 `USE_REDIS_STREAMS=true` 但未设置 `USE_REDIS=true`,则会回退到内存流;而在没有共享流的情况下,保存计划会失败,而不会启动另一个副本无法恢复或停止的任务。
+- **能够暂停的智能体的持久化检查点器**:使用 Ask User 或工具审批的智能体需要 Redis 流和共享检查点器,即使是在单进程环境中也是如此。默认的 MongoDB [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) 可以正常工作;`type: memory` 则不行。
+- **缺少任一项时的行为:** 运行仍会启动,但无法暂停。将不会提供"询问用户"功能,需要审批的工具也会被拒绝执行。
+- **标准服务器入口：** 旧版实验性集群入口不会启动计划任务引擎。
+
+两个环境变量用于控制该引擎(也列在 [dotenv](/docs/configuration/dotenv#scheduled-chats) 中):
+
+<OptionTable
+  options={[
+    ['SCHEDULES_SINGLE_PROCESS', 'Boolean', '允许在不使用 Redis 的情况下使用定时聊天。仅当部署确实只运行一个 LibreChat 进程时才设置此项。', '# SCHEDULES_SINGLE_PROCESS=true'],
+    ['SCHEDULES_DISABLED', 'Boolean', '紧急停止适用于自动运行和“立即运行”。计划会被保留,不会被删除。', '# SCHEDULES_DISABLED=true'],
+  ]}
+/>

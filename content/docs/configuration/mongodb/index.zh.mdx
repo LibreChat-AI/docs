@@ -1,0 +1,68 @@
+---
+title: MongoDB
+seoTitle: MongoDB 与 Amazon DocumentDB 在 LibreChat 中的使用
+icon: MongoDB
+description: 在 LibreChat 中存储会话与账户的位置、如何连接 MongoDB，以及应使用的 Amazon DocumentDB 版本和查询规划器设置。
+---
+
+LibreChat 将用户账户、对话、消息和预设存储在 MongoDB 中。如果您通过浏览器使用 LibreChat,则无需在计算机上安装 MongoDB。
+
+## 数据存放位置 [#where-the-data-is]
+
+随附的 `docker-compose.yml` 会将 LibreChat 连接到 `mongodb` 容器中的 `LibreChat` 数据库。MongoDB 在容器内写入 `/data/db`,该路径映射到宿主机上 `docker-compose.yml` 同级目录下的 `./data-node`。
+
+请参阅 [MongoDB 身份验证](/docs/configuration/mongodb/mongodb_auth) 以添加数据库登录,并参阅 [MongoDB 备份方法](https://www.mongodb.com/docs/manual/core/backups/) 以规划备份和恢复。
+
+## 连接您自己的数据库 [#connect-your-own-database]
+
+在更改数据之前,请先备份现有数据。更改连接字符串并不会将账户或对话迁移到新数据库。
+
+在 `.env` 中将 [`MONGO_URI`](/docs/configuration/dotenv#mongodb-database) 设置为数据库的连接字符串,并包含数据库名称。如需托管数据库,请参阅 [MongoDB Atlas](/docs/configuration/mongodb/mongodb_atlas);如需本地数据库,请参阅 [MongoDB Community Server](/docs/configuration/mongodb/mongodb_community)。
+
+使用 Docker Compose 时,`api` 服务会自行设置 `MONGO_URI`。若要使用 `.env` 中的值并跳过内置数据库,请从 `docker-compose.override.yml.example` 中复制 **Disable the MongoDB container** 下的 `api` 和 `mongodb` 配置。然后在 [`docker-compose.override.yml`](/docs/configuration/docker_override) 的 `services` 下取消这些配置的注释。
+
+重新启动 LibreChat 以使用新的连接。
+
+## Amazon DocumentDB 兼容性 [#amazon-documentdb-compatibility]
+
+使用**基于实例的集群,运行 Amazon DocumentDB 5.0 或更高版本**。请确保 LibreChat 能够访问您 VPC 中的集群,并读取[最新的 AWS CA 证书包](https://docs.aws.amazon.com/documentdb/latest/devguide/connect_programmatically.html)。
+
+本示例使用 TLS,并设置 `retryWrites=false`,因为[DocumentDB 8.0.2 之前的版本不支持可重试写入](https://docs.aws.amazon.com/documentdb/latest/devguide/functional-differences.html)。
+
+```bash filename=".env"
+MONGO_URI=mongodb://<user>:<password>@<cluster>:27017/LibreChat?tls=true&tlsCAFile=/path/to/global-bundle.pem&replicaSet=rs0&readPreference=secondaryPreferred&retryWrites=false
+```
+
+[Elastic clusters](https://docs.aws.amazon.com/documentdb/latest/devguide/docdb-using-elastic-clusters.html) 不支持唯一索引，而 LibreChat 用于用户身份标识的正是唯一索引。因此，LibreChat 不支持这类集群。
+
+DocumentDB 4.0 可以运行 LibreChat,但无法对 OAuth 身份、生成的代码文件和外部组 ID 强制执行唯一性。LibreChat 会在启动时记录索引构建失败的日志。5.0 及以上版本的基于实例的集群支持这些检查所需的[部分索引](https://docs.aws.amazon.com/documentdb/latest/devguide/partial-index.html)。
+
+默认情况下,LibreChat 会在启动时创建索引。请勿运行 `Model.syncIndexes()` 来迁移 DocumentDB 数据库。DocumentDB 仅支持部分 `collMod` 操作。
+
+### 人员搜索与查询规划器版本 [#people-search-and-query-planner-version]
+
+如果人员搜索速度较慢,请检查集群的查询计划器版本。这会影响用户、群组和主体选择器、管理员用户搜索以及机器人管理器搜索。
+
+- **DocumentDB 5.0** 引擎补丁版本为 `3.0.15902` 或更高版本时，支持 [查询规划器 v2](https://docs.aws.amazon.com/documentdb/latest/devguide/query-planner.html)。将集群参数 `plannerVersion` 设置为 `2.0`，并选择 **立即应用**，这样前缀搜索即可无需提示（hint）而使用索引。
+- **DocumentDB 8.0** 默认使用 [planner v3](https://docs.aws.amazon.com/documentdb/latest/devguide/query-planner-v3.html)。
+- **DocumentDB 4.0** 只有 planner v1,因此人员搜索会扫描整个集合。
+
+LibreChat 会在搜索词元数组中，为 `$or` 查询里的每个字段使用带锚点的 `$regex` 来匹配单词前缀。Planner v1 需要通过 `hint()` 才能对 `$regex` 使用索引。而一个 hint 只能指定一个索引，因此搜索会扫描整个集合（`COLLSCAN`）。
+
+启动时,LibreChat 会检查 `users` 和 `groups` 上的搜索令牌索引。对于每个已存在这些索引的集合,LibreChat 会调用 `explain('queryPlanner')` 获取人员搜索的执行计划,但不会真正执行该查询。
+
+如果所选计划会扫描集合,LibreChat 会记录一条 `[SearchTokenMigration]` 警告,并在可用时包含 `queryPlanner.plannerVersion`。对于版本 `1` 或缺少版本信息的情况,该警告会建议修改 DocumentDB 集群参数。
+
+<span id="note" className="scroll-m-28" />
+
+## 较旧的处理器 [#older-processors]
+
+随附的 Compose 文件使用 `docker.io/library/mongo:8.0.20`。在 x86-64 架构上,MongoDB 5.0 及更高版本需要 AVX 指令集支持。如果处理器不支持 AVX,或者您的虚拟机屏蔽了该指令集,MongoDB 将无法启动。在 ARM64 架构上,[MongoDB 要求 ARMv8.2-A 或更高版本](https://www.mongodb.com/docs/manual/administration/production-notes/)。
+
+<Callout type="warning" title="保护现有数据">
+  在更换镜像之前,请先备份您的数据库。切勿让旧版本镜像指向 MongoDB 8.0 生成的 `data-node` 目录。MongoDB Community Edition [不支持二进制降级](https://www.mongodb.com/docs/v8.0/release-notes/8.0-downgrade/)。
+</Callout>
+
+如果您的 CPU 不满足这些要求,请[连接到其他主机上的 MongoDB](#connect-your-own-database)。
+
+对于不支持 AVX 的旧版 x86 处理器,`docker-compose.override.yml.example` 中列出了 `docker.io/library/mongo:4.4.18`。[MongoDB 4.4 已于 2024 年 2 月达到生命周期终止(EOL)](https://www.mongodb.com/legal/support-policy/lifecycles)。仅在全新、空白的数据库中,才应在 [`docker-compose.override.yml`](/docs/configuration/docker_override) 的 `services.mongodb.image` 中使用该镜像。

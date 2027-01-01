@@ -1,97 +1,815 @@
 ---
 title: Configuratiestructuur
+seoTitle: 'librechat.yaml Referentie: Alle instellingen op het hoogste niveau'
+description: >-
+  Referentie voor elke instelling op het hoogste niveau in librechat.yaml:
+  version, cache, bestandsopslag, rate limits, registratie, memory, interface,
+  endpoints en meer.
 icon: Settings
 ---
 
-**Let op:** Velden die niet specifiek als vereist worden genoemd, zijn optioneel.
+**Opmerking:** Velden die niet als verplicht zijn gemarkeerd, zijn optioneel.
 
 ## version
 
-- **vereist**
+Stelt de schemaversie van `librechat.yaml` in. Verplicht in elk configuratiebestand.
 
 <OptionTable
   options={[
-    ['version', 'String', 'Specificeert de versie van het configuratiebestand.', 'version: 1.3.13'],
+    [
+      'version',
+      'String',
+      'Vereiste versie van het configuratiebestandsschema.',
+      'version: 1.3.20',
+    ],
   ]}
 />
 
+## server
+
+Bepaalt de opstartcontroles voor gereedheid op `/readyz` en de limieten voor het herstel van streams voor het API-proces. Wordt alleen bij het opstarten gelezen uit `librechat.yaml`; de gereedheidscontrole voor Redis staat standaard aan (`true`), terwijl die voor OpenID Connect uitstaat (`false`).
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Houdt /readyz op 503 totdat alle Redis-clients verbonden zijn wanneer Redis is ingeschakeld, inclusief elke primaire node in een cluster. In releases na v0.9.0 ook zolang een verbonden Redis niet reageert. Standaard: true.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      'Houdt /readyz op 503 totdat OpenID Connect-discovery en strategieregistratie zijn voltooid. Standaard: false.',
+      'false',
+    ],
+    [
+      'readiness.checks.database',
+      'Boolean',
+      'Vanaf releases na v0.9.0 geeft /readyz een 503 terug zolang de database niet reageert. Standaard: false.',
+      'false',
+    ],
+    [
+      'readiness.silentMs',
+      'Integer',
+      'In releases na v0.9.0, hoe lang Redis of de database /readyz mogen laten zonder antwoord voordat het 503 teruggeeft, in ms (3000 tot 300000). Standaard: 5000.',
+      '5000',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Maximale aantal bevestigingslezingen tijdens het herstel van de streamruntime wanneer een generatietaak wijzigt (1 tot 32). Standaard: 8.',
+      '8',
+    ],
+  ]}
+/>
+
+- Stel `readiness.checks.redis` in op `false` om te voorkomen dat `/readyz` afhankelijk is van Redis.
+- `readiness.checks.oidc` wordt genegeerd met een waarschuwing wanneer OpenID-login is uitgeschakeld of niet geconfigureerd.
+- Schakel `readiness.checks.database` alleen in als je wilt dat servers uit het verkeer worden gehaald terwijl de database niet beschikbaar is. Servers die één database delen, verlaten dan allemaal tegelijk het verkeer, waardoor gebruikers de foutpagina van je load balancer zien in plaats van de eigen foutmeldingen van LibreChat. Zie [Health checks](/docs/configuration/redis#health-checks) voor de timing.
+- Verhoog `readiness.silentMs` als korte onderbrekingen van Redis of de database servers uit het verkeer halen. Een Redis die de verbinding is kwijtgeraakt, geeft nog steeds meteen 503 terug.
+- Verhoog `streams.maxRuntimeReconcileAttempts` alleen als snelle vervanging van taken voortijdige afbrekingen veroorzaakt.
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Vervangt de verouderde Meilisearch-berichtenzoekfunctie door een per-gebruiker PostgreSQL-index die eerst actieve contentfilters controleert. Standaard uitgeschakeld (`enabled: false`) en uitsluitend gelezen uit `librechat.yaml`.
+
+- Alleen gebruikersberichten worden geïndexeerd. Antwoorden van de assistent worden weggelaten, en de zoekfunctie voor gesprekken in de zijbalk blijft ongewijzigd.
+- Vereist [tenant-isolatie](/docs/configuration/dotenv#trusted-tenant-header). Verzoeken zonder tenant-ID retourneren HTTP `503`.
+- Vereist een afdwingend `filters.messages.pii`-beleid (`block` of `redact` die `text` dekt). Alleen-`audit`-beleidsregels en afgedwongen tijdelijke bewaring worden niet geïndexeerd.
+
+### Voorbereiding (vereist voordat je het inschakelt) [#preparation-required-before-enabling]
+
+Er is nog geen setup-commando of automatische migratie, en de API-server voert geen wijzigingen in het databaseschema (DDL) uit. Bereid eerst de database voor, anders stopt het zoeken in berichten wanneer je `enabled: true` instelt.
+
+1. **De database en de runtime-login aanmaken** op PostgreSQL 16 (getest in de LibreChat CI; er zijn geen extra extensies nodig). Maak een loginrol aan met de naam `librechat_search_runtime`, met `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB` en `NOREPLICATION`. Ken deze rol geen rollidmaatschappen toe, geef haar geen `CREATE`-privilege op de database of het schema `librechat_protected_search`, en maak haar geen eigenaar van tabellen.
+2. **Pas de twee SQL-bestanden in volgorde toe** als een afzonderlijke provisioning-eigenaar (niet `librechat_search_runtime`) op de doeldatabase:
+   1. `packages/data-schemas/src/postgres/search.sql` maakt het schema `librechat_protected_search`, de tabel `documents`, indexen en geforceerde row-level security aan.
+   2. `packages/data-schemas/src/postgres/searchOwners.sql` maakt de tabel `owners` aan en kent het schema `librechat_search_runtime` de rechten `USAGE` toe, `SELECT`/`INSERT`/`DELETE` op `documents`, en `SELECT`/`INSERT`/`UPDATE` op `owners`.
+
+   Verleen geen extra tabelprivileges, zoals `UPDATE` op `documents` of `DELETE` op `owners`. De opstartverificatie weigert de opslag als er extra privileges aanwezig zijn.
+3. **Stel [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** in op de API-server zodat er verbinding wordt gemaakt als `librechat_search_runtime`, bijvoorbeeld:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Runtimegedrag en terugdraaien [#runtime-behavior-and-rollback]
+
+- **Ontbrekende of ongeldige databaseconfiguratie:** Met `enabled: true` valt LibreChat nooit terug op Meilisearch. `/api/search/enable` geeft `false` terug, waardoor de berichtzoekfunctie in de UI verborgen wordt, en directe zoekverzoeken geven HTTP `503` terug. Zolang `PROTECTED_SEARCH_POSTGRES_URL` is ingesteld, probeert de initialisatie bij het opstarten opnieuw met exponentiële backoff, begrensd door `startupRetryMaxMs`.
+- **Initiële indexering en oudere berichten:** Oudere berichten worden niet automatisch bij het opstarten geïndexeerd. Elke gebruiker wordt ingeschreven bij de eerste zoekopdracht naar berichten, die aanvankelijk geen resultaten oplevert. Achtergrondsweeps worden elke `intervalMs` uitgevoerd (met maximaal `batchSize` gebruikers per sweep) om in aanmerking komende eerdere gebruikersberichten uit MongoDB te indexeren.
+- **Terugschakelen naar Meilisearch:** Stel `protectedSearch.enabled: false` in (of verwijder `protectedSearch`) en herstart de API-servers. Zoeken keert direct terug naar Meilisearch zodra `SEARCH=true`, `MEILI_HOST` en `MEILI_MASTER_KEY` zijn geconfigureerd. Laat `PROTECTED_SEARCH_POSTGRES_URL` kort ingesteld terwijl de functie is uitgeschakeld, zodat de sweep geïndexeerde termen uit PostgreSQL leegt. Verwijder daarna die variabele en het schema.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Routeert chatberichten, zoekopdrachten en beschikbaarheidscontroles via beveiligde zoekfunctie in plaats van de verouderde Meilisearch. Schakel dit alleen in na de databasevoorbereiding. Standaard: false.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Milliseconden tussen achtergrondindexeringsrondes per replica (1000 tot 3600000). Standaard: 15000.',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Maximaal aantal gebruikers dat in één keer wordt geclaimd voor het opnieuw opbouwen van de index (1 tot 100). Standaard: 8.',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'Maximale wachttijd in milliseconden tussen herpogingen bij het opnieuw initialiseren van PostgreSQL na een opstartfout (1000 tot 3600000). Standaard: 60000.',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Maximum aantal open PostgreSQL-verbindingen in de beveiligde zoekpool (1 tot 100). Standaard: 6.',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Maximaal aantal aanroepers dat wacht op een verbinding uit de pool voordat verzoeken mislukken (1 tot 1000). Standaard: 24.',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Milliseconden om te wachten op een verbinding uit de pool (1 tot 2147483647). Standaard: 2000.',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Milliseconden voordat een zoekopdracht een time-out krijgt (1 tot 2147483647). Standaard: 10000.',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Milliseconden dat een inactieve verbinding in de pool open blijft voordat deze wordt gesloten (1 tot 2147483647). Standaard: 5000.',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
+
+Verouderde vlag voor cache op het hoogste niveau, behouden voor schemacompatibiliteit. Standaard ingesteld op `true`, maar huidige releases lezen deze niet meer.
 
 <OptionTable
   options={[
     [
       'cache',
       'Boolean',
-      'Schakelt caching in of uit. Stel in op `true` om caching in te schakelen (standaard).',
+      'Verouderde cachingvlag die door het schema wordt geaccepteerd maar tijdens runtime niet meer wordt gelezen. Standaard: true.',
       'cache: true',
     ],
   ]}
 />
 
+## configCache
+
+Begrenst de lokale geserialiseerde `APP_CONFIG`-retentie per API-proces. Altijd actief met de standaardwaarden wanneer deze wordt weggelaten, en uitsluitend gelezen uit `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      'Lokaal geserialiseerd sleutel/waarde-budget (1 tot 9007199254740991). Conservatief gemeten als twee bytes per UTF-16-teken. Standaard: 16777216.',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      'Maximaal aantal lokale gecachte configuratie-items (1 tot 9007199254740991). Standaard: 1000.',
+      '1000',
+    ],
+  ]}
+/>
+
+- Wijzigt alleen cachetreffers. Opgeloste configuratie, machtigingen en afzonderlijke Redis- of providercaches worden niet beïnvloed.
+- Verlopen items worden proactief verwijderd, en de minst recent gebruikte items worden verwijderd zodra een van beide limieten wordt bereikt. Te grote waarden worden opgehaald zonder ze op te slaan.
+- `0` is ongeldig en schakelt caching niet uit. Het bytebudget is geen totale geheugenlimiet van het proces.
+- `APP_CONFIG` blijft standaard in het geheugen opgeslagen, zelfs met Redis (`FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG`). Redis-gebaseerde of aangepaste opslagen behouden hun eigen bewaargedrag.
+
+```yaml filename="configCache"
+configCache:
+  maxBytes: 16777216
+  maxEntries: 1000
+```
+
+## authorOrderCache
+
+Begrenst de procesgebonden in-memory cache (`AGENT_AUTHOR_ORDER`) voor gepagineerde agentlijsten gesorteerd op auteur. Altijd actief met de standaardwaarden wanneer weggelaten, en alleen gelezen uit `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      'Lokaal geserialiseerd sleutel/waarde-budget (1 tot 9007199254740991). Standaard: 16777216.',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      'Maximaal aantal lokaal gecachte auteursvolgorde-items (1 tot 9007199254740991). Standaard: 1000.',
+      '1000',
+    ],
+  ]}
+/>
+
+Deze cache blijft per proces bestaan, ook wanneer Redis is ingeschakeld; cache-missers vallen terug op MongoDB. Pas deze alleen aan om het geheugengebruik te beperken of het aantal verwijderingen te verminderen tijdens gelijktijdige paginering gesorteerd op auteur.
+
+## projects
+
+Stelt limieten per project en per gebruiker in voor Chat Projects. Elk veld is optioneel; als het blok wordt weggelaten, blijven de ingebouwde standaardwaarden behouden.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'projects',
+      'Object',
+      'Limieten die een enkel Chat Project of gebruiker kan bereiken. Standaard: ingebouwde limieten hieronder.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'maxFiles',
+      'Integer',
+      'Maximum aantal referentiebestanden per project (0 tot 500). Nul schakelt projectbestanden uit. Standaard: 50.',
+      '50',
+    ],
+    [
+      'maxInstructionsLength',
+      'Integer',
+      'Maximaal aantal tekens aan projectinstructies dat wordt opgeslagen en naar modellen wordt verzonden (0 tot 200000). Nul schakelt projectinstructies uit. Standaard: 16000.',
+      '16000',
+    ],
+    [
+      'maxDescriptionLength',
+      'Integer',
+      'Maximum aantal tekens van de projectbeschrijving dat wordt weergegeven in de werkruimte en zijbalk (0 tot 10000). Nul schakelt projectbeschrijvingen uit. Standaard: 1000.',
+      '1000',
+    ],
+    [
+      'maxProjectsPerUser',
+      'Integer',
+      'Maximaal aantal projecten dat één gebruiker per tenant mag bezitten (1 tot 10000). Standaard: niet ingesteld (geen limiet).',
+      'unset',
+    ],
+    [
+      'maxSharedProjects',
+      'Integer',
+      'Maximaal aantal projecten van anderen dat wordt weergegeven in de lijst en projectmenu\'s van een gebruiker, op naam (1 tot 1000). Standaard: 100.',
+      '100',
+    ],
+    [
+      'files',
+      'Object',
+      'Projectreferentiebestandsbesturingselementen die bovenop fileConfig worden toegepast. Niet-ingestelde velden voegen geen projectspecifieke limiet toe. Standaard: niet ingesteld.',
+      '',
+    ],
+  ]}
+/>
+
+**`files`-subsleutels:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Schakelt projectreferentiebestanden in of uit. Instellen op false heeft hetzelfde effect als maxFiles op 0 instellen. Standaard: true.',
+      'true',
+    ],
+    [
+      'fileSizeLimit',
+      'Number',
+      'Grootste bestand, in MB, dat aan een project mag worden gekoppeld (positief getal). Standaard: niet ingesteld.',
+      'unset',
+    ],
+    [
+      'totalSizeLimit',
+      'Number',
+      'Grootste gecombineerde grootte, in MB, van de bijgevoegde bestanden van één project (positief getal). Standaard: niet ingesteld.',
+      'unset',
+    ],
+    [
+      'supportedMimeTypes',
+      'Array',
+      'Reguliere expressies voor MIME-types (dezelfde syntaxis als fileConfig) waaraan projectbestanden moeten voldoen. Standaard: niet ingesteld.',
+      'unset',
+    ],
+  ]}
+/>
+
+- Het instellen van `maxInstructionsLength: 0` voorkomt dat nieuwe instructies worden opgeslagen en zorgt ervoor dat opgeslagen instructies niet bij modellen terechtkomen.
+- Als je `maxDescriptionLength: 0` instelt, worden nieuwe beschrijvingen niet meer opgeslagen en worden opgeslagen beschrijvingen verborgen.
+- Het instellen van `files.enabled: false` of `maxFiles: 0` weigert bijlagen, verbergt het bestandenpaneel en zorgt ervoor dat eerdere bijlagen niet meer in chats worden doorgegeven.
+- Het verlagen van `maxProjectsPerUser` verwijdert nooit bestaande projecten. Eerder aangemaakte projecten tellen mee voor het maximum, en als dit wordt overschreden, wordt HTTP `409` teruggegeven met een uitleg.
+- Zoeken op de Projects-pagina vindt nog steeds gedeelde projecten die verder gaan dan `maxSharedProjects`. Onbekende sleutels binnen `projects` falen de validatie. Zie [Projects](/docs/features/projects).
+
+```yaml filename="projects"
+projects:
+  maxFiles: 50
+  maxInstructionsLength: 16000
+  maxDescriptionLength: 1000
+  maxProjectsPerUser: 20
+  maxSharedProjects: 100
+  files:
+    enabled: true
+    fileSizeLimit: 10
+    totalSizeLimit: 50
+    supportedMimeTypes:
+      - "^application/pdf$"
+      - "^text/.*$"
+```
+
+## permissions
+
+Regelt de timing voor herpogingen en leases bij gelijktijdige schrijfacties naar access-control-lijsten (ACL) en het hernoemen van rollen. Altijd actief met de standaardwaarden wanneer deze niet zijn opgegeven, en alleen gelezen uit `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxWriteAttempts',
+      'Integer',
+      'Maximaal aantal compare-and-swap-pogingen (versiegecontroleerd) per ACL-document, inclusief de eerste schrijfactie (1 tot 100). Alleen schrijfconflicten worden opnieuw geprobeerd. Standaard: 3.',
+      '3',
+    ],
+    [
+      'leaseTtlMs',
+      'Integer',
+      'Milliseconden die een houder de machtigingslease per bron behoudt zonder deze te verlengen (1000 tot 600000). Standaard: 30000.',
+      '30000',
+    ],
+    [
+      'leaseWaitMs',
+      'Integer',
+      'Milliseconden dat een permissie-update wacht op een bezette lease voordat HTTP 409 wordt teruggegeven (0 tot 60000). Standaard: 3000.',
+      '3000',
+    ],
+    [
+      'roleRenameLeaseTtlMs',
+      'Integer',
+      'Milliseconden dat een reservering voor het hernoemen van een rol geldig blijft tussen verlengingen (1000 tot 600000). Standaard: 60000.',
+      '60000',
+    ],
+    [
+      'leasePollMs',
+      'Integer',
+      'Vertraging in milliseconden tussen pogingen om een betwist lease te verkrijgen (1 tot 60000). Standaard: 50.',
+      '50',
+    ],
+    [
+      'leaseIndexBuildWaitMs',
+      'Integer',
+      'Milliseconden om te wachten tot de lock-index gereed is (1 tot 60000), begrensd door de resterende wachttijd van de lease. Standaard: 2000.',
+      '2000',
+    ],
+  ]}
+/>
+
+```yaml filename="permissions"
+permissions:
+  maxWriteAttempts: 3
+  leaseTtlMs: 30000
+  roleRenameLeaseTtlMs: 60000
+  leaseWaitMs: 3000
+  leasePollMs: 50
+  leaseIndexBuildWaitMs: 2000
+```
+
+## langfuse
+
+Configureert Langfuse-tracing, gateway-headers, tracingbereik en contentprivacy. Tracing blijft uitgeschakeld totdat een verbinding in de app of omgevingsreferenties zijn ingesteld.
+
+<OptionTable
+  options={[
+    [
+      'langfuse',
+      'Object',
+      'Configureert de versleutelde Langfuse-verbinding en de door de implementatie beheerde tracing-beleidsregels. Standaard: niet ingesteld (uit).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Schakelt Langfuse-tracering voor deze tenant-basisscope in of uit. Standaard: niet ingesteld.', ''],
+    ['publicKey', 'String', 'Langfuse-project-publieke-sleutel. Standaard: niet ingesteld.', ''],
+    ['secretKey', 'String', 'Versleutelde Langfuse-projectgeheime sleutel opgeslagen door geautoriseerde schrijfacties. Standaard: niet ingesteld.', ''],
+    ['projectId', 'String', 'Geverifieerde Langfuse-projectidentiteit die wordt afgeleid bij het opslaan van inloggegevens. Standaard: niet ingesteld.', ''],
+    ['secretKeyPreview', 'String', 'Door de server gegenereerde gemaskeerde voorvertoning van de opgeslagen geheime sleutel. Standaard: niet ingesteld.', ''],
+    ['destination', 'String', 'Selecteert één door de implementatie goedgekeurde Langfuse-bestemmingssleutel. Standaard: niet ingesteld.', ''],
+    [
+      'headers',
+      'Object/Map of Strings',
+      'Door de implementatie beheerde authenticatieheaders voor proxy of gateway, verzonden naar één Langfuse-oorsprong. Ondersteunt ${ENV_VAR}-verwijzingen. Standaard: niet ingesteld.',
+      '',
+    ],
+    [
+      'trace.scope',
+      'String',
+      'Selecteert getraceerde chats: all voor alle in aanmerking komende chats, of agents voor chats met een opgeslagen primaire agent (inclusief geheugenruns). Standaard: all.',
+      'agents',
+    ],
+    [
+      'trace.userIdField',
+      'String',
+      'User-veld dat als de trace userId wordt geëxporteerd (id, email, username, name of een provider-ID-veld). Valt terug op de interne ID wanneer dit ontbreekt. Standaard: interne gebruikers-ID.',
+      'email',
+    ],
+    [
+      'trace.userMetadataFields',
+      'Array of Strings',
+      'Toegestane gebruikersidentiteits-, rol- of providervelden die geëxporteerd worden onder librechat.user.<field>. Standaard: niet ingesteld (er wordt niets geëxporteerd).',
+      '[email, username, role]',
+    ],
+    [
+      'trace.conversationMetadataFields',
+      'Array of Strings',
+      'Toegestane aanvraagvelden (conversationId, endpoint, endpointType, provider, model, modelLabel, spec) geëxporteerd als librechat.*-tracekenmerken. Standaard: niet ingesteld.',
+      '[conversationId, endpoint, model]',
+    ],
+    [
+      'trace.temporaryChats',
+      'Boolean',
+      'Of tijdelijke chats (inclusief retentionMode: "ephemeral") traces en feedbackscores exporteren. Standaard: false.',
+      'false',
+    ],
+    [
+      'privacy',
+      'Object',
+      'Privacypolicy van de implementatie voor geëxporteerde traces en feedbackscores. mode is full (standaard) of metricsOnly; redactionText bepaalt de markering. Standaard: full.',
+      '',
+    ],
+    [
+      'protectedTraces',
+      'Object',
+      'Beleidsregel in beheer van de implementatie voor PII-beschermde chats. mode is masked (standaard), tenant of off; maxCharacters heeft standaard 65536 (maximaal 262144); maxSpanCharacters heeft standaard 1048576 (maximaal 16777216).',
+      '',
+    ],
+    [
+      'promptSync',
+      'Object',
+      'Prompt catalog-synchronisatie-instellingen (enabled, lockLeaseMs, maxPages). Zie Langfuse Prompt Synchronization hieronder.',
+      '',
+    ],
+  ]}
+/>
+
+- **Scope:** `langfuse` is een basisconfiguratiesectie van de tenant. Rol-, groeps- en gebruikersoverschrijvingen kunnen deze niet vervangen of verwijderen.
+- **Verbindingsvelden:** Beheer inloggegevens via **Instellingen > Integraties > Langfuse** of via een geautoriseerde beheerconfiguratieclient, die `projectId` verifieert en `secretKey` versleutelt. Platte-tekstwaarden voor `secretKey` in `librechat.yaml` worden niet geaccepteerd. Verouderde `displaySecretKey` en `fanout.enabled` zijn verwijderd.
+- **Gateway-headers (`headers`):** Stel deze in alleen in `librechat.yaml`; schrijfacties via de beheerder worden geweigerd, zowel voor de volledige map als voor afzonderlijke paden, zodat inloggegevens buiten MongoDB blijven. Gebruik `${ENV_VAR}`-verwijzingen, nooit per-gebruiker `{{...}}`-placeholders; ongeldige of niet-opgeloste items worden weggelaten met een waarschuwing.
+- **Headerlevering:** Wordt alleen verzonden wanneer één Langfuse-oorsprong wordt herleid; meerdere oorsprongen leveren een waarschuwing op in het logboek en er worden geen aangepaste headers verzonden. De fanout-collector stuurt uitsluitend `Authorization` stroomopwaarts door.
+
+```yaml filename="langfuse / headers"
+langfuse:
+  headers:
+    CF-Access-Client-Id: '${CF_ACCESS_CLIENT_ID}'
+    CF-Access-Client-Secret: '${CF_ACCESS_CLIENT_SECRET}'
+```
+
+- **Inhoudsprivacy (`privacy`):** Alleen instelbaar in `librechat.yaml`; overschrijvingen kunnen deze instelling niet wijzigen en beheerdersschrijfacties slaan deze niet op. `mode: metricsOnly` maskeert de tekst van berichten, tools, metadata en feedback met `redactionText` (1 tot 128 tekens, standaard `[CONTENT REDACTED]`) en schakelt het uploaden van media uit.
+- **Privacy fail-closed:** Als de geïnstalleerde runtime `metricsOnly` niet kan afdwingen, schakelt LibreChat de export van traces uit in plaats van ongemaskerde inhoud te verzenden.
+
+```yaml filename="langfuse / privacy"
+langfuse:
+  privacy:
+    mode: metricsOnly
+    redactionText: '[CONTENT REDACTED]'
+```
+
+Zie [Langfuse-configuratie](/docs/configuration/langfuse) voor verbindingsinstellingen, proxy-headers, gebruiker- en verzoekmetadata, privacyvelden, [beschermde chattraces](/docs/configuration/langfuse#protected-chat-traces) en fanout, [Trace Scope](/docs/configuration/langfuse#trace-scope) voor scoperegels, en [Langfuse-promptsynchronisatie](#langfuse-prompt-synchronization) voor `promptSync`.
+
 ## skillSync
+
+Spiegelt externe Skills uit GitHub-repositories naar LibreChat. Standaard uitgeschakeld (`github.enabled: false`).
 
 <OptionTable
   options={[
     [
       'skillSync',
       'Object',
-      'Configureert externe Skill-mirroring. In v1.3.13 wordt GitHub Skill Sync ondersteund.',
+      'Configureert externe Skill-spiegeling. GitHub Skill Sync wordt ondersteund sinds v1.3.13. Standaard: niet ingesteld (uit).',
       '',
     ],
   ]}
 />
 
-zie: [Skill Sync Object Structure](/docs/configuration/librechat_yaml/object_structure/skill_sync)
+Zie [Skill Sync Object Structure](/docs/configuration/librechat_yaml/object_structure/skill_sync).
+
+## marketplace
+
+Maakt Marketplace v2 mogelijk en configureert deze voor het publiceren, beoordelen en installeren van Prompts, Skills, MCP-servers en Agents. Standaard uitgeschakeld (`enabled: false`).
+
+<OptionTable
+  options={[
+    [
+      'marketplace',
+      'Object',
+      'Maakt Marketplace v2 mogelijk voor Prompts, Skills, MCP servers en Agents en configureert het. Standaard: niet ingesteld (enabled: false).',
+      '',
+    ],
+  ]}
+/>
+
+`marketplace` is een basisconfiguratiesectie voor tenants: rol-, groeps- en gebruikersprofielen kunnen deze niet overschrijven of verwijderen. `marketplace.enabled` kan alleen worden ingesteld in `librechat.yaml`, en onbekende sleutels leiden tot mislukte validatie bij het opstarten. Zie [Marketplace Object Structure](/docs/configuration/librechat_yaml/object_structure/marketplace).
+
+## integrations
+
+Laat gebruikers zich aanmelden bij ondersteunde externe providers met hun eigen accounts in Instellingen. Standaard uitgeschakeld wanneer deze optie wordt weggelaten, en wordt alleen uit `librechat.yaml` gelezen.
+
+<OptionTable
+  options={[
+    [
+      'integrations',
+      'Object',
+      'Configureert per-gebruiker GitHub-aanmelding via een GitHub OAuth App of GitHub App. Standaard: niet ingesteld (uit).',
+      '',
+    ],
+  ]}
+/>
+
+Onbekende sleutels leiden tot een validatiefout bij het opstarten. Alleen `github` wordt momenteel ondersteund; `linear`, `gitlab` en `bitbucket` worden door het schema geaccepteerd, maar hebben nog geen effect. Zie [Integrations Object Structure](/docs/configuration/librechat_yaml/object_structure/integrations) en [GitHub Integration Setup](/docs/configuration/github_integration).
+
+## filters
+
+Configureert bronbewuste inhoudsbescherming voor berichten, prompts, Agent-instructies, bestanden, Skills, geheugen, tools en Action-metadata. Standaard uitgeschakeld wanneer weggelaten, en wordt uitsluitend uit `librechat.yaml` gelezen.
+
+<OptionTable
+  options={[
+    [
+      'filters',
+      'Object',
+      'Bronbewuste inhoudsbescherming voor berichten, prompts, agents, startpunten, titels, feedback, vaardigheden, herinneringen, bestanden, tools, parameters en Action-metadata. Standaard: niet ingesteld (uit).',
+      '',
+    ],
+  ]}
+/>
+
+`filters` is een beleid dat alleen in de basisconfiguratie kan worden ingesteld. Overschrijvingen op rol-, groeps-, gebruikers- en databaseniveau kunnen het niet toevoegen, vervangen of verwijderen. Stem in een implementatie met meerdere replica's de uitrol of herstart op elkaar af, zodat elke replica hetzelfde beleid laadt. Zie [Content Filter Object Structure](/docs/configuration/librechat_yaml/object_structure/message_filter#source-aware-filters).
 
 ## messageFilter
+
+Configureert het verouderde, alleen-berichten filter voor PII (persoonlijk identificeerbare informatie). Uitgeschakeld wanneer dit wordt weggelaten; behoud het tijdens de migratie naar `filters.messages`.
 
 <OptionTable
   options={[
     [
       'messageFilter',
       'Object',
-      'Configureert server-side berichtfilters. In v1.3.13 kan `messageFilter.pii` tekst die eruitziet als inloggegevens weigeren voordat modelaanroepen en persistentie plaatsvinden.',
+      'Verouderd beleid voor het blokkeren van persoonsgegevens (PII) dat alleen berichten betreft. Wanneer het samen met filters.messages wordt geconfigureerd, gelden beide beleidsregels. Standaard: niet ingesteld (uit).',
       '',
     ],
   ]}
 />
 
-zie: [Message Filter Object Structure](/docs/configuration/librechat_yaml/object_structure/message_filter)
+Zie [Verouderde messageFilter](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter).
+
+## outputProtection
+
+Experimenteel filter dat de tekst van het model of de uitvoer van de rekenmachine controleert in één specifiek type interactieve chat. Standaard uitgeschakeld wanneer het niet is opgegeven, en wordt alleen uit `librechat.yaml` gelezen.
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Experimenteel outputfilter. Controleert één specifiek soort chat en weigert elke chat die het niet kan controleren. Standaard: niet ingesteld (uit).',
+      '',
+    ],
+  ]}
+/>
+
+Terwijl dit is ingeschakeld, weigert LibreChat elke chat die het niet kan controleren. Zie [Uitvoerbescherming](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection).
+
+## fileListLimit
+
+Begrenst het aantal rijen dat wordt geretourneerd door gepagineerde en expliciet beperkte bestandslijstverzoeken. Standaard `100`.
+
+<OptionTable
+  options={[
+    [
+      'fileListLimit',
+      'Integer',
+      'Maximale aantal rijen dat wordt geretourneerd door GET /files (bij paginering of expliciete limiet) en GET /files/trash. Positief geheel getal. Standaard: 100.',
+      'fileListLimit: 100',
+    ],
+  ]}
+/>
+
+- Ongepagineerde `GET /files`-verzoeken zonder een `limit`-queryparameter blijven onbeperkt. Gepagineerde `GET /files`-verzoeken en `GET /files/trash` beperken `limit` en gebruiken `fileListLimit` als standaardwaarde wanneer deze wordt weggelaten.
+- De lijst met recente bestanden van de composer ([`interface.composerRecentFiles`](/docs/configuration/librechat_yaml/object_structure/interface)) is beperkt tot `100`, zodat er nooit meer rijen worden opgevraagd dan een standaarddeployment teruggeeft.
+
+## fileSearchMaxLength
+
+Beperkt de lengte van zoekopdrachten die worden geaccepteerd door de eindpunten van de bestandsbibliotheek en de prullenbak. Standaard is dit `500` tekens.
+
+<OptionTable
+  options={[
+    [
+      'fileSearchMaxLength',
+      'Integer',
+      'Langste zoekopdracht in tekens die wordt geaccepteerd door GET /files en GET /files/trash. Positief geheel getal. Standaard: 500.',
+      'fileSearchMaxLength: 500',
+    ],
+  ]}
+/>
+
+Langere zoekopdrachten worden afgewezen met HTTP `400`.
+
+## fileTrashRetentionDays
+
+Stelt in hoeveel dagen een verwijderd bestand in de prullenbak hersteld kan worden voordat het verloopt. Standaard is dit `30` dagen.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashRetentionDays',
+      'Integer',
+      'Dagen dat een verwijderd bestand herstelbaar blijft (1 tot 3650). Een eerdere deadline voor staging of bestandsretentie heeft voorrang. Standaard: 30.',
+      'fileTrashRetentionDays: 30',
+    ],
+  ]}
+/>
+
+- Bestanden worden naar de Prullenbak verplaatst wanneer ze worden verwijderd in de bestandsbibliotheek, wanneer een agent wordt verwijderd en niets anders de bestanden gebruikt die ervoor zijn geüpload, of (in releases na v0.9.0) wanneer ze [uit een agent zijn verwijderd](/docs/user_guides/agents#remove-a-file-from-an-agent) en niets anders ze gebruikt.
+- Op de deadline verdwijnt het bestand uit de Prullenbak en kan het niet meer worden hersteld. Bestanden waarvan het permanent verwijderen nog bezig is of is mislukt, blijven na hun deadline in de Prullenbak staan totdat de verwijdering is voltooid.
+
+  Een onaangeroerde mislukte verwijdering behoudt haar deadline en blijft herstelbaar.
+
+  Voor andere mislukte verwijderingen blijft **Restore** in v0.9.0 uitgeschakeld. In releases na v0.9.0 wordt deze aangeboden wanneer het bestand opnieuw is gebruikt op een oudere server (zoals beschreven onder [`fileTrashPurgeIntervalHours`](#filetrashpurgeintervalhours)) en de opgeslagen kopie compleet is, of wanneer de opslag niet op tijd reageert; **Restore** controleert dan opnieuw. Zie [File Library](/docs/features/my_files).
+- Terwijl een bestand in de prullenbak staat, blokkeert LibreChat de toegang via de eigen routes en tools. Eerder uitgegeven opslag-URL's behouden hun levensduur bij de provider, en externe vectorstores behouden het bestaande lidmaatschap en kunnen nog steeds bestandsinhoud retourneren.
+- In releases na v0.9.0 blijft een hersteld chatbestand met een einddatum minstens nog één dag behouden; daarna geldt de laatste einddatum van de chats die het nog gebruiken (een permanente chat behoudt het, en een ongebruikt tijdelijk geüpload bestand behoudt zijn oorspronkelijke uploadvervaldatum).
+- In releases na v0.9.0 stelt deze instelling (gemaximeerd op 30 dagen) ook in hoelang eerder geweigerde verlopen File Search- en Code Interpreter-bestanden wachten voordat [geplande opschoning](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup) ze verwijdert.
+
+## fileTrashPurgeIntervalHours
+
+Bepaalt hoe vaak de achtergrondopschoning verlopen verwijderde bestanden uit de opslagproviders verwijdert. Standaard is dit `24` uur en het wordt van kracht bij het opstarten.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeIntervalHours',
+      'Integer',
+      'Hele uren tussen de opruimrondes die verlopen verwijderde bestanden uit opslagproviders verwijderen (1 tot 24). Alleen bij opstarten. Standaard: 24.',
+      'fileTrashPurgeIntervalHours: 24',
+    ],
+  ]}
+/>
+
+De volgende opschoningsronde verwijdert doorgaans opgeslagen kopieën binnen één opschoningsinterval (standaard 24 uur) na de vervaldatum van het bestand. Mislukte verwijderingen worden bij latere runs opnieuw geprobeerd.
+
+In releases na v0.9.0 bevat de opruiming standaard ook bestanden met een kopie in Code Interpreter. Bestanden blijven in de prullenbak staan als het opschonen van hun kopieën is uitgeschakeld of als niet aan de [File Search-vereisten](/docs/configuration/librechat_yaml/object_structure/file_config#file-search-requirements) wordt voldaan.
+
+In releases na v0.9.0 blijft een bestand in de prullenbak staan. Geplande opschoning haalt het bestand alleen terug naar de bibliotheek wanneer het duidelijk opnieuw is gebruikt op een oudere server: een bericht dat na het verplaatsen naar de prullenbak is opgeslagen, bevat het bestand, of het aantal geregistreerde gebruiken is gestegen. De opgeslagen kopie moet bovendien volledig zijn.
+
+Wanneer het gebruik onduidelijk is, omdat iemand in een chat is doorgegaan die het bestand op een oudere server heeft, blijft het bestand nog één extra periode van `fileTrashRetentionDays` in de Prullenbak, gerekend vanaf het nieuwste zodanige bericht. Een eerdere vervaldatum van het bestand blijft van toepassing. Tot die tijd kan het handmatig worden hersteld.
+
+Het gebruiken van de chat op een nieuwere server (doorgaan, bewerken, opnieuw genereren, kopiëren of delen) brengt het bestand niet terug, en dat geldt ook voor een agent, een project, een planning of een gedeelde link waaraan alleen het bestand is gekoppeld. **Permanent verwijderen** verwijdert het bestand wel.
+
+Stop alle v0.8.9- en v0.9.0-servers voordat u een nieuwere versie start, ook tijdens rolling updates; zie [Releases na v0.9.0](/docs/configuration/upgrade#releases-after-v090).
+
+## fileTrashPurgeLeaseHours
+
+Bepaalt hoe lang een verlaten purge-claim op een bestand in de prullenbak wacht voordat een volgende sweep deze herstelt en opnieuw probeert. Standaard `24` uur.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeLeaseHours',
+      'Integer',
+      'Hele uren voordat een verlaten opschoningsclaim op een verwijderd bestand wordt hersteld en opnieuw geprobeerd (1 tot 24). Standaard: 24.',
+      'fileTrashPurgeLeaseHours: 24',
+    ],
+  ]}
+/>
+
+Onderbroken bestandsverwijderingen kunnen onder deze regels worden hervat:
+
+- **Onderbroken verwijderingen na een update:** Ongeveer 15 minuten nadat een onderbroken verwijdering geen voortgang meer meldt (bijvoorbeeld na een serverstoring), wijzigt Prullenbak de rij van **Wordt verwijderd** naar de melding dat het mislukt is en opnieuw kan worden geprobeerd. Een nieuwe verwijderpoging kan dan het bestand overnemen en het verwijderen alsnog voltooien.
+
+  **Herstellen** blijft niet beschikbaar, met dezelfde uitzondering voor mislukte verwijderingen die beschreven is onder [`fileTrashRetentionDays`](#filetrashretentiondays).
+- **Verwijderingen die al vastliepen voor de update:** Een bestand dat door een eerdere release halverwege een verwijdering is achtergelaten, komt 24 uur nadat een eerste nieuwe verwijderpoging het heeft waargenomen in aanmerking om over te nemen. Elk verwijderpad telt mee voor het starten of afronden van die wachttijd, inclusief **Permanent verwijderen** door een gebruiker, de geplande opschoonronde van de Prullenbak, de opschoonronde voor verlopen bestanden, accountverwijdering en directe bestandsverwijdering.
+
+  Totdat dat het geval is, valt Prullenbak terug op `fileTrashPurgeLeaseHours` (met de melding **Wordt verwijderd** zolang een opschoningsclaim binnen het leasevenster valt, en de foutmelding zodra dat venster is verstreken of als opnieuw proberen is gemarkeerd).
+- **Nadat opgeslagen kopieën zijn verwijderd:** Als de server stopt nadat de opgeslagen kopieën zijn verwijderd, maar voordat het Prullenbak-databankrecord is verwijderd, bepaalt `fileTrashPurgeLeaseHours` nog steeds wanneer een latere opschoning of nieuwe poging het resterende record kan verwijderen.
+- **Oudere Code Interpreter-uitvoer:** Oudere Code Interpreter-uitvoer zonder geregistreerde tijdstempel voor het inrichten van de upload blijft geblokkeerd tegen overname en kan niet automatisch worden hervat.
+
+## fileTrashWriteConcurrency
+
+Begrenst gelijktijdige databaseschrijfbewerkingen tijdens een enkel verwijder- of herstelverzoek. Standaard ingesteld op `4`.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashWriteConcurrency',
+      'Integer',
+      'Maximaal aantal gelijktijdige databaseschrijfbewerkingen voor één prullenbak- of herstelverzoek (1 tot 1000). Standaard: 4.',
+      'fileTrashWriteConcurrency: 4',
+    ],
+  ]}
+/>
+
+## fileTrashBatchSize
+
+Begrenst hoeveel bestanden een enkel verzoek om naar de prullenbak te verplaatsen of te herstellen tegelijk kan bevatten. Standaard `100`.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashBatchSize',
+      'Integer',
+      'Maximaal aantal bestanden dat één verwijder- of herstelverzoek mag bevatten (1 tot 1000). Standaard: 100.',
+      'fileTrashBatchSize: 100',
+    ],
+  ]}
+/>
+
+```yaml filename="librechat.yaml"
+fileTrashRetentionDays: 30
+fileTrashPurgeIntervalHours: 24
+fileTrashPurgeLeaseHours: 24
+fileTrashWriteConcurrency: 4
+fileTrashBatchSize: 100
+```
 
 ## fileStrategy
 
-- **Opties**: "local" | "firebase" | "s3" | "azure_blob" | "cloudfront"
+Stelt één standaard opslagbackend in voor alle geüploade en gegenereerde bestanden. Standaard is `"local"` wanneer dit wordt weggelaten.
 
 <OptionTable
   options={[
     [
       'fileStrategy',
       'String',
-      'Bepaalt waar door gebruikers geüploade/gegenereerde bestanden worden opgeslagen. Standaard ingesteld op `"local"` indien weggelaten.',
+      'Opslagbackend voor geüploade en gegenereerde bestanden. Opties: local, firebase, s3, azure_blob, cloudfront. Standaard: local.',
       'fileStrategy: "firebase"',
     ],
   ]}
 />
 
-- **Opmerkingen**:
-  - `"cloudfront"` slaat bestanden op in S3 en retourneert CloudFront-URL's voor stabiele media-aflevering, ondertekende cookies en ondertekende downloads.
-  - `"firebase"` serveert bestanden via Firebase Storage en Firebase Hosting edge-locaties.
-  - S3 serveert bestanden via **presigned URLs** (tijdelijke ondertekende tokens) die verlopen. Zodra deze zijn verlopen, zal elke afbeelding of avatar die naar die URL verwijst, als defect worden weergegeven in de UI. Dit maakt S3 ongeschikt als primaire strategie voor visuele assets. Zie de [gerelateerde discussie](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903) voor details.
-  - Voor de beste prestaties van afbeeldingen en avatars, gebruik `"cloudfront"` of `"firebase"`, of configureer `fileStrategies` om `avatar` en `image` naar een strategie met CDN-ondersteuning te routeren.
-  - Raadpleeg de [File Storage & CDN documentation](/docs/configuration/cdn) voor details over de installatie.
+- `"cloudfront"` slaat bestanden op in S3 en retourneert CloudFront-URL's voor stabiele media-aflevering, ondertekende cookies en ondertekende downloads.
+- `"firebase"` serveert bestanden via Firebase Storage en Firebase Hosting-edgelocaties. De opslagregels maken LibreChat-bestanden voor iedereen toegankelijk. Lees daarom eerst [wat de regels openzetten](/docs/configuration/cdn/firebase#update-storage-rules) voordat u deze optie kiest.
+- `"s3"` serveert bestanden via tijdelijke presigned URL's die verlopen, waardoor afbeeldingen en avatars in de UI kapot raken. Gebruik S3 niet als primaire strategie voor visuele assets; zie de [gerelateerde discussie](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903).
+- Voor afbeeldingen en avatars gebruik je `"cloudfront"` of `"firebase"`, of stuur je ze via [`fileStrategies`](#filestrategies). Zie [File Storage & CDN](/docs/configuration/cdn) voor het instellen van de provider.
 
 ## fileStrategies
 
-Biedt gedetailleerde controle over bestandsopslagstrategieën voor verschillende bestandstypen.
-
-- **Beschikbare strategieën**: "local" | "firebase" | "s3" | "azure_blob" | "cloudfront"
+Wijst aparte opslagbackends toe per bestandstype, waarmee de enkele `fileStrategy`-instelling wordt overschreven. Optioneel; niet-vermelde typen erven van `default`, vervolgens van `fileStrategy`, en tot slot van `"local"`.
 
 <OptionTable
   options={[
     [
       'fileStrategies',
       'Object',
-      'Configureert verschillende opslagstrategieën voor verschillende bestandstypen. Flexibeler dan de enkele fileStrategy optie.',
+      'Strategiekaart voor opslag per type. Opties voor elke subsleutel: local, firebase, s3, azure_blob, cloudfront. Standaard: niet ingesteld.',
       '',
     ],
   ]}
@@ -104,32 +822,39 @@ Biedt gedetailleerde controle over bestandsopslagstrategieën voor verschillende
     [
       'default',
       'String',
-      'Fallback-opslagstrategie wanneer een specifiek type niet is gedefinieerd. Standaard ingesteld op "local".',
+      'Terugvalopslagstrategie wanneer een specifiek buitandtype niet is ingesteld. Standaard: fileStrategy of local.',
       '',
     ],
     [
       'avatar',
       'String',
-      'Opslagstrategie voor gebruikers- en agent-avatar-afbeeldingen. Het wordt aanbevolen om een CDN-ondersteunde strategie (`"cloudfront"` of `"firebase"`) te gebruiken voor de beste prestaties.',
+      'Opslagstrategie voor avatarafbeeldingen van gebruikers en agents. Geef de voorkeur aan een CDN-gebaseerde strategie (cloudfront of firebase). Standaard: niet ingesteld.',
       '',
     ],
     [
       'image',
       'String',
-      'Opslagstrategie voor afbeeldingen die in chats zijn geüpload. Het wordt aanbevolen om een strategie met CDN-ondersteuning (`"cloudfront"` of `"firebase"`) te gebruiken voor de beste prestaties.',
+      'Opslagstrategie voor chatafbeeldingen. Geef de voorkeur aan een CDN-gebaseerde strategie (cloudfront of firebase). Standaard: niet ingesteld.',
       '',
     ],
-    ['document', 'String', 'Opslagstrategie voor documentuploads (PDF\'s, tekstbestanden, enz.).', ''],
-    ['skills', 'String', 'Opslagstrategie voor bestanden gebundeld met Skills.', ''],
+    [
+      'document',
+      'String',
+      'Opslagstrategie voor documentuploads zoals PDF\'s en tekstbestanden. Standaard: niet ingesteld.',
+      '',
+    ],
+    [
+      'skills',
+      'String',
+      'Opslagstrategie voor bestanden die bij Skills zijn gebundeld. Valt terug op afbeelding of document vóór de standaardwaarde. Standaard: niet ingesteld.',
+      '',
+    ],
   ]}
 />
 
-- **Opmerkingen**:
-  - Deze instelling heeft voorrang op de enkele `fileStrategy` optie
-  - Als een specifiek bestandstype niet is geconfigureerd, valt het terug op `default`, daarna op `fileStrategy` en uiteindelijk op `"local"`
-  - Afbeeldingen en avatars hebben persistente, stabiele URL's nodig om correct te worden weergegeven in de UI. S3 presigned URL's verlopen (AWS-limiet: 7 dagen voor IAM-gebruikers, uren voor STS/op rollen gebaseerde credentials), wat leidt tot kapotte afbeeldingen in de model selector en chat UI. Zie de [gerelateerde discussie](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903) voor de volledige context. Gebruik `"cloudfront"` of `"firebase"` voor `avatar` en `image` om dit te voorkomen.
-  - S3 en Azure Blob Storage zijn zeer geschikt voor `document` opslag, waarbij kortstondige presigned download-URL's passend zijn.
-  - Raadpleeg de [File Storage & CDN documentation](/docs/configuration/cdn) voor installatiedetails voor elke opslagprovider.
+- Heeft voorrang op `fileStrategy`. De terugvalvolgorde is het specifieke type, dan `default`, dan `fileStrategy`, en tot slot `"local"`.
+- S3 presigned-URL's verlopen (AWS beperkt IAM-gebruikers tot 7 dagen en tijdelijke STS-/rolreferenties tot enkele uren), waardoor afbeeldingen en avatars niet meer worden weergegeven. Gebruik `"cloudfront"` of `"firebase"` voor `avatar` en `image`; zie de [gerelateerde discussie](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903).
+- `"s3"` en `"azure_blob"` passen goed bij `document`-opslag, waar kortlevende vooraf ondertekende downloadlinks geschikt zijn. Zie [File Storage & CDN](/docs/configuration/cdn).
 
 **Voorbeelden:**
 
@@ -156,10 +881,19 @@ fileStrategies:
 
 ## cloudfront
 
+Configureert Amazon CloudFront-levering voor bestanden die zijn opgeslagen in S3. Vereist wanneer `fileStrategy` of een `fileStrategies`-item `"cloudfront"` gebruikt, en wordt alleen uit `librechat.yaml` gelezen.
+
 **Sleutel:**
 
 <OptionTable
-  options={[['cloudfront', 'Object', 'Configureert CloudFront-levering voor bestanden die zijn opgeslagen in S3.', '']]}
+  options={[
+    [
+      'cloudfront',
+      'Object',
+      'Configureert CloudFront-levering voor bestanden die zijn opgeslagen in S3. Standaard: niet ingesteld.',
+      '',
+    ],
+  ]}
 />
 
 **Subkeys:**
@@ -169,13 +903,13 @@ fileStrategies:
     [
       'domain',
       'String',
-      'CloudFront distributiedomein of CNAME. Vereist wanneer een bestandsstrategie `"cloudfront"` gebruikt.',
+      'CloudFront-distributiedomein of aangepast domein (CNAME). Vereist wanneer een bestandsstrategie CloudFront gebruikt.',
       'domain: "https://cdn.example.com"',
     ],
     [
       'distributionId',
       'String',
-      'CloudFront distributie-ID. Vereist wanneer `invalidateOnDelete` true is.',
+      'CloudFront-distributie-ID. Vereist wanneer invalidateOnDelete true is. Standaard: niet ingesteld.',
       'distributionId: "E1234ABCD"',
     ],
     [
@@ -187,31 +921,31 @@ fileStrategies:
     [
       'imageSigning',
       'String',
-      'Beheert de toegang tot inline afbeeldingen/avatars. Opties: `"none"` of `"cookies"`. `"url"` is gereserveerd en niet geïmplementeerd voor afbeeldingen.',
+      'Bedient inline afbeeldings- en avatartoegang. Opties: none of cookies (url is gereserveerd en niet geïmplementeerd). Standaard: none.',
       'imageSigning: "cookies"',
     ],
     [
       'cookieDomain',
       'String',
-      'Gedeeld bovenliggend cookiedomein vereist voor ondertekende cookies. Moet beginnen met een punt.',
+      'Gedeeld bovenliggend cookiedomein vereist wanneer imageSigning is ingesteld op cookies. Moet beginnen met een punt. Standaard: niet ingesteld.',
       'cookieDomain: ".example.com"',
     ],
     [
       'cookieExpiry',
       'Number',
-      'Levensduur van ondertekende cookie in seconden. Standaard: 1800, maximum: 604800.',
+      'Ondertekende cookie-levensduur in seconden (positief getal, maximaal 604800). Standaard: 1800.',
       'cookieExpiry: 1800',
     ],
     [
       'urlExpiry',
       'Number',
-      'Levensduur van de ondertekende CloudFront-download-URL in seconden. Standaard: 3600.',
+      'Ondertekende CloudFront-download-URL-levensduur in seconden (positief getal). Standaard: 3600.',
       'urlExpiry: 3600',
     ],
     [
       'storageRegion',
       'String',
-      'Optioneel regio-label dat wordt gebruikt in gegenereerde object-keys wanneer regio-paden zijn ingeschakeld.',
+      'Optioneel regiolabel dat wordt gebruikt in gegenereerde objectsleutels wanneer includeRegionInPath true is. Standaard: niet ingesteld.',
       'storageRegion: "us-east-2"',
     ],
     [
@@ -223,95 +957,102 @@ fileStrategies:
     [
       'requireSignedAccess',
       'Boolean',
-      'Weigert opstarten wanneer signed-cookie CloudFront-toegang niet kan worden geïnitialiseerd. Standaard: false.',
+      'Weigert het opstarten wanneer de CloudFront-toegang met ondertekende cookies niet kan worden geïnitialiseerd. Vereist dat imageSigning is ingesteld op cookies. Standaard: false.',
       'requireSignedAccess: true',
     ],
   ]}
 />
 
-zie: [CloudFront Object Structure](/docs/configuration/librechat_yaml/object_structure/cloudfront) en [CloudFront with S3](/docs/configuration/cdn/cloudfront)
+Zie [CloudFront-objectstructuur](/docs/configuration/librechat_yaml/object_structure/cloudfront) en [CloudFront met S3](/docs/configuration/cdn/cloudfront) voor validatieregels en vereiste omgevingsvariabelen.
 
 ## filteredTools
+
+Verwijdert specifieke ingebouwde tools uit de opstartlijst met tools die beschikbaar zijn voor Agents. Optioneel; wordt alleen gelezen uit `librechat.yaml`.
 
 <OptionTable
   options={[
     [
       'filteredTools',
       'Array of Strings',
-      'Filtert specifieke tools uit zowel Plugins als OpenAI Assistants endpoint.',
-      'filteredTools: ["scholarai", "calculator"]',
+      'Ingebouwde tool-pluginKey-namen die worden uitgesloten van de tools die bij het opstarten voor Agents worden geladen. Standaard: niet ingesteld (alles wordt geladen).',
+      'filteredTools: ["wolfram", "calculator"]',
     ],
   ]}
 />
 
-- **Opmerkingen**:
-  - Als zowel `includedTools` als `filteredTools` zijn opgegeven, wordt alleen `includedTools` herkend.
-  - Is van invloed op zowel de `gptPlugins` als de `assistants` endpoint
-  - Je kunt de namen van de tools om te filteren vinden in [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json)
-    - Gebruik de `pluginKey` waarde
-  - Ook alle bestanden die onder de map ".well-known" staan: `api/app/clients/tools/.well-known`
-    - Gebruik de `name_for_model` waarde
+- Als `includedTools` ook is ingesteld en niet leeg is, heeft `includedTools` voorrang en wordt `filteredTools` genegeerd.
+- Geldt voor ingebouwde tools die bij het opstarten worden geladen voor Agents en voor de Ask User-tool (`ask_user_question`). MCP-tools worden afzonderlijk geconfigureerd.
+- Vind tool-`pluginKey`-waarden in [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json).
 
 ## includedTools
+
+Beperkt de ingebouwde tools bij het opstarten voor Agents tot een expliciete toegestane lijst. Optioneel; wordt alleen gelezen uit `librechat.yaml`.
 
 <OptionTable
   options={[
     [
       'includedTools',
       'Array of Strings',
-      'Bevat specifieke tools van zowel Plugins als OpenAI Assistants endpoints.',
+      'Toegestane lijst van ingebouwde tool-pluginKey-namen die bij het opstarten voor Agents worden geladen. Overschrijft filteredTools wanneer niet leeg. Standaard: niet ingesteld.',
       'includedTools: ["calculator"]',
     ],
   ]}
 />
 
-- **Opmerkingen**:
-  - Als zowel `includedTools` als `filteredTools` zijn opgegeven, wordt alleen `includedTools` herkend.
-  - Is van invloed op zowel de `gptPlugins` als de `assistants` endpoint
-  - Je kunt de namen van de tools om te filteren vinden in [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json)
-    - Gebruik de `pluginKey` waarde
-  - Ook alle bestanden die onder de map ".well-known" staan: `api/app/clients/tools/.well-known`
-    - Gebruik de `name_for_model` waarde
+Gebruikt dezelfde opstartscope (`ask_user_question` inbegrepen, MCP-tools uitgesloten) en `pluginKey`-namen als [`filteredTools`](#filteredtools).
 
 ## secureImageLinks
+
+Vereist authenticatie en autorisatie voordat lokaal gehoste afbeeldingslinks worden geserveerd. Standaard ingeschakeld (`true`) wanneer deze optie is weggelaten.
 
 <OptionTable
   options={[
     [
       'secureImageLinks',
       'Boolean',
-      'Of de toegang tot afbeeldingslinks die lokaal door de app worden gehost al dan niet moet worden beveiligd. Standaard: false.',
+      'Vereist autorisatie voor afbeeldingslinks die lokaal door de app worden gehost. Standaard: true.',
       'secureImageLinks: true',
     ],
   ]}
 />
 
+- Afbeeldingen uit privégesprekken vereisen een actieve sessie en eigenaartoegang.
+- Opgeslagen gebruikersavatars vereisen een geauthenticeerde kijker binnen dezelfde tenant.
+- Agent-avatars volgen de `VIEW`-ACL van de Agent (inclusief openbare zichtbaarheid) of de mogelijkheid om Agents binnen dezelfde tenant te beheren.
+- Verzoeken onder `/images/` die niet overeenkomen met `/images/<userId>/<filename>` (zoals `iconURL`-bestanden van aangepaste endpoints onder `/images/custom/...`) geven een `401`- of `403`-fout. Host aangepaste pictogrammen daarom op een externe URL of onder `/assets/`.
+- Autorisatie- en configuratiezoekfouten worden fail closed afgehandeld. Rol- en gebruikersoverschrijvingen worden opgelost uit de effectieve configuratie van de eigenaar van de afbeelding.
+- Stel `secureImageLinks: false` alleen in om lokale afbeeldings-URL's bewust zonder authenticatie bloot te stellen. Privé Azure Blob-afbeeldingen vereisen nog steeds autorisatie, en afbeeldingen in de prullenbak geven nog steeds `404` terug.
+
 ## imageOutputType
 
-- **Let op**: Hoofdlettergevoelig. Het Google endpoint ondersteunt alleen "jpeg" en "png" output-types.
-- **Opties**: "png" | "webp" | "jpeg"
+Stelt het opgeslagen afbeeldingsformaat in voor verwerkte en gegenereerde afbeeldingsreacties. Standaard ingesteld op `"png"` wanneer weggelaten.
 
 <OptionTable
   options={[
     [
       'imageOutputType',
       'String',
-      'Het type afbeeldingsuitvoer voor afbeeldingsreacties. Standaard ingesteld op "png" indien weggelaten.',
+      'Afbeeldingsuitvoerformaat voor afbeeldingsreacties (hoofdlettergevoelig). Opties: png, webp, jpeg. Standaard: png.',
       'imageOutputType: "webp"',
     ],
   ]}
 />
 
-## ocr
+- Hoofdlettergevoelig. Het Google-endpoint ondersteunt alleen de uitvoertypen `"jpeg"` en `"png"`.
+- Gedownloade afbeeldingen gebruiken de extensie van het opgeslagen formaat (bijvoorbeeld `chart.png` dat als WebP is opgeslagen, wordt opgeslagen als `chart.webp`). De weergavenaam in de chat blijft ongewijzigd.
+
+## imageEdit
+
+Bepaalt hoe de afbeeldingstool van een agent een geselecteerd gebied van een afbeelding ontvangt. Beschikbaar sinds v0.9.0; standaard ingesteld op `area: "auto"`.
 
 **Sleutel:**
 
 <OptionTable
   options={[
     [
-      'ocr',
+      'imageEdit',
       'Object',
-      'Configureert Optical Character Recognition (OCR)-instellingen voor het extraheren van tekst uit afbeeldingen.',
+      'Bepaalt het bewerken van afbeeldingen op basis van gebieden voor agents. Strikt object: area is de enige sleutel; elke andere sleutel leidt tot een validatiefout. Standaard: niet ingesteld.',
       '',
     ],
   ]}
@@ -321,21 +1062,118 @@ zie: [CloudFront Object Structure](/docs/configuration/librechat_yaml/object_str
 
 <OptionTable
   options={[
-    ['apiKey', 'String', 'De API-sleutel voor de OCR-service.', ''],
-    ['baseURL', 'String', 'De basis-URL voor de OCR-service API.', ''],
     [
-      'strategy',
+      'area',
       'String',
-      'De te gebruiken OCR-strategie. Opties zijn "mistral_ocr", "azure_mistral_ocr", "vertexai_mistral_ocr", "document_parser" of "custom_ocr".',
-      '',
+      'Hoe een geselecteerd gebied wordt verzonden naar ondersteunde beeldtools. Opties: auto, marked of off. Standaard: auto.',
+      'auto',
     ],
-    ['mistralModel', 'String', 'Het Mistral-model dat moet worden gebruikt voor OCR-verwerking.', ''],
   ]}
 />
 
-zie: [OCR Config Object Structure](/docs/configuration/librechat_yaml/object_structure/ocr)
+- `auto` (standaard): [`image_edit_oai`](/docs/configuration/tools/openai_image_gen) stuurt de bronafbeelding met een PNG-masker.
+- `marked`: `image_edit_oai` stuurt de bronafbeelding met een rood getinte kopie en een promptnotitie, zonder masker. Gebruik dit voor OpenAI-compatibele afbeeldingsservers die maskers weigeren of negeren.
+- `off`: verbergt het **Bewerkingsgebied** in de chat en weigert elk bericht dat een gebied selecteert.
+- Alleen agents met `image_edit_oai` (via `image_gen_oai`) ondersteunen gebiedsbewerking; [`gemini_image_gen`](/docs/configuration/tools/gemini_image_gen) nog niet. Azure OpenAI gebruikt hetzelfde pad, maar dit is nog niet getest.
+- Gebiedsselectie wordt geweigerd wanneer `area` op `off` staat, wanneer twee modellen naast elkaar antwoorden, of tijdens een lopende reactie.
+- Het wordt ook geweigerd wanneer de agent `image_edit_oai` mist (bijvoorbeeld doordat het is uitgesloten via `includedTools` of `filteredTools`, of wanneer de `tools`-capaciteit is uitgeschakeld).
+- Weigering vindt ook plaats wanneer de afbeelding niet beschikbaar, niet ondersteund of groter dan de limieten is, of wanneer de markering geen pixels bedekt. Zie [Een geselecteerd gebied bewerken](/docs/user_guides/files#edit-a-selected-area).
+
+```yaml filename="imageEdit"
+imageEdit:
+  area: auto
+```
+
+## conversationList
+
+Stelt validatielimieten in voor het endpointfilter in de gesprekslijst. Wordt altijd actief met de standaardwaarden wanneer het wordt weggelaten, en wordt uitsluitend gelezen uit `librechat.yaml`.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'conversationList',
+      'Object',
+      'Validatielimieten voor endpointfilters in de gesprekslijst. Verzoeken die deze limieten overschrijden, worden geweigerd. Standaard: ingebouwde limieten.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'maxEndpointFilters',
+      'Integer',
+      'Maximum aantal endpointnamen dat één filterverzoek mag bevatten (1 tot 1000). Standaard: 50.',
+      '50',
+    ],
+    [
+      'maxEndpointNameLength',
+      'Integer',
+      'Maximale tekenlengte van één eindpuntnaam in een filteraanvraag (1 tot 1024). Standaard: 128.',
+      '128',
+    ],
+  ]}
+/>
+
+- Waarden buiten deze bereiken mislukken de validatie van de opstartconfiguratie. Overschrijvingen via het Admin Panel kunnen `conversationList` niet wijzigen.
+- Als `librechat.yaml` ongeldige waarden bevat terwijl validatie wordt omzeild (`CONFIG_BYPASS_VALIDATION=true`), logt LibreChat een waarschuwing en past het de standaardwaarden toe.
+- Zie [Navigatie](/docs/features/navigation) voor filters in de gespreksLijst.
+
+```yaml filename="conversationList"
+conversationList:
+  maxEndpointFilters: 50
+  maxEndpointNameLength: 128
+```
+
+## ocr
+
+Configureert Optical Character Recognition (OCR) voor het extraheren van tekst uit afbeeldingen en documenten. Uitgeschakeld wanneer dit wordt weggelaten; de ingebouwde lokale documentparser wordt wel automatisch uitgevoerd voor op tekst gebaseerde documenten.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'ocr',
+      'Object',
+      'Configureert de instellingen voor Optical Character Recognition (OCR) om tekst uit afbeeldingen en documenten te extraheren. Standaard: niet ingesteld (uit).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    ['apiKey', 'String', 'API-sleutel voor de OCR-service. Standaard: ${OCR_API_KEY}.', ''],
+    ['baseURL', 'String', 'Basis-URL voor de OCR-serviceapi. Standaard: ${OCR_BASEURL}.', ''],
+    [
+      'strategy',
+      'String',
+      'OCR-strategie: mistral_ocr, azure_mistral_ocr, vertexai_mistral_ocr, document_parser of custom_ocr. Standaard: mistral_ocr.',
+      '',
+    ],
+    ['mistralModel', 'String', 'Mistral-model dat wordt gebruikt voor OCR-verwerking. Standaard: mistral-ocr-latest wanneer leeg.', ''],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Vertrouwde privé host:poort-uitzonderingen voor OCR-SSRF-controles op verbindingsmoment. Openbare bestemmingen blijven beschikbaar. Alleen YAML. Standaard: niet ingesteld.',
+      '',
+    ],
+  ]}
+/>
+
+`allowedAddresses` wordt alleen gelezen uit `librechat.yaml` en vrijgesteld trusted private endpoints van SSRF-controles (server-side request forgery) op het moment van verbinden. Zie [OCR Config Object Structure](/docs/configuration/librechat_yaml/object_structure/ocr) voor details over de strategie en `uploadResponseMaxBytes`.
 
 ## webSearch
+
+Configureert webzoekproviders, paginascrapers, resultaat-herrangschikkers en uitzonderingen voor privé-adressen. Optioneel; laat referenties weg om gebruikers ondersteunde sleutels in de UI te laten invoeren.
 
 **Sleutel:**
 
@@ -344,7 +1182,7 @@ zie: [OCR Config Object Structure](/docs/configuration/librechat_yaml/object_str
     [
       'webSearch',
       'Object',
-      'Configureert de functionaliteit voor webzoeken, inclusief zoekproviders, content-scrapers en resultaat-rerankers.',
+      'Configureert webzoekproviders, contentscrapers en resultaathercompositors. Standaard: niet ingesteld.',
       '',
     ],
   ]}
@@ -357,100 +1195,130 @@ zie: [OCR Config Object Structure](/docs/configuration/librechat_yaml/object_str
     [
       'serperApiKey',
       'String',
-      'Omgevingsvariabele voor de Serper API-sleutel. Indien niet ingesteld in .env, wordt gebruikers gevraagd deze via de UI in te voeren.',
+      'Omgevingsvariabelenreferentie voor de Serper API-sleutel. Niet ingesteld in .env, vraagt gebruikers in de UI. Standaard: ${SERPER_API_KEY}.',
       '',
     ],
     [
       'searxngInstanceUrl',
       'String',
-      'Omgevingsvariabele voor de URL van de SearXNG-instantie. Indien niet ingesteld in .env, worden gebruikers via de UI gevraagd deze op te geven.',
+      'Omgevingsvariabele-referentie voor de SearXNG-instantie-URL. Niet ingesteld in .env, dan worden gebruikers in de UI gevraagd erom. Standaard: ${SEARXNG_INSTANCE_URL}.',
       '',
     ],
     [
       'searxngApiKey',
       'String',
-      'Omgevingsvariabele voor de SearXNG API-sleutel. Indien niet ingesteld in .env, zullen gebruikers via de UI worden gevraagd deze op te geven.',
+      'Omgevingsvariabele-referentie voor de optionele SearXNG API-sleutel. Niet ingesteld in .env, dan worden gebruikers in de UI om de sleutel gevraagd. Standaard: ${SEARXNG_API_KEY}.',
       '',
     ],
     [
       'tavilyApiKey',
       'String',
-      'Omgevingsvariabele voor de Tavily API-sleutel. Wordt gebruikt voor zowel zoeken als scrapen. Indien niet ingesteld in .env, wordt gebruikers gevraagd deze via de UI op te geven.',
+      'Omgevingsvariabele-referentie voor de Tavily API-sleutel (zoeken en scraper). Indien niet ingesteld in .env, worden gebruikers in de UI om de sleutel gevraagd. Standaard: ${TAVILY_API_KEY}.',
       '',
     ],
     [
       'tavilySearchUrl',
       'String',
-      'Omgevingsvariabele voor een aangepaste Tavily Search API URL. Optioneel; standaard ingesteld op de door Tavily gehoste zoekfunctie indien niet opgegeven.',
+      'Omgevingsvariabelenreferentie voor een aangepaste Tavily Search API-URL. Standaard wordt de door Tavily gehoste zoekservice gebruikt wanneer deze niet is ingesteld. Standaardwaarde: ${TAVILY_SEARCH_URL}.',
       '',
     ],
     [
       'tavilyExtractUrl',
       'String',
-      'Omgevingsvariabele voor een aangepaste Tavily Extract API URL. Optioneel; standaard ingesteld op de door Tavily gehoste extractie indien niet opgegeven.',
+      'Omgevingsvariabele-referentie voor een aangepaste Tavily Extract API-URL. Standaard wordt Tavily-gehoste extract gebruikt wanneer deze niet is ingesteld. Standaard: ${TAVILY_EXTRACT_URL}.',
       '',
     ],
     [
       'firecrawlApiKey',
       'String',
-      'Omgevingsvariabele voor de Firecrawl API-sleutel. Indien niet ingesteld in .env, wordt gebruikers gevraagd deze via de UI op te geven.',
+      'Omgevingsvariabele-referentie voor de Firecrawl API-sleutel. Niet ingesteld in .env, vraagt gebruikers in de UI. Standaard: ${FIRECRAWL_API_KEY}.',
       '',
     ],
     [
       'firecrawlApiUrl',
       'String',
-      'Omgevingsvariabele voor de Firecrawl API URL. Indien niet ingesteld in .env, wordt gebruikers gevraagd deze via de UI op te geven.',
+      'Omgevingsvariabele-referentie voor de Firecrawl API-URL. Niet ingesteld in .env, dan worden gebruikers in de UI om een waarde gevraagd. Standaard: ${FIRECRAWL_API_URL}.',
       '',
     ],
     [
       'jinaApiKey',
       'String',
-      'Omgevingsvariabele voor de Jina API-sleutel. Indien niet ingesteld in .env, zullen gebruikers via de UI worden gevraagd deze op te geven.',
+      'Omgevingsvariabele-referentie voor de Jina API-sleutel. Niet ingesteld in .env vraagt gebruikers in de UI om invoer. Standaard: ${JINA_API_KEY}.',
       '',
     ],
     [
       'cohereApiKey',
       'String',
-      'Omgevingsvariabele voor de Cohere API-sleutel. Indien niet ingesteld in .env, wordt gebruikers gevraagd deze via de UI in te voeren.',
+      'Omgevingsvariabelenreferentie voor de Cohere API-sleutel. Niet ingesteld in .env vraagt gebruikers in de UI om een sleutel. Standaard: ${COHERE_API_KEY}.',
       '',
     ],
     [
       'searchProvider',
       'String',
-      'Specificeert welke zoekprovider moet worden gebruikt. Opties: "serper", "searxng", "tavily".',
+      'Zoekprovider om te gebruiken. Opties: serper, searxng, tavily, keenable. Standaard: niet ingesteld (automatisch gedetecteerd).',
       '',
     ],
     [
       'scraperProvider',
       'String',
-      'Specificeert welke scraper-service moet worden gebruikt. Opties: "firecrawl", "serper", "tavily".',
+      'Scraper-service om te gebruiken. Opties: firecrawl, serper, tavily, keenable. Standaard: niet ingesteld (automatisch gedetecteerd).',
       '',
     ],
-    ['firecrawlVersion', 'String', 'Specificeert de Firecrawl API-versie (v0 of v1).', ''],
+    [
+      'firecrawlVersion',
+      'String',
+      'Firecrawl API-versie padsegment. Standaard: ${FIRECRAWL_VERSION} (v2 tijdens runtime wanneer niet ingesteld).',
+      '',
+    ],
     [
       'rerankerType',
       'String',
-      'Specificeert welke reranker-service moet worden gebruikt. Stel in op "none" om reranking over te slaan. Opties: "jina", "cohere", "none".',
+      'Reranker-service om te gebruiken, of none om reranking over te slaan. Opties: jina, cohere, none. Standaard: niet ingesteld (automatisch gedetecteerd).',
       '',
     ],
     [
       'scraperTimeout',
       'Integer',
-      'Time-out in milliseconden voor scraper-verzoeken. Moet een niet-negatief geheel getal zijn.',
+      'Time-out in milliseconden voor scraperverzoeken (niet-negatief geheel getal). Standaard: 7500.',
       '',
     ],
     [
       'safeSearch',
       'Number',
-      'Filteringsniveau voor veilig zoeken. 0 = UIT, 1 = GEMATIGD (standaard), 2 = STRIKT.',
+      'Veiligheidsfilterniveau voor zoeken: 0 (UIT), 1 (MATIG) of 2 (STRIKT). Standaard: 1.',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Vertrouwde privé host:poort-uitzonderingen voor connect-time SSRF-controles bij webzoekopdrachten, scrapen en herranking. Publieke bestemmingen blijven beschikbaar. Alleen YAML. Standaard: niet ingesteld.',
       '',
     ],
   ]}
 />
 
-zie: [Web Search Object Structure](/docs/configuration/librechat_yaml/object_structure/web_search)
+`allowedAddresses` wordt alleen gelezen uit `librechat.yaml`. Zie [Web Search Object Structure](/docs/configuration/librechat_yaml/object_structure/web_search) voor provideropties, URL-formaten en regels voor eigenaarschap van referenties.
+
+## conversationImports
+
+Beperkt conversatie-imports, inclusief ZIP-groottes, toegestane bijlagetypen, levensduur van voorvertoningen en gelijktijdige achtergrondtaken. Optioneel; als je dit weglaat, worden de ingebouwde standaardwaarden toegepast. Het wordt alleen gelezen uit `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'conversationImports',
+      'Object',
+      'Beperkt conversatie-imports, inclusief ZIP-groottes, bijlagetypen, previewtijd en gelijktijdige taken. Standaard: ingebouwde limieten.',
+      'Optional',
+    ],
+  ]}
+/>
+
+Zie [Conversation Imports Object Structure](/docs/configuration/librechat_yaml/object_structure/conversation_imports) voor elke subsleutel, standaardwaarde en voorbeeld.
 
 ## fileConfig
+
+Configureert bestandsuploadlimieten, toegestane MIME-types, beeldverwerking en regels voor het aanleveren van prompts. Optioneel; weggelaten velden gebruiken de ingebouwde standaardwaarden.
 
 **Sleutel:**
 
@@ -459,7 +1327,7 @@ zie: [Web Search Object Structure](/docs/configuration/librechat_yaml/object_str
     [
       'fileConfig',
       'Object',
-      'Configureert instellingen voor bestandsafhandeling voor de applicatie, inclusief groottelimieten en beperkingen voor MIME-types.',
+      'Configureert de instellingen voor bestandsverwerking, inclusief groottelimieten, toegestane MIME-typen en bestandsverwerking. Standaard: ingebouwde limieten.',
       '',
     ],
   ]}
@@ -472,35 +1340,55 @@ zie: [Web Search Object Structure](/docs/configuration/librechat_yaml/object_str
     [
       'endpoints',
       'Record/Object',
-      'Specificeert configuraties voor bestandsafhandeling voor individuele endpoints, wat aanpassing per endpoint mogelijk maakt.',
+      'Bestandslimieten per endpoint, MIME-type toegestane lijsten en leveringsoverschrijvingen. Standaard: ingebouwde endpointstandaarden.',
       '',
     ],
     [
       'serverFileSizeLimit',
       'Number',
-      'De maximale bestandsgrootte (in MB) die de server accepteert. Is wereldwijd van toepassing op alle endpoints, tenzij overschreven door endpoint-specifieke instellingen.',
+      'Wereldwijde maximale uploadgrootte in MB voor alle endpoints, tenzij per endpoint anders is ingesteld. Standaard: 512.',
       '',
     ],
-    ['avatarSizeLimit', 'Number', 'Maximale grootte (in MB) voor gebruikersavatar-afbeeldingen.', ''],
+    ['avatarSizeLimit', 'Number', 'Maximale grootte in MB voor avatar-uploads van gebruikers. Standaard: 2.', ''],
     [
       'clientImageResize',
       'Object',
-      'Configureert client-side afbeeldingsverkleining om bestandsuploads te optimaliseren en uploadfouten door grote afbeeldingsformaten te voorkomen.',
+      'Instellingen voor het verkleinen van afbeeldingen in de browser om fouten bij te grote uploads te voorkomen. Standaard: door gebruiker bepaald (aan).',
       '',
     ],
-    ['ocr', 'Object', 'Instellingen voor Optical Character Recognition (OCR) bestandsverwerking.', ''],
-    ['text', 'Object', 'Instellingen voor het direct parsen van tekstbestanden.', ''],
-    ['stt', 'Object', 'Instellingen voor Speech-to-Text (STT) audiobestandverwerking.', ''],
+    ['ocr', 'Object', 'Toegestane MIME-typen voor Optical Character Recognition (OCR) bestandsverwerking. Standaard: ingebouwde lijst.', ''],
+    ['text', 'Object', 'Toegestane MIME-types en codering-fallback voor directe tekstverwerking. Standaard: ingebouwde lijst.', ''],
+    ['stt', 'Object', 'Toegestane audio-MIME-types voor Speech-to-Text (STT)-bestandsverwerking. Standaard: ingebouwde audiolijst.', ''],
+    [
+      'skills',
+      'Object',
+      'Limieten voor Skill-imports (.md-, .zip- en .skill-uploads) en gelijktijdigheid bij opschonen. Standaard: 50 MB.',
+      '',
+    ],
     [
       'fileTokenLimit',
       'Number',
-      'Maximaal aantal tokens uit tekstbestanden om op te nemen in prompts vóór afkapping.',
+      'Maximale tokens per tekstbestand dat wordt opgenomen in prompts voordat het wordt afgekapt. Standaard: 100000.',
       'fileTokenLimit: 100000',
     ],
+    ['imageGeneration', 'Object', 'Uitvoerformaat, behoud van origineel, watermerken en Content Credentials voor gegenereerde afbeeldingen. Standaard: hoge resolutie.', ''],
+    [
+      'defaultLLMDeliveryPath',
+      'Object',
+      'Bepaalt hoe uploads zonder gekozen bestemming in de modelcontext terechtkomen (provider, tekst of geen). Standaard: ingebouwde regels.',
+      '',
+    ],
+    ['legacyFileUploadUX', 'Boolean', 'Herstelt de oudere bestemmingskiezer en het gedrag van direct uploaden. Standaard: false.', ''],
+    ['fileContextSizeLimit', 'Number', 'Maximale totale grootte in MB van aan het model gekoppelde bijlagen in één Agent-beurt. Standaard: 128.', ''],
+    ['fileContextCharLimit', 'Number', 'Maximaal totaal aantal geëxtraheerde tekstkarakters in één Agent-beurt. Standaard: 1000000.', ''],
   ]}
 />
 
+Zie [Bestandsconfiguratie-objectstructuur](/docs/configuration/librechat_yaml/object_structure/file_config) voor de volledige referentie, inclusief `textFallbackWithoutTools`, `codeEnvLivenessSafeWindowMs`, `legacySearchProbeTimeoutMs`, `vectorUploadSettleHours`, `pptxMetafile`, `pdfPageCount`, `remoteDocumentOrigins` en `deletionRetryLimit`.
+
 ## clientImageResize
+
+Configureert het verkleinen van afbeeldingen aan de browserzijde onder `fileConfig.clientImageResize` (geen sleutel op het hoogste niveau) om fouten bij het uploaden van te grote bestanden te voorkomen. Wanneer `enabled` is weggelaten, bepaalt elke gebruiker dit zelf in **Instellingen > Chat** (standaard ingeschakeld).
 
 **Sleutel:**
 
@@ -509,7 +1397,7 @@ zie: [Web Search Object Structure](/docs/configuration/librechat_yaml/object_str
     [
       'clientImageResize',
       'Object',
-      'Configureert client-side afbeeldingsverkleining om bestandsuploads te optimaliseren en uploadfouten door grote afbeeldingsformaten te voorkomen.',
+      'Genest onder fileConfig. Configureert het verkleinen van afbeeldingen aan de browserzijde voordat ze worden geüpload. Standaard: door de gebruiker bepaald (aan).',
       '',
     ],
   ]}
@@ -522,71 +1410,52 @@ zie: [Web Search Object Structure](/docs/configuration/librechat_yaml/object_str
     [
       'enabled',
       'Boolean',
-      'Schakelt de functionaliteit voor het aanpassen van de grootte van afbeeldingen aan de clientzijde in of uit. Standaard: false.',
+      'Dwingt het wijzigen van de browsergrootte aan of uit voor elke gebruiker en vergrendelt de schakelaar in Instellingen. Laat weg zodat gebruikers zelf kiezen in Instellingen (standaard aan). Standaard: niet ingesteld.',
       'enabled: true',
     ],
     [
       'maxWidth',
       'Number',
-      'Maximale breedte in pixels voor aangepaste afbeeldingen. Afbeeldingen die breder zijn dan dit worden aangepast. Standaard: 1920.',
-      'maxWidth: 1024',
+      'Maximale breedte in pixels voor verkleinde afbeeldingen (minimaal 1). Standaard: 1900.',
+      'maxWidth: 1900',
     ],
     [
       'maxHeight',
       'Number',
-      'Maximale hoogte in pixels voor aangepaste afbeeldingen. Afbeeldingen die hoger zijn dan dit worden aangepast. Standaard: 1080.',
-      'maxHeight: 768',
+      'Maximale hoogte in pixels voor verkleinde afbeeldingen (minimaal 1). Standaard: 1900.',
+      'maxHeight: 1900',
     ],
     [
       'quality',
       'Number',
-      'JPEG-compressiekwaliteit (0.1 tot 1.0). Hogere waarden betekenen een betere kwaliteit maar grotere bestandsgroottes. Standaard: 0.8.',
-      'quality: 0.9',
-    ],
-    [
-      'compressFormat',
-      'String',
-      'Uitvoerformaat voor gecomprimeerde afbeeldingen. Opties: "jpeg", "webp". Standaard: "jpeg".',
-      'compressFormat: "webp"',
+      'Kwaliteit van de browser-encoder van 0 tot 1. Hogere waarden behouden meer detail en leveren grotere bestanden op. Standaard: 0.92.',
+      'quality: 0.92',
     ],
   ]}
 />
 
-**Beschrijving:**
-
-De `clientImageResize` configuratie maakt automatische beeldvergroting aan de clientzijde mogelijk vóór het uploaden. Deze functie helpt bij:
-
-- **Voorkom uploadfouten** doordat grote afbeeldingsbestanden de serverlimieten overschrijden
-- **Verminder bandbreedtegebruik** door afbeeldingen te comprimeren vóór verzending
-- **Verbeter de uploadprestaties** met kleinere bestandsgroottes
-- **Behoud de beeldkwaliteit** terwijl de bestandsgrootte wordt geoptimaliseerd
-
-Wanneer ingeschakeld, worden afbeeldingen die de opgegeven `maxWidth` of `maxHeight` dimensies overschrijden, automatisch aan de clientzijde aangepast voordat ze naar de server worden geüpload. De schaling behoudt de oorspronkelijke beeldverhouding en zorgt er tegelijkertijd voor dat de afbeelding binnen de opgegeven grenzen past.
+- Schalen behoudt de beeldverhouding, vergroot kleinere afbeeldingen nooit en behoudt het origineel als opnieuw coderen niet kleiner is.
+- Wanneer `enabled` wordt weggelaten, schakelt elke gebruiker **Resize images before upload** in via **Settings > Chat** (opgeslagen in die browser, standaard ingeschakeld). Als `enabled: true` of `false` wordt ingesteld, wordt de instelling voor alle gebruikers overschreven en is de schakelaar vergrendeld.
+- Ondersteunt JPEG, PNG en WebP in browsers met de vereiste Canvas-API's. Geanimeerde PNG- en WebP-bestanden worden ongewijzigd geüpload, zodat de animatie behouden blijft.
+- De uitvoer behoudt het bronformaat (er is geen `compressFormat`-optie), en browsers kunnen `quality` negeren voor verliesloze formaten zoals PNG.
+- Als het aanpassen van de grootte mislukt, wordt het oorspronkelijke bestand gebruikt; de normale uploadlimieten van de server blijven gelden.
 
 **Voorbeeld:**
 
 ```yaml filename="clientImageResize"
 fileConfig:
   clientImageResize:
-    enabled: true
-    maxWidth: 1920
-    maxHeight: 1080
-    quality: 0.8
-    compressFormat: 'jpeg'
+    # Omit enabled so each user can choose under Settings > Chat.
+    maxWidth: 1900
+    maxHeight: 1900
+    quality: 0.92
 ```
 
-**Opmerkingen:**
-
-- Alleen van toepassing op afbeeldingsbestanden (JPEG, PNG, WebP, enz.)
-- Het formaat wordt automatisch aangepast wanneer afbeeldingen de opgegeven afmetingen overschrijden
-- De oorspronkelijke beeldverhouding blijft behouden tijdens het wijzigen van het formaat
-- Deze functie werkt met alle ondersteunde image upload endpoints
-- De kwaliteitsinstelling is alleen van toepassing op JPEG- en WebP-formaten
-- Het instellen van de kwaliteit op een te lage waarde (< 0,5) kan leiden tot merkbare beeldverslechtering.
-
-zie: [File Config Object Structure](/docs/configuration/librechat_yaml/object_structure/file_config)
+Voeg `enabled: true` of `enabled: false` toe om één instelling voor de hele deployment af te dwingen. Zie [File Config Object Structure](/docs/configuration/librechat_yaml/object_structure/file_config#clientimageresize).
 
 ## rateLimits
+
+Stelt aanvraaglimieten in voor uploads, imports, spraak, Agents API-runs, MCP Apps, twee-factorbeheer, e-mailwijzigingen en aanmeldingen vanuit één IPv6-bereik. Alle limieten zijn standaard actief, behalve `ipv6Range.accountFactor`, en Admin Panel-overrides kunnen ze niet wijzigen. YAML-waarden overschrijven overeenkomende `.env`-variabelen, terwijl `twoFactorManagement` en `mcpApps` alleen in YAML kunnen worden ingesteld.
 
 **Sleutel:**
 
@@ -595,7 +1464,7 @@ zie: [File Config Object Structure](/docs/configuration/librechat_yaml/object_st
     [
       'rateLimits',
       'Object',
-      'Definieert rate limiting-beleid om misbruik te voorkomen door het aantal verzoeken te beperken.',
+      'Snelheidsbeperkingsbeleid voor uploads, imports, spraak, Agents API-runs, MCP Apps, tweefactorauthenticatiebeheer en e-mailwijzigingen. Standaard: ingebouwde limieten hieronder.',
       '',
     ],
   ]}
@@ -606,34 +1475,176 @@ zie: [File Config Object Structure](/docs/configuration/librechat_yaml/object_st
 <OptionTable
   options={[
     [
+      'ipv6Range',
+      'Object or false',
+      'Telt inlogpogingen en accountaanvragen per IPv6-bereik, naast de limiet van één adres. false of 0 schakelt dit uit. Standaard: bereiken van /56 met 10 keer de inloglimiet van één adres.',
+      '',
+    ],
+    [
+      'twoFactorManagement',
+      'Object',
+      'Gedeeld accountbudget voor geverifieerde tweefactorauthenticatie-beheerverzoeken. Altijd actief. Standaard: 7 verzoeken per 5 minuten.',
+      '7 requests per 5 minutes',
+    ],
+    [
       'fileUploads',
       'Object',
-      'Configureert snelheidslimieten specifiek voor bestandsupload-bewerkingen.',
+      'Rate limieten voor bestandsuploadbewerkingen. Standaard: 100 per IP en 50 per gebruiker per 15 minuten.',
       '',
     ],
     [
       'conversationsImport',
       'Object',
-      'Configureert rate limits specifiek voor importbewerkingen van gesprekken.',
+      'Rate limieten voor gespreksimportbewerkingen. Standaard: 100 per IP en 50 per gebruiker per 15 minuten.',
       '',
     ],
-    ['stt', 'Object', 'Configureert snelheidslimieten specifiek voor speech-to-text (stt) verzoeken', ''],
-    ['tts', 'Object', 'Configureert snelheidslimieten specifiek voor text-to-speech (tts) verzoeken', ''],
+    [
+      'agentEvents',
+      'Object',
+      'Toelatingslimiet voor API-sleutel-principals voor geauthenticeerde Agent-gebeurtenisverzoeken. Standaard: 40 per minuut.',
+      '',
+    ],
+    [
+      'agentRuns',
+      'Object',
+      'Beperkt het aantal runs dat via de Agents API wordt gestart per gebruiker, per API-sleutel en gelijktijdig in uitvoering. Standaard: 40 per minuut, 10 gelijktijdig.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Limiet per gebruiker voor het oplossen van promptgroepen. Standaard: 60 per minuut.',
+      '',
+    ],
+    [
+      'stt',
+      'Object',
+      'Rate limits voor spraak-naar-tekst (STT)-verzoeken. Standaard: 100 per IP en 50 per gebruiker per minuut.',
+      '',
+    ],
+    [
+      'tts',
+      'Object',
+      'Rate limits voor tekst-naar-spraak (TTS)-verzoeken. Standaard: 100 per IP en 50 per gebruiker per minuut.',
+      '',
+    ],
+    [
+      'mcpApps',
+      'Object',
+      'Limieten per gebruiker voor MCP App-browserroutes binnen een vast venster van één minuut. Standaard: 120 resources, 60 toolaanroepen.',
+      '',
+    ],
+    [
+      'emailChange',
+      'Object',
+      'Beperkt verzoeken om het geregistreerde e-mailadres te wijzigen per ingelogde gebruiker. Standaard: 3 per 2 minuten.',
+      '',
+    ],
+    [
+      'emailChangeConfirm',
+      'Object',
+      'Beperkt het openen van e-mailwijzigingsverificatielinks per IP-adres en per account. Standaard: 20 per IP-adres en 2 per account per 2 minuten.',
+      '',
+    ],
   ]}
 />
+
+**Prioriteit bij opstarten:**
+
+- Waarden in `librechat.yaml` overschrijven overeenkomende `.env`-variabelen. Weggelaten sleutels behouden de waarde uit `.env` of de ingebouwde standaardwaarde.
+- Acht blokken koppelen aan omgevingsvoorvoegsels: `fileUploads` (`FILE_UPLOAD`), `conversationsImport` (`IMPORT`), `tts` (`TTS`), `stt` (`STT`), `agentEvents` (`AGENT_EVENT`), `promptResolve` (`PROMPT_RESOLVE`), `emailChange` (`EMAIL_CHANGE`) en `emailChangeConfirm` (`EMAIL_CHANGE_CONFIRM`). Elk voegt `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` of `_USER_WINDOW` toe.
+- `agentRuns` schrijft naar `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX` en `AGENT_RUN_CONCURRENT_LEASE`.
+- `ipv6Range` schrijft naar `IPV6_RANGE_PREFIX`, `IPV6_RANGE_SIGN_IN_FACTOR`, en `IPV6_RANGE_ACCOUNT_FACTOR`.
+- `twoFactorManagement` en `mcpApps` hebben geen omgevingsvariabele-equivalenten.
+
+**ipv6Range Subsleutels:**
+
+Inloggen en accountlimieten tellen elk netwerkadres afzonderlijk. Bij IPv6 heeft één thuis- of kantoornetwerk meestal een heel bereik aan adressen, daarom kan LibreChat sinds v0.9.0 ook het bereik tellen. Een bereik krijgt een veelvoud van de limiet van één adres.
+
+<OptionTable
+  options={[
+    [
+      'prefix',
+      'Integer',
+      'Prefixlengte van een bereik, 48 tot 64. Een kleiner getal betekent een groter bereik. Standaard: 56.',
+      '56',
+    ],
+    [
+      'signInFactor',
+      'Number or false',
+      'Hoeveel keer de limiet van één adres per bereik geldt voor mislukte wachtwoordaanmeldingen, tweefactorcodes en tweefactorinstellingen voorafgaand aan aanmelding. 0 of false is uit, anders 1 of meer. Standaard: 10.',
+      '10',
+    ],
+    [
+      'accountFactor',
+      'Number or false',
+      'Hetzelfde geldt voor elke registratie, wachtwoordreset, e-mailverificatie en bevestiging van een e-mailwijziging, ook voor geslaagde pogingen. 0 of false betekent uit, anders 1 of meer. Standaard: 0.',
+      '0',
+    ],
+  ]}
+/>
+
+- Met de standaardinstellingen delen een bereik 70 mislukte wachtwoordaanmeldingen, 70 onjuiste tweefactorcodes en 200 mislukte tweefactorinstelstappen per 5 minuten: tien keer `LOGIN_MAX`, `TWO_FACTOR_TEMP_MAX` en `TWO_FACTOR_SETUP_MAX`. Geslaagde aanmeldingen tellen niet mee.
+- Wanneer een bereik vol is, krijgen verdere pogingen vanuit dat bereik HTTP `429` met `Retry-After` totdat het tijdvenster is afgelopen. Dit draagt niet bij aan een ban. Elke server logt één waarschuwing per bereik en tijdvenster, met het bereik en de naam van de limiet.
+- Een aanmelding telt pas mee zodra het wachtwoord is gecontroleerd. Als er op hetzelfde moment meer mensen dan de limiet vanuit één adresbereik aanmelden, wordt aan sommigen gevraagd het opnieuw te proberen. Op deze manier geweigerd worden telt niet als een mislukte aanmelding.
+- IPv4-adressen hebben geen bereik, ook wanneer ze binnenkomen als `::ffff:0:0/96`, `64:ff9b::/96` of `64:ff9b:1::/48`. Als uw netwerk IPv4 naar IPv6 vertaalt met een eigen prefix, stel dan `ipv6Range: false` in; anders delen al die bezoekers één bereik.
+- Passkey-, OAuth-, OpenID- en SAML-aanmeldingen hebben geen bereiklimiet.
+- Achter een reverse proxy stelt u [`TRUST_PROXY`](/docs/configuration/dotenv#trust-proxy) in, zodat LibreChat de adressen van gebruikers kan zien.
+- Een onbekende sleutel of een waarde buiten de toegestane grenzen maakt `librechat.yaml` ongeldig, en de server start niet.
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range:
+    prefix: 56
+    signInFactor: 10
+    accountFactor: 0
+```
+
+Om het uit te schakelen:
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range: false
+```
+
+**twoFactorManagement Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'requestsPerFiveMinutes',
+      'Integer',
+      'Maximaal aantal geauthenticeerde 2FA-beheerverzoeken per tenant en account binnen een vast venster van vijf minuten. Minimum 3. Standaard: 7.',
+      '7',
+    ],
+  ]}
+/>
+
+- Altijd actief, ook wanneer dit weggelaten wordt. Telt **geslaagde en mislukte** verzoeken bij inschakelen, verifiëren, bevestigen, uitschakelen en het opnieuw genereren van back-upcodes.
+- Minimum `3` staat de inschakel-, verificatie- en bevestigingsvolgorde toe; `0` schakelt de limiter niet uit. Alle bewerkingen en inlogsessies delen hetzelfde budget.
+- Een uitgeputte budget geeft HTTP `429`, `Retry-After` en code `TWO_FACTOR_RATE_LIMITED` terug vóór factorverificatie of mutatie.
+- Lees alleen uit de `librechat.yaml` op deploymentniveau; overschrijvingen op rol-, groeps- en gebruikersniveau zijn niet van toepassing.
+- Met Redis ingeschakeld delen replica's het accountbudget; anders gebruikt elk proces zijn eigen geheugenbucket. Gebruik gedeelde Redis voor implementaties met meerdere processen.
+- De aparte limiter voor tijdelijke-token 2FA-**inloggingen** is ongewijzigd. Zie [Twee-factor-authenticatie](/docs/configuration/authentication#two-factor-authentication).
+
+```yaml filename="rateLimits / twoFactorManagement"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+```
 
 **fileUploads Subkeys:**
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Maximaal aantal toegestane uploads per IP-adres per venster.', ''],
-    ['ipWindowInMinutes', 'Number', 'Tijdvenster in minuten voor de IP-gebaseerde uploadlimiet.', ''],
-    ['userMax', 'Number', 'Maximaal aantal uploads toegestaan per gebruiker per venster.', ''],
+    ['ipMax', 'Number', 'Maximaal toegestane uploads per IP-adres per tijdvenster. Standaard: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Venstergrootte in minuten voor de IP-uploadlimiet. Standaard: 15.', '15'],
+    ['userMax', 'Number', 'Maximaal aantal uploads toegestaan per gebruiker per tijdvenster. Standaard: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Tijdvenster in minuten voor de uploadlimiet per gebruiker.',
-      '',
+      'Venstergrootte in minuten voor de uploadlimiet per gebruiker. Standaard: 15.',
+      '15',
     ],
   ]}
 />
@@ -642,30 +1653,52 @@ zie: [File Config Object Structure](/docs/configuration/librechat_yaml/object_st
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Maximaal aantal imports toegestaan per IP-adres per venster.', ''],
-    ['ipWindowInMinutes', 'Number', 'Tijdvenster in minuten voor de IP-gebaseerde importlimiet.', ''],
-    ['userMax', 'Number', 'Maximaal aantal imports per gebruiker per venster.', ''],
+    ['ipMax', 'Number', 'Maximaal aantal gespreksimporten toegestaan per IP-adres per tijdvenster. Standaard: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Vensterlengte in minuten voor de IP-importlimiet. Standaard: 15.', '15'],
+    ['userMax', 'Number', 'Maximaal aantal gespreksimports dat per gebruiker per tijdvenster is toegestaan. Standaard: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Tijdvenster in minuten voor de gebruikersgebaseerde importlimiet.',
-      '',
+      'Tijdvenster in minuten voor de importlimiet per gebruiker. Standaard: 15.',
+      '15',
     ],
   ]}
 />
+
+**agentEvents Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Maximaal aantal geauthenticeerde Agent-gebeurtenisopnames per Remote Agents API-sleutelprincipaal per venster. Positief geheel getal. Standaard: 40.',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Tijdvenster in minuten voor geauthenticeerde Agent-gebeurtenistoelatingen. Positief getal. Standaard: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+- Los van de normale limieten voor berichtuitvoering. De duurzame worker gebruikt bij de aflevering de normale berichtgebruikersbucket, waardoor er bij de toelating geen dubbele kosten in rekening worden gebracht.
+- `AGENT_EVENT_USER_MAX` en `AGENT_EVENT_USER_WINDOW` blijven fallbacks wanneer ze worden weggelaten; expliciete YAML-waarden hebben voorrang.
 
 **tts Subkeys:**
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Maximaal aantal toegestane verzoeken per IP-adres per tijdvenster.', ''],
-    ['ipWindowInMinutes', 'Number', 'Tijdvenster in minuten voor de IP-gebaseerde verzoeklimiet.', ''],
-    ['userMax', 'Number', 'Maximaal aantal verzoeken per gebruiker per venster.', ''],
+    ['ipMax', 'Number', 'Maximale aantal tekst-naar-spraakverzoeken dat per IP-adres per tijdvenster is toegestaan. Standaard: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Tijdvenster in minuten voor de IP TTS-limiet. Standaard: 1.', '1'],
+    ['userMax', 'Number', 'Maximaal aantal tekst-naar-spraak-verzoeken dat per gebruiker per tijdvenster is toegestaan. Standaard: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Tijdvenster in minuten voor de limiet van gebruikersgebaseerde verzoeken.',
-      '',
+      'Tijdsvenster in minuten voor de limiet per gebruiker voor TTS. Standaard: 1.',
+      '1',
     ],
   ]}
 />
@@ -674,50 +1707,198 @@ zie: [File Config Object Structure](/docs/configuration/librechat_yaml/object_st
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Maximaal aantal toegestane verzoeken per IP-adres per tijdvenster.', ''],
-    ['ipWindowInMinutes', 'Number', 'Tijdvenster in minuten voor de IP-gebaseerde verzoeklimiet.', ''],
-    ['userMax', 'Number', 'Maximaal aantal verzoeken per gebruiker per venster.', ''],
+    ['ipMax', 'Number', 'Maximaal aantal spraak-naar-tekst-verzoeken dat per IP-adres per tijdvenster is toegestaan. Standaard: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Venstergrootte in minuten voor de IP STT-limiet. Standaard: 1.', '1'],
+    ['userMax', 'Number', 'Maximaal aantal spraak-naar-tekst-verzoeken dat per gebruiker per tijdvenster is toegestaan. Standaard: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Tijdvenster in minuten voor de limiet van gebruikersgebaseerde verzoeken.',
-      '',
+      'Tijdvenster in minuten voor de STT-limiet per gebruiker. Standaard: 1.',
+      '1',
     ],
   ]}
 />
 
-    - **Voorbeeld**:
-    ```yaml filename="rateLimits"
-    rateLimits:
-      fileUploads:
-        ipMax: 100
-        ipWindowInMinutes: 60
-        userMax: 50
-        userWindowInMinutes: 60
-      conversationsImport:
-        ipMax: 100
-        ipWindowInMinutes: 60
-        userMax: 50
-        userWindowInMinutes: 60
-      stt:
-        ipMax: 100
-        ipWindowInMinutes: 1
-        userMax: 50
-        userWindowInMinutes: 1
-      tts:
-        ipMax: 100
-        ipWindowInMinutes: 1
-        userMax: 50
-        userWindowInMinutes: 1
-    ```
+**mcpApps subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'resourcesPerMinute',
+      'Integer',
+      'MCP App resourceaanvragen toegestaan per gebruiker per minuut. Positief geheel getal. Standaard: 120.',
+      '120',
+    ],
+    [
+      'toolCallsPerMinute',
+      'Integer',
+      'MCP App tool calls toegestaan per gebruiker per minuut. Positief geheel getal. Standaard: 60.',
+      '60',
+    ],
+  ]}
+/>
+
+**emailChange subkeys:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Number', 'E-mailwijzigingsverzoeken toegestaan per gebruiker per tijdvenster. Valt terug op EMAIL_CHANGE_USER_MAX. Standaard: 3.', '3'],
+    ['userWindowInMinutes', 'Number', 'Venstergrootte in minuten voor de limiet per gebruiker. Valt terug op EMAIL_CHANGE_USER_WINDOW. Standaard: 2.', '2'],
+  ]}
+/>
+
+Een limiet van `0` of lager weigert elk verzoek met HTTP `429`; hiermee wordt de limiet niet verwijderd. Laat de sleutel weg om de standaardwaarde te gebruiken. Om wijzigingen van het e-mailadres uit te schakelen, stelt u `emailChange.enabled: false` in.
+
+**emailChangeConfirm Subkeys:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Verificatielinks die per IP-adres per tijdvenster geopend mogen worden. Standaard: 20.', '20'],
+    ['ipWindowInMinutes', 'Number', 'Vensterlengte in minuten voor de IP-limiet. Standaard: 2.', '2'],
+    [
+      'userMax',
+      'Number',
+      'Verificatielinkopeningen toegestaan per IP-adres en account per tijdvenster. Valt terug op EMAIL_CHANGE_CONFIRM_USER_MAX, daarna op VERIFY_EMAIL_MAX. Standaard: 2.',
+      '2',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Tijdvenster in minuten voor de limiet per account. Valt terug op EMAIL_CHANGE_CONFIRM_USER_WINDOW en vervolgens op VERIFY_EMAIL_WINDOW. Standaard: 2.',
+      '2',
+    ],
+  ]}
+/>
+
+Het bevestigingseindpunt is niet geauthenticeerd en wordt daarom begrensd door zowel het bron-IP-adres als het genoemde account. Net als bij `emailChange` weigert een `ipMax` of `userMax` van `0` of minder elke verificatielink die wordt geopend met HTTP `429`, in plaats van de limiet te verwijderen; elk blok is alleen van toepassing op de eigen route. Zie [E-mailadreswijziging](/docs/configuration/authentication/email#email-address-change).
+
+**agentRuns-subsleutels:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Maximaal aantal Agents API-runs dat één gebruiker per tijdvenster kan starten, over alle API-sleutels heen. Positief geheel getal. Valt terug op AGENT_RUN_USER_MAX. Standaard: 40.',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Venstergrootte in minuten voor userMax. Positief getal (breuken zijn toegestaan). Valt terug op AGENT_RUN_USER_WINDOW. Standaard: 1.',
+      '1',
+    ],
+    [
+      'keyMax',
+      'Integer',
+      'Maximaal aantal Agents API-runs dat één API-sleutel per tijdvenster kan starten. Positief geheel getal. Valt terug op AGENT_RUN_KEY_MAX. Standaard: 40.',
+      '40',
+    ],
+    [
+      'keyWindowInMinutes',
+      'Number',
+      'Venstergrootte in minuten voor keyMax. Positief getal (breuken toegestaan). Valt terug op AGENT_RUN_KEY_WINDOW. Standaard: 1.',
+      '1',
+    ],
+    [
+      'concurrentMax',
+      'Integer',
+      'Maximaal aantal Agents API-runs dat één gebruiker tegelijk actief kan hebben over replica\'s heen. Positief geheel getal. Valt terug op AGENT_RUN_CONCURRENT_MAX. Standaard: 10.',
+      '10',
+    ],
+    [
+      'concurrentLeaseInSeconds',
+      'Integer',
+      'Seconden dat een gereserveerde concurrency-slot tijdens een lopende run gereserveerd blijft zonder verlenging, waarmee het vasthouden van slots door gecrashte replica\'s wordt beperkt. Minimum 30. Valt terug op AGENT_RUN_CONCURRENT_LEASE. Standaard: 300.',
+      '300',
+    ],
+  ]}
+/>
+
+Geldt voor `/api/agents/v1/chat/completions` en `/api/agents/v1/responses`.
+
+**promptResolve-subsleutels:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Maximaal aantal prompt-groep-resolveverzoeken per gebruiker per tijdvenster. Positief geheel getal. Valt terug op PROMPT_RESOLVE_USER_MAX. Standaard: 60.',
+      '60',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Venstergrootte in minuten voor userMax. Positief getal (breuken toegestaan). Valt terug op PROMPT_RESOLVE_USER_WINDOW. Standaard: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+Geldt voor `GET /prompts/groups/:groupId/resolve`.
+
+**Voorbeeld:**
+
+```yaml filename="rateLimits"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+  agentEvents:
+    userMax: 40
+    userWindowInMinutes: 1
+  agentRuns:
+    userMax: 40
+    userWindowInMinutes: 1
+    keyMax: 40
+    keyWindowInMinutes: 1
+    concurrentMax: 10
+    concurrentLeaseInSeconds: 300
+  promptResolve:
+    userMax: 60
+    userWindowInMinutes: 1
+  fileUploads:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  conversationsImport:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  stt:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  tts:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  mcpApps:
+    resourcesPerMinute: 120
+    toolCallsPerMinute: 60
+  emailChange:
+    userMax: 3
+    userWindowInMinutes: 2
+  emailChangeConfirm:
+    ipMax: 20
+    ipWindowInMinutes: 2
+    userMax: 2
+    userWindowInMinutes: 2
+```
 
 ## registration
+
+Bepaalt de weergavevolgorde van social login, de toegestane registratiedomeinen, de time-outs voor login-callbacks, het aantal nieuwe pogingen bij OpenID-discovery, de limieten voor SAML-statussen en de leases voor het bootstrappen van de eerste beheerder. Optioneel; weggelaten sleutels gebruiken de ingebouwde standaardwaarden.
 
 **Sleutel:**
 
 <OptionTable
   options={[
-    ['registration', 'Object', 'Configureert registratie-gerelateerde instellingen voor de applicatie.', ''],
+    ['registration', 'Object', 'Registratie, sociale login, OpenID-discovery, SAML-status en instellingen voor het initieel instellen van de eerste beheerder. Standaard: ingebouwde standaardwaarden hieronder.', ''],
   ]}
 />
 
@@ -725,18 +1906,381 @@ zie: [File Config Object Structure](/docs/configuration/librechat_yaml/object_st
 
 <OptionTable
   options={[
-    ['socialLogins', '', 'Configuraties voor sociaal inloggen.', ''],
-    ['allowedDomains', '', 'Specificeert toegestane domeinen voor registratie.', ''],
+    [
+      'socialLogins',
+      'Array of Strings',
+      'Sociale inlogproviders en hun weergavevolgorde op inlogpagina\'s. Standaard: google, facebook, openid, github, discord, saml in v0.9.0; releases na v0.9.0 bevatten ook apple.',
+      '',
+    ],
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'E-maildomeinen die mogen worden gebruikt om te registreren en in te loggen. Standaard: niet ingesteld (elk domein is toegestaan).',
+      '',
+    ],
+    [
+      'oauthStateTtlMs',
+      'Integer',
+      'Milliseconden die een gestarte social login mag duren om zijn callback te bereiken (60000 tot 3600000). Alleen bij het opstarten via YAML. Standaard: 600000.',
+      '600000',
+    ],
+    [
+      'openidDiscovery',
+      'Object',
+      'OpenID-discovery-pogingen: startupAttempts (0 tot 100, standaard 1) en retryDelayMs (100 tot 3600000, standaard 5000). Alleen YAML bij het opstarten.',
+      '',
+    ],
+    [
+      'samlPendingRequests',
+      'Integer',
+      'Wachtende SAML-aanmeldingen die per proces worden bewaard wanneer Redis is uitgeschakeld (1 tot 100000). Alleen bij het opstarten via YAML. Standaard: 10000.',
+      '10000',
+    ],
+    [
+      'bootstrap',
+      'Object',
+      'Databaseleasewachtlimieten bij het aanmaken van de eerste beheerder: waitMs (1000 tot 60000, standaard 12000) en indexBuildWaitMs (1000 tot 30000, standaard 8000). Alleen YAML.',
+      '',
+    ],
   ]}
 />
 
-zie ook:
+- `openidDiscovery` overschrijft `OPENID_DISCOVERY_RETRY_ATTEMPTS` en `OPENID_DISCOVERY_RETRY_DELAY_MS` wanneer deze zijn ingesteld.
+- Met Redis ingeschakeld worden lopende SAML (Security Assertion Markup Language)-aanmeldingen gedeeld over replica's in plaats van per proces begrensd.
+- `bootstrap` is van toepassing op gelijktijdige eerste lokale of LDAP-registraties. Ze verkrijgen een gedeelde databasehuurovereenkomst (lease), zodat slechts één account de beheerdersrol ontvangt.
+- `oauthStateTtlMs`, `openidDiscovery`, `samlPendingRequests`, en `bootstrap` worden alleen gelezen uit `librechat.yaml`; configuratieoverschrijvingen kunnen deze niet wijzigen.
+- Zie [socialLogins](/docs/configuration/librechat_yaml/object_structure/registration#sociallogins), [allowedDomains](/docs/configuration/librechat_yaml/object_structure/registration#alloweddomains), en [Registration Object Structure](/docs/configuration/librechat_yaml/object_structure/registration) (inclusief `entraGroupIds`).
 
-- [socialLogins](/docs/configuration/librechat_yaml/object_structure/registration#sociallogins),
-- [alloweddomains](/docs/configuration/librechat_yaml/object_structure/registration#alloweddomains),
-- [Structuur van het registratie-object](/docs/configuration/librechat_yaml/object_structure/registration)
+## nameChange
+
+Bepaalt of gebruikers hun weergavenaam kunnen bewerken in **Instellingen > Account**. Standaard ingeschakeld (`true`) voor alle inlogproviders.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'nameChange',
+      'Object',
+      'Bepaalt of gebruikers hun weergavenaam kunnen wijzigen via Instellingen > Account. Standaard: ingeschakeld (true).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Hiermee kunnen gebruikers hun weergavenaam bewerken met elke inlogprovider. Stel in op false om bewerken uit te schakelen. Standaard: true.',
+      'true',
+    ],
+  ]}
+/>
+
+Een opgeslagen weergavenaam blijft behouden bij latere aanmeldingen en blijft staan, zelfs als bewerken later wordt uitgeschakeld. Niet-bewerkte namen blijven synchroniseren vanuit OpenID, LDAP en SAML, terwijl bestaande namen van sociale providers behouden blijven.
+
+```yaml filename="nameChange"
+nameChange:
+  enabled: false
+```
+
+## emailChange
+
+Bepaalt of gebruikers met een lokaal account hun geregistreerde e-mailadres kunnen wijzigen in **Instellingen > Account**, en hoe lang verificatielinks geldig blijven. Standaard ingeschakeld (`true`) wanneer e-mailbezorging is geconfigureerd.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'emailChange',
+      'Object',
+      'Bestuurt wijzigingen van e-mailadressen van lokale accounts en de geldigheidsduur van de verificatielink. Standaard: ingeschakeld (true), 900 seconden.',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Staat wijzigingen van e-mailadressen toe. Valt terug op ALLOW_EMAIL_CHANGE, daarna op true. Standaard: true.',
+      'true',
+    ],
+    [
+      'tokenTTLSeconds',
+      'Integer',
+      'Levensduur van een verificatielink in seconden (60 tot 86400). Standaard: 900.',
+      '900',
+    ],
+  ]}
+/>
+
+`emailChange.enabled` heeft voorrang op `ALLOW_EMAIL_CHANGE`. E-mailbezorging moet geconfigureerd zijn voordat de optie verschijnt. Zie [E-mailadreswijziging](/docs/configuration/authentication/email#email-address-change).
+
+```yaml filename="emailChange"
+emailChange:
+  enabled: true
+  tokenTTLSeconds: 900
+```
+
+## backgroundSignIn
+
+Hiermee kunnen OpenID-gebruikers een afzonderlijke aanmelding opslaan, zodat onbeheerde runs hun eigen toegangstoken kunnen verzenden. Standaard uitgeschakeld (`enabled: false`) en alleen gelezen uit het basisbestand `librechat.yaml`.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'backgroundSignIn',
+      'Object',
+      'Laat OpenID-gebruikers een aparte aanmelding opslaan voor runs die handelen terwijl zij afwezig zijn. Standaard: niet ingesteld (enabled: false).',
+      '',
+    ],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Schakelt opgeslagen achtergrondaanmeldingen in. Vermelde uitvoeringen worden geweigerd voor OpenID-gebruikers die er geen hebben, tenzij require whenNeeded is. Standaard: false.',
+      'false',
+    ],
+    [
+      'maxAgeDays',
+      'Integer',
+      'Dagen waarna de gebruiker opnieuw moet inloggen, ongeacht het gebruik (1 tot 365). Standaard: 30.',
+      '30',
+    ],
+    [
+      'idleDays',
+      'Integer',
+      'Dagen zonder activiteit voordat de gebruiker opnieuw moet inloggen (1 tot 365). Standaard: 14.',
+      '14',
+    ],
+    [
+      'runs',
+      'Array',
+      'Uitvoeringstypen die gebruikmaken van een opgeslagen aanmelding: channels, automations en apiKeys. Standaard: channels en automations.',
+      '["channels", "automations"]',
+    ],
+    [
+      'require',
+      'String',
+      'always weigert deze runs zonder opgeslagen aanmelding. whenNeeded weigert er alleen een wanneer een MCP-server of een header daarin het gebruikerstoken nodig heeft. Standaard: always.',
+      'always',
+    ],
+    [
+      'requireEmailMatch',
+      'Boolean',
+      'Vereist dat het bij het chatplatform bevestigde e-mailadres van de afzender overeenkomt met het e-mailadres van het gekoppelde account voordat de opgeslagen aanmelding wordt gebruikt. Standaard: false.',
+      'false',
+    ],
+  ]}
+/>
+
+- Stel `require: whenNeeded` pas in zodra elke server een versie draait die dit begrijpt. Een oudere server negeert het, weigert deze runs en schakelt schema's uit waarvan de eigenaar niet is ingelogd.
+- Houd `idleDays` langer dan de tijd tussen runs; een maandelijks schema vereist meer dan `31`.
+- Het toevoegen van `apiKeys` aan `runs` stopt elke Agents API-sleutel van een OpenID-gebruiker die geen achtergrondaanmelding heeft opgeslagen.
+- Met `requireEmailMatch: true` vereist Slack de bot-scopes `users:read` en `users:read.email`. Discord stuurt geen e-mailadres, dus Discord-runs bevatten nooit de opgeslagen aanmelding zolang deze optie is ingeschakeld.
+- Beperk wie kanalen kan aanmaken. Werk de kanaalgateway bij voordat je `backgroundSignIn` inschakelt. Zie [Achtergrondaanmelding](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in).
+
+```yaml filename="backgroundSignIn"
+backgroundSignIn:
+  enabled: true
+  maxAgeDays: 30
+  idleDays: 14
+  runs: ["channels", "automations"]
+```
+
+## twoFactor
+
+Stelt in hoe lang de tijdelijke inloggegevens voor tweefactorauthenticatie (2FA) geldig zijn, in seconden, en of aanmeldingen via een externe provider om de code vragen. Is altijd actief met de standaardwaarden wanneer weggelaten, en wordt uitsluitend gelezen uit het basisbestand `librechat.yaml`.
+
+<OptionTable
+  options={[
+    ['setupTtlSeconds', 'Integer', 'Levensduur van een tweefactorauthenticatie-installatiecredential in seconden. Positief geheel getal. Standaard: 600.', '600'],
+    ['acknowledgementTtlSeconds', 'Integer', 'Levensduur van een bevestigingsreferentie in seconden. Positief geheel getal. Standaard: 300.', '300'],
+    ['finalizationTtlSeconds', 'Integer', 'Levensduur van een finalisatiecredential in seconden. Positief geheel getal. Standaard: 300.', '300'],
+    ['loginChallengeTtlSeconds', 'Integer', 'Levensduur van een inloguitdagingsreferentie in seconden. Positief geheel getal. Standaard: 300.', '300'],
+    ['externalSignIn', 'Boolean', 'In releases na v0.9.0. Accounts met 2FA voeren na het inloggen via Google, OpenID, SAML of een andere externe provider hun code in. false laat de tweede stap over aan de provider. Standaard: true.', 'true'],
+  ]}
+/>
+
+```yaml filename="twoFactor"
+twoFactor:
+  setupTtlSeconds: 600
+  acknowledgementTtlSeconds: 300
+  finalizationTtlSeconds: 300
+  loginChallengeTtlSeconds: 300
+  externalSignIn: true
+```
+
+## audit
+
+Bepaalt of gecontroleerde wijzigingen mislukken wanneer het auditrecord niet kan worden geschreven, en of beslissingen over goedkeuring van toolaanroepen worden vastgelegd. Wordt alleen gelezen uit het basisbestand `librechat.yaml`; `toolDecisions` staat standaard uit (`false`).
+
+<OptionTable
+  options={[
+    [
+      'failClosed',
+      'Boolean',
+      'Overschrijft AUDIT_LOG_FAIL_CLOSED voor geauditeerde routes. Weglaten om de standaardwaarde van elke route te behouden. Standaard: niet ingesteld.',
+      '',
+    ],
+    [
+      'toolDecisions',
+      'Boolean',
+      'Legt vast wie een tool-aanroep die op goedkeuring wacht heeft goedgekeurd, afgewezen, bewerkt of beantwoord. Standaard: false.',
+      'false',
+    ],
+  ]}
+/>
+
+- Toolbeslissingsvermeldingen registreren de persoon, de toolnaam en de ID's. Ze slaan nooit argumenten, resultaten of geschreven tekst op.
+- Als een beslissing over een tool niet kan worden vastgelegd, blijft de beslissing gelden en wordt de fout gelogd. Met `failClosed: true` ingesteld, wordt de beslissing hier geweigerd en blijft de goedkeuring open.
+- Zie [`AUDIT_LOG_FAIL_CLOSED`](/docs/configuration/dotenv) voor welke routes standaard fail closed gaan.
+
+```yaml filename="audit"
+audit:
+  failClosed: true
+  toolDecisions: true
+```
+
+## roleCache
+
+Cachet MongoDB-rolldocumenten regionaal met optionele invalidatie via change streams. Standaard uitgeschakeld (`enabled: false`) en alleen bij het opstarten gelezen uit het basisbestand `librechat.yaml`.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Schakelt regionale rolcaching in. Standaard: false.', 'false'],
+    [
+      'changeStreamsEnabled',
+      'Boolean',
+      'Bewaakt de rollen-collectie met change streams om gecachete items ongeldig te maken. Standaard: true.',
+      'true',
+    ],
+    ['ttlMs', 'Integer', 'Milliseconden dat een gecachte invoer leeft (1000 tot 300000). Standaard: 60000.', '60000'],
+    ['retryDelayMs', 'Integer', 'Milliseconden voordat een mislukte change-stream-watcher opnieuw verbinding maakt (100 tot 60000). Standaard: 1000.', '1000'],
+    ['maxAwaitTimeMs', 'Integer', 'Langste aantal milliseconden dat één change-stream-lezing wacht op een gebeurtenis (100 tot 5000). Standaard: 1000.', '1000'],
+  ]}
+/>
+
+- Schakel change streams in op de `roles`-collectie voordat je watchers start. Koude rolleesacties en watchers gebruiken de primaire database, en items verlopen ook als gebeurtenissen gemist worden.
+- Stel `changeStreamsEnabled: false` in om alleen tijdgebonden caching te behouden tijdens een gefaseerde uitrol of een bronstoring.
+- **Inschakelen over replicas heen:** Upgrade eerst elke replica en herstart daarna alle replicas tegelijk met dezelfde instelling. Gemengde instellingen gebruiken verschillende cachesleutels.
+- **Opnieuw uitschakelen:** Stop alle replicas, leeg de `ROLES`-namespace in elke onderliggende Redis-store en herstart vervolgens met `roleCache.enabled: false`.
+
+```yaml filename="roleCache"
+roleCache:
+  enabled: true
+  changeStreamsEnabled: true
+  ttlMs: 60000
+  retryDelayMs: 1000
+  maxAwaitTimeMs: 1000
+```
+
+## agentPlugins
+
+Vanaf v0.9.0 configureert dit de symlinklimieten en de regels voor mislukte bewakingen voor [Agent Plugins](/docs/configuration/agent_plugins) die zijn geïnstalleerd in `DEPLOYMENT_PLUGINS_DIR`. Actief met standaardwaarden wanneer plugins worden geladen, en wordt uitsluitend bij het opstarten gelezen uit het basisbestand `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxLinkedFiles',
+      'Integer',
+      'Maximum aantal bestanden en mappen dat de Skills van één plugin via symlinks binnen het pakket mogen lezen (0 tot 1000000). Standaard: 10000.',
+      '10000',
+    ],
+    [
+      'onGuardFailure',
+      'String',
+      'Actie wanneer een PreToolUse- of UserPromptSubmit-guard van een plugin crasht, geen bruikbaar antwoord geeft of een time-out krijgt: ask, deny of allow. Standaard: ask.',
+      'ask',
+    ],
+    [
+      'requireGuards',
+      'Boolean',
+      'Wanneer ingesteld op true, weigert het opstarten als een aangegeven plugin-guard niet zal worden uitgevoerd, en weigert het Agent Host-runs zolang plugins, hooks, onGuardFailure of hookTimeoutMs verschillen tussen processen. Standaard: false.',
+      'false',
+    ],
+    [
+      'hookTimeoutMs',
+      'Integer',
+      'Maximale uitvoeringstijd in milliseconden voor één hook uit een draagbaar Agent Plugins 1.1.0 hooks.json-bestand (100 tot 600000). Standaard: 60000.',
+      '60000',
+    ],
+  ]}
+/>
+
+- **Symlinks:** Elke symlink die `maxLinkedFiles` overschrijdt, wordt overgeslagen met een waarschuwing. Onbekende sleutels onder `agentPlugins` leiden tot een validatiefout.
+- **Guard-fout (`onGuardFailure`):** `ask` vraagt de gebruiker om bevestiging voordat een tool wordt uitgevoerd, of biedt **Opnieuw proberen** en **Toch verzenden** (of **Toch opslaan** bij opgeslagen bewerkingen) voor een bericht. Waar niemand om bevestiging kan worden gevraagd (geen tool-goedkeuring, of API-, Slack-, schema-, gebeurtenis- en A2A-runs), wordt de aanroep of het bericht geweigerd.
+- **Plugin-eisen en shell-fouten:** Een plugin-handler kan een strengere regel eisen met `"onFailure": "ask"` of `"deny"`, nooit een minder strenge. Een guard waarvan de shell niet kan starten wordt onder elke instelling geweigerd.
+- **Vereiste guards (`requireGuards`):** Wanneer `true`, start LibreChat niet als een guard die een plugin declareert niet zal draaien (bijvoorbeeld wanneer `DEPLOYMENT_PLUGIN_HOOKS` uitstaat, een hooks-bestand een fout bevat, of een matcher een tool noemt die LibreChat niet heeft).
+
+  De foutmelding bij het opstarten noemt elk betrokken bestand en hoeveel van de bijbehorende guards ontbreken, en eerdere logregels geven de redenen.
+- **Aparte Agent Host (`requireGuards`):** Bij elke run-overdracht vergelijkt de [Agent Host](/docs/configuration/agent_host) zijn plugins, hooks, `agentPlugins.onGuardFailure` en `agentPlugins.hookTimeoutMs` met het webproces (de programma's achter de hooks worden niet vergeleken).
+
+  Wanneer `requireGuards` `false` is, wordt een verschil alleen gelogd (maximaal één keer per tien minuten per setup). Wanneer `requireGuards` in beide processen `true` is, starten niet-overeenkomende runs niet: directe API-aanroepen ontvangen HTTP `503`, chatberichten proberen het kort opnieuw, en geplande, event-, wachtrij- en achtergrondruns proberen het opnieuw binnen `startWithinMinutes`.
+- **Draagbare hooks (`hookTimeoutMs`):** LibreChat voert het root-bestand `hooks.json` uit van Agent Plugins-pakketten `1.1.0` wanneer `DEPLOYMENT_PLUGIN_HOOKS=true` (standaard uitgeschakeld), beperkt tot `hookTimeoutMs` (standaard 60 seconden) per hook en acht `Stop`-rondes per uitvoering. Controleer geïnstalleerde `1.1.0`-pakketten voordat u bijwerkt met hooks ingeschakeld.
+- Zie [Command Hooks](/docs/configuration/agent_plugins#command-hooks) voor overdraagbare `hooks.json`-gebeurtenissen, `UserPromptSubmit`-controles, wat als een guard-antwoord telt, en upgradedetails.
+
+```yaml filename="agentPlugins"
+agentPlugins:
+  maxLinkedFiles: 10000
+  onGuardFailure: ask
+  requireGuards: false
+  hookTimeoutMs: 60000
+```
+
+## passkeys
+
+Begrenst hoeveel WebAuthn-passkeys (browsergebaseerde wachtwoordloze sleutels) elk gebruikersaccount mag registreren. Optioneel; aanmelden met een passkey wordt zelf ingeschakeld met `ALLOW_PASSKEY_LOGIN` in `.env`.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    ['passkeys', 'Object', 'WebAuthn passkey-inschrijvingslimieten. Standaard: 20 per gebruiker.', ''],
+  ]}
+/>
+
+**Subkeys:**
+
+<OptionTable
+  options={[
+    [
+      'perUserMax',
+      'Integer',
+      'Maximaal aantal passkeys dat elk account mag registreren (1 tot 100). Valt terug op MAX_PASSKEYS_PER_USER, en vervolgens op 20. Standaard: 20.',
+      '20',
+    ],
+  ]}
+/>
+
+Zie [Passkeys](/docs/configuration/authentication/passkeys).
+
+```yaml filename="passkeys"
+passkeys:
+  perUserMax: 20
+```
 
 ## memory
+
+Schakelt het geheugen per gebruiker voor gesprekken en het automatisch extraheren van geheugen in, en stelt de grenzen ervan vast. Uitgeschakeld wanneer weggelaten; het toevoegen van het `memory`-blok schakelt geheugen in, tenzij `disabled: true` is opgegeven.
 
 **Sleutel:**
 
@@ -745,7 +2289,7 @@ zie ook:
     [
       'memory',
       'Object',
-      'Configureert gespreksgeheugen en personalisatiefuncties voor de applicatie.',
+      'Configureert de functies voor gespreksgeheugen en personalisatie. Standaard: niet ingesteld (uit).',
       '',
     ],
   ]}
@@ -755,40 +2299,47 @@ zie ook:
 
 <OptionTable
   options={[
-    ['disabled', 'Boolean', 'Schakelt de geheugenfunctionaliteit uit wanneer ingesteld op true.', ''],
-    ['validKeys', 'Array of Strings', 'Specificeert welke sleutels geldig zijn voor geheugenopslag.', ''],
+    ['disabled', 'Boolean', 'Schakelt het geheugen uit wanneer ingesteld op true. Standaard: niet ingesteld (actief wanneer het geheugenblok bestaat).', ''],
+    ['validKeys', 'Array of Strings', 'Toegestane lijst van geheugensleutels die kunnen worden opgeslagen. Standaard: niet ingesteld (elke sleutel is toegestaan).', ''],
     [
       'tokenLimit',
       'Number',
-      'Stelt het maximale aantal tokens in voor geheugenopslag en verwerking.',
+      'Maximale tokens voor geheugenopslag en -verwerking. Standaard: niet ingesteld.',
       '',
     ],
     [
       'charLimit',
       'Number',
-      'Stelt het maximale aantal tekens in voor geheugenopslag. Standaard: 10000.',
-      '',
+      'Maximaal aantal tekens voor geheugenopslag. Standaard: 10000.',
+      '10000',
     ],
     [
       'maxInputTokens',
-      'Number',
-      'Limiteert het aantal tokens van recente chats die naar de automatische geheugenagent worden verzonden vóór extractie. Standaard: 12000.',
-      '',
+      'Integer',
+      'Begrenst het aantal recente-chattokens dat vóór extractie naar de automatische geheugenagent wordt gestuurd. Positief geheel getal. Standaard: 12000.',
+      '12000',
     ],
-    ['personalize', 'Boolean', 'Schakelt personalisatiefuncties in of uit.', ''],
+    ['personalize', 'Boolean', 'Schakelt gebruikersaanpassingsopties in of uit. Standaard: true.', 'true'],
     [
       'messageWindowSize',
       'Number',
-      'Specificeert het aantal recente berichten dat moet worden opgenomen in de geheugencontext.',
+      'Aantal recente berichten dat in de geheugencontext wordt opgenomen. Standaard: 5.',
+      '5',
+    ],
+    [
+      'agent',
+      'Object | Union',
+      'Optionele configuratie van de automatische geheugenagent. Stel agent.enabled in op true om deze uit te voeren. Standaard: niet ingesteld.',
       '',
     ],
-    ['agent', 'Object | Union', 'Configureert de agent die verantwoordelijk is voor geheugenverwerking.', ''],
   ]}
 />
 
-zie: [Memory Object Structure](/docs/configuration/librechat_yaml/object_structure/memory)
+Zie [Geheugenobjectstructuur](/docs/configuration/librechat_yaml/object_structure/memory).
 
 ## summarization
+
+Automatische samenvatting en handmatige compactie zijn standaard ingeschakeld. Stel `enabled: false` in om beide uit te schakelen. Vervolgens kun je positiegebaseerde contextsnoei afzonderlijk inschakelen. Dit blok vervangt de oudere velden `summarize` en `summaryModel` per endpoint.
 
 **Sleutel:**
 
@@ -797,7 +2348,7 @@ zie: [Memory Object Structure](/docs/configuration/librechat_yaml/object_structu
     [
       'summarization',
       'Object',
-      'Configureert het samenvatten van gesprekken en het snoeien van context. Vervangt de `summarize` en `summaryModel` velden per endpoint.',
+      'Bestuurt gespreksamenvattingen (standaard ingeschakeld) en op positie gebaseerd contextbeheer (standaard uitgeschakeld).',
       '',
     ],
   ]}
@@ -807,52 +2358,61 @@ zie: [Memory Object Structure](/docs/configuration/librechat_yaml/object_structu
 
 <OptionTable
   options={[
+    ['enabled', 'Boolean', 'Schakelt samenvatting en handmatige contextcompactie in of uit. Standaard: true.', 'true'],
     [
       'provider',
       'String',
-      "LLM-provider voor samenvattingsaanroepen. Standaard ingesteld op de eigen provider van de agent.",
+      'LLM-provider voor samenvattingsaanroepen. Standaard: de eigen provider van de agent.',
       '',
     ],
-    ['model', 'String', "Model voor samenvattingsaanroepen. Standaard ingesteld op het eigen model van de agent.", ''],
-    ['parameters', 'Object', 'Aanvullende LLM-parameters voor samenvattingsverzoeken.', ''],
-    ['prompt', 'String', 'Aangepaste prompt voor initiële samenvatting.', ''],
-    ['updatePrompt', 'String', 'Aangepaste prompt voor her-compactering wanneer er al een samenvatting bestaat.', ''],
+    ['model', 'String', 'Model voor samenvattingsaanroepen. Standaard: het eigen model van de agent.', ''],
+    ['parameters', 'Object', 'Aanvullende LLM-parameters voor samenvattingsverzoeken. Standaard: niet ingesteld.', ''],
+    ['prompt', 'String', 'Aangepaste prompt voor de eerste samenvatting. Standaard: ingebouwde prompt.', ''],
+    ['updatePrompt', 'String', 'Aangepaste prompt voor hercompactie wanneer een eerdere samenvatting bestaat. Standaard: ingebouwde prompt.', ''],
     [
       'trigger',
       'Object',
-      'Definieert wanneer samenvatting wordt geactiveerd (op basis van tokenverhouding, resterende tokens of berichtaantal).',
+      'Optionele controle na het snoeien verwijdert berichten uit het verzoek. Gebruik token_ratio, remaining_tokens of messages_to_refine.',
       '',
     ],
     [
       'maxSummaryTokens',
       'Number',
-      'Maximaal aantal output-tokens voor de respons van het samenvattingsmodel.',
+      'Maximale uitvoertokens voor de antwoordreactie van het samenvattingsmodel. Positief getal. Standaard: niet ingesteld.',
       '',
     ],
     [
       'reserveRatio',
       'Number',
-      'Fractie van het tokenbudget gereserveerd als reserve (0–1). Standaard: 0.05.',
-      '',
+      'Fractie van het invoerbudget dat tijdens het snoeien wordt gereserveerd. Standaard: 0.05. Zowel 0 als 1 reserveren niets.',
+      '0.05',
     ],
     [
       'contextPruning',
       'Object',
-      'Configureert op positie gebaseerde degradatie van toolresultaten voor oudere berichten.',
+      'Kapt of wist oudere toolresultaten op positie wanneer samenvatting is uitgeschakeld. Standaard: niet ingesteld.',
+      '',
+    ],
+    [
+      'retainRecent',
+      'Object',
+      'Behoudt recente volledige beurten en/of tokens buiten de gegenereerde samenvatting. Standaard: niet ingesteld.',
       '',
     ],
   ]}
 />
 
-zie: [Summarization Object Structure](/docs/configuration/librechat_yaml/object_structure/summarization)
+Zie [Samenvattingsobjectstructuur](/docs/configuration/librechat_yaml/object_structure/summarization) voor alle opties, inclusief `compaction`.
 
 ## actions
+
+Bepaalt uitgaande domeinen, uitzonderingen voor privéadressen en maximale responsgroottes voor Agent OpenAPI-acties. Optioneel; standaard zijn alle publieke domeinen toegestaan en worden privéadressen geblokkeerd.
 
 **Sleutel:**
 
 <OptionTable
   options={[
-    ['actions', 'Object', 'Configureert actie-gerelateerde instellingen, gebruikt door Agents en Assistants', ''],
+    ['actions', 'Object', 'Uitgaande domein-, privéadres- en responsgrootteregels voor Agent-acties. Standaard: ingebouwde limieten hieronder.', ''],
   ]}
 />
 
@@ -863,25 +2423,29 @@ zie: [Summarization Object Structure](/docs/configuration/librechat_yaml/object_
     [
       'allowedDomains',
       'Array of Strings',
-      'Strikte whitelist van domeinen voor acties. Indien ingesteld, zijn alleen de vermelde domeinen bereikbaar.',
+      'Domeinallowlist voor acties. Wanneer ingesteld, moet elke bestemming overeenkomen met een vermeld domein. Standaard: niet ingesteld (alle publieke domeinen).',
       '',
     ],
     [
       'allowedAddresses',
       'Array of Strings',
-      'SSRF-vrijstellingslijst (alleen voor privé-IP-bereik). Staat specifieke privé host:poort-services toe zonder publieke bestemmingen te beperken wanneer `allowedDomains` niet is geconfigureerd.',
+      'Privé host:poort SSRF-uitzonderingslijst. De enige manier om een privédienst toe te staan, met of zonder allowedDomains. Alleen YAML. Standaard: niet ingesteld.',
       '',
+    ],
+    [
+      'maxResponseBytes',
+      'Integer',
+      'Grootste gedecodeerde actierespons die wordt geaccepteerd, in bytes (maximum 67108864, of 64 MiB). Standaard: 8388608 (8 MiB).',
+      '8388608',
     ],
   ]}
 />
 
-zie ook:
-
-- [allowedDomains](/docs/configuration/librechat_yaml/object_structure/actions#alloweddomains),
-- [allowedAddresses](/docs/configuration/librechat_yaml/object_structure/actions#allowedaddresses),
-- [Structuur van het Actions-object](/docs/configuration/librechat_yaml/object_structure/actions)
+`allowedAddresses` wordt alleen gelezen uit `librechat.yaml`. Zie [allowedDomains](/docs/configuration/librechat_yaml/object_structure/actions#alloweddomains), [allowedAddresses](/docs/configuration/librechat_yaml/object_structure/actions#allowedaddresses), en [Actions Object Structure](/docs/configuration/librechat_yaml/object_structure/actions).
 
 ## interface
+
+Bepaalt welke UI-functies, bedieningselementen en standaard rolrechten zichtbaar zijn in LibreChat. Optioneel; weggelaten subsleutels behouden de ingebouwde standaardwaarden hieronder.
 
 **Sleutel:**
 
@@ -890,7 +2454,7 @@ zie ook:
     [
       'interface',
       'Object',
-      'Configureert gebruikersinterface-elementen binnen de applicatie, waardoor aanpassing van de zichtbaarheid en het gedrag van verschillende componenten mogelijk is.',
+      'Past zichtbaarheid, standaardinstellingen en vooraf ingestelde rolrechten voor UI-functies aan. Standaard: ingebouwde standaardwaarden hieronder.',
       '',
     ],
   ]}
@@ -903,89 +2467,128 @@ zie ook:
     [
       'privacyPolicy',
       'Object',
-      'Bevat instellingen met betrekking tot de verstrekte link naar het privacybeleid.',
+      'Instellingen voor de link naar het privacybeleid. Standaard: niet ingesteld.',
       '',
     ],
     [
       'termsOfService',
       'Object',
-      'Bevat instellingen met betrekking tot de verstrekte link naar de servicevoorwaarden.',
+      'Instellingen voor de link naar de servicevoorwaarden en de acceptatie via modaal venster. Standaard: niet ingesteld.',
       '',
     ],
-    ['modelSelect', 'Boolean', 'Bepaalt of de functie voor modelselectie beschikbaar is.', ''],
+    [
+      'modelSelect',
+      'Boolean',
+      'Toont of verbergt de modelkiezer. Standaard: true (false wanneer modelSpecs.list is ingesteld zonder addedEndpoints).',
+      'true',
+    ],
     [
       'parameters',
       'Boolean',
-      'Schakelt de zichtbaarheid van parameterconfiguratie-opties in, ook wel bekend als gespreksinstellingen.',
-      '',
+      'Toont of verbergt de instellingen voor gespreksparameters. Standaard: true (false wanneer modelSpecs.list is ingesteld).',
+      'true',
     ],
-    ['presets', 'Boolean', 'Schakelt het menu met voorinstellingen in of uit', ''],
+    [
+      'presets',
+      'Boolean',
+      'Hiermee schakel je het presets-menu in of uit. Standaard: true (false wanneer modelSpecs.list is ingesteld).',
+      'true',
+    ],
     [
       'prompts',
       'Boolean or Object',
-      'Schakelt alle prompt-gerelateerde functies in of uit voor alle gebruikers',
+      'Maakt promptfuncties mogelijk of kent rolrechten voor prompts toe. Standaard: USER gebruiken en aanmaken true, delen false; ADMIN alles true.',
       '',
     ],
     [
       'bookmarks',
       'Boolean',
-      'Schakelt alle functies met betrekking tot bladwijzers in of uit voor alle gebruikers',
-      '',
+      'Schakelt bladwijzerfuncties voor alle gebruikers in of uit. Standaard: true.',
+      'true',
     ],
-    ['memories', 'Boolean', 'Schakelt de memories-functie in of uit voor alle gebruikers', ''],
+    [
+      'memories',
+      'Boolean',
+      'Schakelt de geheugenweergave voor alle gebruikers in of uit. Standaard: true (false wanneer memory.disabled true is).',
+      'true',
+    ],
     [
       'multiConvo',
       'Boolean',
-      'Schakelt alle "multi convo", oftewel multiple response streaming, gerelateerde functies in of uit voor alle gebruikers',
+      'Schakelt het weergeven van meerdere antwoorden naast elkaar via streaming in of uit. Standaard: true.',
+      'true',
+    ],
+    [
+      'agents',
+      'Boolean or Object',
+      'Schakelt agentfuncties in of initialiseert agentrolrechten. Standaard: USER gebruiken en aanmaken true, delen false; ADMIN alles true.',
       '',
     ],
-    ['agents', 'Boolean or Object', 'Schakelt alle agents-functies in of uit voor alle gebruikers', ''],
-    ['temporaryChat', 'Boolean', 'Schakelt de tijdelijke chatfunctie in of uit', ''],
+    ['temporaryChat', 'Boolean', 'Schakelt tijdelijke chats in of uit. Standaard: true.', 'true'],
     [
       'temporaryChatRetention',
       'Number',
-      'Configureert de bewaartermijn voor tijdelijke chats in uren. Min: 1, Max: 8760. Standaard: 720 (30 dagen).',
-      '',
+      'Retentieperiode voor tijdelijke chats in uren (1 tot 8760). Standaard: 720 (30 dagen).',
+      '720',
     ],
     [
       'autoSubmitFromUrl',
       'Boolean',
-      'Bepaalt of `/c/new?prompt=…&submit=true` automatisch wordt verzonden naar het model. Wanneer `false`, wordt de prompt vooraf ingevuld maar niet verzonden.',
-      '',
+      'Bepaalt of /c/new?prompt=...&submit=true automatisch wordt verzonden. Wanneer deze optie op false staat, wordt de prompt alleen vooraf ingevuld. Standaardwaarde: false.',
+      'false',
     ],
     [
       'mcpServers',
       'Object',
-      'Bevat instellingen met betrekking tot MCP-serverselectie en toegangscontrole.',
+      'MCP-serverselectie in de UI, vernieuwingsintervallen en vooraf ingestelde rolrechten. Standaard: USER use true, create en sharing false; ADMIN alles true.',
       '',
     ],
-    ['customWelcome', 'String', 'Aangepast welkomstbericht dat wordt weergegeven in de chatinterface.', ''],
+    [
+      'customWelcome',
+      'String or Object',
+      'Aangepast welkomstbericht in de chat, als één tekst of per taal. Standaard: niet ingesteld.',
+      '',
+    ],
     [
       'runCode',
       'Boolean',
-      'Schakelt de "Run Code"-knop voor Markdown-codeblokken in of uit',
-      '',
+      'Schakelt de knop Code uitvoeren voor Markdown-codeblokken in of uit. Standaard: true.',
+      'true',
     ],
-    ['webSearch', 'Boolean', 'Schakelt de zoekknop op het web in of uit in de chatinterface', ''],
+    ['webSearch', 'Boolean', 'Schakelt Webzoeken in het composer-paneel in of uit. Standaard: true.', 'true'],
     [
       'fileSearch',
       'Boolean',
-      'Schakelt de knop voor bestandszoekopdrachten in of uit in de chatinterface',
-      '',
+      'Schakelt Bestandszoeken in het opstelpaneel in of uit. Standaard: true.',
+      'true',
     ],
-    ['fileCitations', 'Boolean', 'Schakelt wereldwijd bestandscitaties in of uit voor alle gebruikers', ''],
+    ['fileCitations', 'Boolean', 'Schakelt bestandsverwijzingen wereldwijd in of uit. Standaard: true.', 'true'],
+    [
+      'feedback',
+      'Boolean',
+      'Toont of verbergt de feedbackknoppen duim omhoog en duim omlaag bij antwoorden. Standaard: true.',
+      'true',
+    ],
     [
       'peoplePicker',
       'Object',
-      'Configureert welke principal-types beschikbaar zijn als besturingselementen in de interface voor het kiezen van personen',
+      'Hoofdtypen die worden weergegeven in de personenkiezer. Standaard: USER gebruikers, groepen en rollen false; ADMIN alle true.',
       '',
     ],
-    ['marketplace', 'Object', 'Schakelt toegang tot de Agent Marketplace in of uit', ''],
+    [
+      'marketplace',
+      'Object',
+      'Seeds Marketplace-roltoestemmingen (gebruiken, publiceren) en wachttijden voor client-nieuwe pogingen. Standaard: USER gebruiken en publiceren false; ADMIN beide true.',
+      '',
+    ],
   ]}
 />
-zie: [Interface Object Structure](/docs/configuration/librechat_yaml/object_structure/interface)
+
+Zie [Interface Object Structure](/docs/configuration/librechat_yaml/object_structure/interface) voor de volledige lijst met subsleutels, inclusief `theme`, `logo`, `playground`, `projects`, `skills`, `artifacts`, `insights` en `usageStats`.
 
 ## modelSpecs
+
+Definieert samengestelde modelvoorinstellingen voor de modelselector. Uitgeschakeld wanneer weggelaten; het toevoegen van specs kan vrije modelselectie verbergen, tenzij `interface` deze inschakelt.
 
 **Sleutel:**
 
@@ -994,7 +2597,7 @@ zie: [Interface Object Structure](/docs/configuration/librechat_yaml/object_stru
     [
       'modelSpecs',
       'Object',
-      'Configureert Model Specs, wat gedetailleerde instellingen en aanpassingen van AI-modellen en hun gedrag binnen de applicatie mogelijk maakt.',
+      'Gecureerde modelspecificaties en presets voor de modelselector. Standaard: niet ingesteld (uit).',
       '',
     ],
   ]}
@@ -1007,32 +2610,34 @@ zie: [Interface Object Structure](/docs/configuration/librechat_yaml/object_stru
     [
       'enforce',
       'Boolean',
-      'Bepaalt of de Model Specs strikt voorrang moeten krijgen op andere configuratie-instellingen.',
-      '',
+      'Overschrijft andere endpoint- en interface-instellingen strikt met modelspecificaties. Standaard: false.',
+      'false',
     ],
     [
       'prioritize',
       'Boolean',
-      'Geeft aan of Model Specs voorrang moeten krijgen op de standaardconfiguratie wanneer beide van toepassing zijn.',
-      '',
+      'Geeft model specs voorrang boven de standaard endpointconfiguratie wanneer beide van toepassing zijn. Standaard: true.',
+      'true',
     ],
     [
       'list',
       'Array of Objects',
-      'Bevat een lijst met individuele Model Specs die verschillende configuraties en gedragingen specificeren.',
+      'Afzonderlijke modelspecificatie-items met presets, labels en toolopties. Standaard: lege array.',
       '',
     ],
   ]}
 />
 
-zie: [Model Specs Object Structure](/docs/configuration/librechat_yaml/object_structure/model_specs)
+Zie [Model Specs Object Structure](/docs/configuration/librechat_yaml/object_structure/model_specs) voor alle opties, inclusief `addedEndpoints`.
 
 ## endpoints
+
+Configureert ingebouwde AI-providers, aangepaste OpenAI-compatibele endpoints, gedeelde standaardinstellingen voor endpoints en uitzonderingen voor privé-adressen. Optioneel; ingebouwde providers worden ook geactiveerd via hun omgevingsvariabelen.
 
 **Sleutel:**
 
 <OptionTable
-  options={[['endpoints', 'Object', 'Definieert aangepaste API-endpoints voor de applicatie.', '']]}
+  options={[['endpoints', 'Object', 'Provider-specifieke, aangepaste en gedeelde AI-endpointinstellingen. Standaard: niet ingesteld.', '']]}
 />
 
 **Subkeys:**
@@ -1042,33 +2647,44 @@ zie: [Model Specs Object Structure](/docs/configuration/librechat_yaml/object_st
     [
       'custom',
       'Array of Objects',
-      'Elk object in de array vertegenwoordigt een unieke endpoint configuratie.',
+      'Aangepaste OpenAI-compatibele endpointconfiguraties. Standaard: niet ingesteld.',
       '',
     ],
-    ['azureOpenAI', 'Object', 'Azure OpenAI endpoint-specifieke configuratie', ''],
-    ['assistants', 'Object', 'Configuratie specifiek voor het Assistants endpoint.', ''],
-    ['azureAssistants', 'Object', 'Azure Assistants endpoint-specifieke configuratie.', ''],
-    ['agents', 'Object', 'Agents endpoint-specifieke configuratie.', ''],
+    ['openAI', 'Object', 'OpenAI endpoint-configuratie. Standaard: niet ingesteld.', ''],
+    ['google', 'Object', 'Google-endpointconfiguratie. Standaard: niet ingesteld.', ''],
+    ['anthropic', 'Object', 'Anthropic endpoint-configuratie. Standaard: niet ingesteld.', ''],
+    ['bedrock', 'Object', 'AWS Bedrock endpoint-configuratie. Standaard: niet ingesteld.', ''],
+    ['azureOpenAI', 'Object', 'Azure OpenAI endpoint-configuratie. Standaard: niet ingesteld.', ''],
+    ['assistants', 'Object', 'Teruggetrokken endpointsleutel. Verwijderd en genegeerd bij het laden van de configuratie. Standaard: niet ingesteld.', ''],
+    ['azureAssistants', 'Object', 'Teruggetrokken endpointsleutel. Verwijderd en genegeerd bij het laden van de configuratie. Standaard: niet ingesteld.', ''],
+    ['agents', 'Object', 'Agents-eindpunt configuratie. Standaard: niet ingesteld.', ''],
     [
       'all',
       'Object',
-      'Algemene endpoint-instellingen die van toepassing zijn op alle endpoints. Zie Shared Endpoint Settings.',
+      'Gedeelde standaardwaarden die op alle endpoints worden toegepast. Negeert baseURL. Standaard: niet ingesteld.',
       '',
     ],
     [
       'allowedAddresses',
       'Array of Strings',
-      'SSRF-vrijstellingslijst (alleen private IP-ruimte). Staat toe dat door de gebruiker opgegeven baseURLs verwijzen naar specifieke private host:port-services (bijv. self-hosted Ollama) zonder SSRF-beveiliging voor al het overige uit te schakelen.',
+      'Privéhost:poortservices die door door gebruikers opgegeven en via het Admin Panel ingestelde endpointadressen mogen gebruiken. Alleen YAML. Standaard: niet ingesteld.',
       '',
     ],
   ]}
 />
 
-> **Let op:** Endpoints ondersteunen [Shared Endpoint Settings](/docs/configuration/librechat_yaml/object_structure/shared_endpoint_settings) zoals `streamRate`, `headers`, `titleModel`, `titleMethod`, `titlePrompt`, `titlePromptTemplate`, `titleEndpoint` en `maxToolResultChars`. Deze kunnen individueel per endpoint worden geconfigureerd of globaal met behulp van de `all` sleutel. `headers` worden samengevoegd, waarbij waarden op endpoint-niveau voorrang krijgen bij sleutelconflicten. De `all` sleutel accepteert geen `baseURL`.
-
-> **Let op:** `endpoints.allowedAddresses` is van toepassing op door de gebruiker opgegeven `baseURL`-waarden (wanneer een beheerder een aangepast endpoint configureert met `apiKey: 'user_provided'` en `baseURL: 'user_provided'`). Elke door de gebruiker opgegeven baseURL wordt op het moment van het verzoek gevalideerd tegen de SSRF-blokkering; de hier vermelde items zijn hiervan vrijgesteld. Zie [`mcpSettings.allowedAddresses`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#allowedaddresses) voor de semantiek van het veld — dezelfde regels zijn van toepassing (alleen privé IP-bereik, poort vereist, geen URL's/paden/CIDR/kale hosts/openbare IP-literals).
+- **Gedeelde instellingen (`all`):** Ondersteunt [Gedeelde eindpuntinstellingen](/docs/configuration/librechat_yaml/object_structure/shared_endpoint_settings), inclusief `streamRate`, `headers`, `titleModel`, `titleMethod`, `titlePrompt`, `titlePromptTemplate`, `titleEndpoint`, `maxToolResultChars`, `promptCacheKey`, `promptCacheScope` en `promptCacheRetention`.
+- **Prioriteit:** `headers` worden samengevoegd, waarbij waarden op endpointniveau voorrang krijgen bij sleutelconflicten. Prompt caching wordt veld voor veld bepaald, waarbij waarden op endpointniveau voorrang krijgen boven `all`. `all` negeert `baseURL`.
+- **Providerdocumentatie:** Zie [OpenAI](/docs/configuration/pre_configured_ai/openai), [Google](/docs/configuration/pre_configured_ai/google), [Anthropic](/docs/configuration/pre_configured_ai/anthropic) en [AWS Bedrock](/docs/configuration/librechat_yaml/object_structure/aws_bedrock).
+- **Pull requests (`endpoints.agents.pullRequests`):** Configureert de chip voor pull requests in het gesprek en de markering in de zijbalk. Zie [`pullRequests`](/docs/configuration/librechat_yaml/object_structure/agents#pullrequests).
+- **Google-proxy (`endpoints.google.baseURL`):** Stelt de [Google](/docs/configuration/pre_configured_ai/google)-proxy-URL in voor chats en agents en overschrijft `GOOGLE_REVERSE_PROXY`. Alleen het basisbestand `librechat.yaml`; overschrijvingen via de database en het Admin Panel kunnen deze niet wijzigen.
+- **Privé-adressen (`endpoints.allowedAddresses`):** Geldt voor `baseURL: 'user_provided'` en adressen in het Admin Panel (aangepaste endpoints, Azure OpenAI-groepen en `summarization.parameters`), zoals een zelf gehoste Ollama.
+- **Regels voor privé-adressen:** Die adressen moeten openbaar zijn, tenzij ze vermeld staan als `host:port` (voor Azure Private Link vermeld je `my-resource.openai.azure.com:443`). Elke `baseURL` in `librechat.yaml` werkt zonder vermelding. Leest alleen uit `librechat.yaml`; geldt niet voor codeomgevingen. Zie [`mcpSettings.allowedAddresses`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#allowedaddresses) voor de invoerformaten.
+- Zie ook [`endpoints.catalogModelsTtlMs`](#admin-catalog-model-cache).
 
 ## mcpSettings
+
+Stelt globale beveiligings- en gedragsregels in voor Model Context Protocol (MCP)-servers. Optioneel; standaard blokkeert LibreChat bestemmingen in privénetwerken en schakelt het binaire bestandsoverdrachten via MCP uit.
 
 **Sleutel:**
 
@@ -1077,7 +2693,7 @@ zie: [Model Specs Object Structure](/docs/configuration/librechat_yaml/object_st
     [
       'mcpSettings',
       'Object',
-      'Definieert globale instellingen voor Model Context Protocol (MCP) servers',
+      'Globale beveiligings-, detectie- en bestandsoverdrachtsinstellingen voor MCP-servers. Standaard: ingebouwde standaardwaarden hieronder.',
       '',
     ],
   ]}
@@ -1090,44 +2706,67 @@ zie: [Model Specs Object Structure](/docs/configuration/librechat_yaml/object_st
     [
       'allowedDomains',
       'Array of Strings',
-      'Strikte whitelist van domeinen voor MCP serververbindingen. Indien ingesteld, zijn alleen de vermelde items bereikbaar.',
+      'Domeinlijst voor verbindingen met MCP-servers. Vereist wanneer een server inloggegevens verstuurt naar een host per gebruiker of per verzoek. Standaard: niet ingesteld.',
       '',
     ],
     [
       'allowedAddresses',
       'Array of Strings',
-      'SSRF-vrijstellingslijst (alleen privé-IP-bereik). Staat specifieke privé host:poort-services toe zonder `allowedDomains` in de strikte whitelist-modus te zetten.',
+      'Privé host:poort SSRF-uitzonderingslijst. De enige manier om een privédienst toe te staan, met of zonder allowedDomains. Alleen YAML. Standaard: niet ingesteld.',
+      '',
+    ],
+    [
+      'catalogRecovery',
+      'Object',
+      'Begrenst passieve MCP-detectie, OAuth-herstel en autorisatie-afscheiding tussen replica\'s. Standaard: ingebouwde limieten.',
+      '',
+    ],
+    [
+      'fileTransfer',
+      'Object',
+      'Opt-in beleid voor het overdragen van ingesloten MCP-binaire bronnen (resource.blob) naar bestandsopslag en codeomgevingen. Standaard: uitgeschakeld.',
+      '',
+    ],
+    [
+      'questions',
+      'Object',
+      'Limieten bepalen hoeveel vragen een server met protocol: auto tijdens een toolaanroep mag stellen: maxRounds (standaard 5), en in releases na v0.9.0 maxOpenCalls (5), maxResultBytes (33554432) en maxWaitMs (600000).',
+      '',
+    ],
+    [
+      'programs',
+      'Object',
+      'In releases na v0.9.0: adres en tokenbestand van de service die MCP-servers met een commando (type: stdio) buiten de LibreChat-container draait. Alleen YAML. Standaard: niet ingesteld.',
       '',
     ],
   ]}
 />
 
-- **Opmerkingen**:
-  - Dit is een beveiligingsfunctie ter bescherming tegen misbruik van interne adressen via MCP servers
-  - Standaard beperkt LibreChat MCP-servers in het verbinden met interne, lokale of privénetwerkadressen.
-  - MCP-servers die lokale IP-adressen of domeinen gebruiken, kunnen ofwel worden toegevoegd aan de strikte `allowedDomains` whitelist (die dan de enige bereikbare set wordt), of — om publieke bestemmingen bereikbaar te houden — worden vrijgesteld als exacte host:port-services via `allowedAddresses`.
-  - Zoals bij alle yaml-configuratiewijzigingen, is een herstart van LibreChat vereist om deze van kracht te laten worden.
-  - Ondersteunt domeinen, wildcard-subdomeinen (`*.example.com`), Docker-domeinen en IP-adressen
+- **Standaard SSRF-bescherming:** Standaard blokkeert LibreChat MCP-servers die verbinding proberen te maken met interne, lokale of privénetwerkadressen (bescherming tegen server-side request forgery, of SSRF).
+- **Privébestemmingen:** Interne of lokale MCP-servers vereisen een exacte `host:port`-vermelding in `allowedAddresses` (alleen YAML). Wanneer `allowedDomains` ook is ingesteld, moeten privébestemmingen zowel aan een domeinregel als aan `allowedAddresses` voldoen; een domeinregel alleen staat nooit een privébestemming toe.
+- **Toegestane domeinpatronen:** `allowedDomains` accepteert domeinen, wildcard-subdomeinen (`*.example.com` of `https://*.example.com:8443`), Docker-hostnamen en IP-adressen.
+- Herstart LibreChat om YAML-wijzigingen van kracht te laten worden. Zie [MCP Settings Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_settings) voor `apps`, `questions`, `programs`, `oauthFailureRetentionMs`, en gedetailleerde regels.
 
 **Voorbeeld:**
 
 ```yaml filename="mcpSettings"
 mcpSettings:
-  # Strict whitelist mode:
+  # Optional domain allowlist:
   # allowedDomains:
   #   - "example.com"           # Specific domain
-  #   - "*.example.com"         # All subdomains
-  #   - "http://mcp-server:3000" # Internal service, explicitly whitelisted
+  #   - "*.example.com"         # Domain and all subdomains
+  #   - "https://*.example.com" # The same, over HTTPS only
+  #   - "http://mcp-server:3000" # Internal service: also needs an allowedAddresses entry
 
-  # Default SSRF mode with private service exemptions:
+  # Private services MCP servers may reach:
   allowedAddresses:
     - 'host.docker.internal:8080' # Permit one private host on one port
     - '10.0.0.5:8000' # Permit one private IP on one port
 ```
 
-zie: [MCP Settings Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_settings)
-
 ## mcpServers
+
+Definieert Model Context Protocol (MCP)-toolservers die beschikbaar zijn voor chats en agents. Uitgeschakeld wanneer weggelaten; servers die in `librechat.yaml` zijn gedefinieerd, worden bij het opstarten geïnitialiseerd en vereisen een herstart na wijzigingen.
 
 **Sleutel:**
 
@@ -1136,7 +2775,7 @@ zie: [MCP Settings Object Structure](/docs/configuration/librechat_yaml/object_s
     [
       'mcpServers',
       'Object',
-      'Definieert de configuratie voor Model Context Protocol (MCP) servers, waardoor dynamische integratie van MCP servers binnen de applicatie mogelijk is.',
+      'Kaart van geconfigureerde MCP-toolservers, gesleuteld op unieke servernaam. Standaard: niet ingesteld (geen).',
       '',
     ],
   ]}
@@ -1149,31 +2788,15 @@ zie: [MCP Settings Object Structure](/docs/configuration/librechat_yaml/object_s
     [
       '<serverName>',
       'Object',
-      'Elke sleutel onder `mcpServers` vertegenwoordigt een individuele MCP serverconfiguratie, geïdentificeerd door een unieke naam.',
+      'Individuele MCP-serverconfiguratie gekoppeld aan een unieke servernaam. Standaard: niet ingesteld.',
       '',
     ],
   ]}
 />
 
-- **Opmerkingen**:
-  - Initialisatie vindt plaats bij het opstarten en de app moet opnieuw worden opgestart om wijzigingen door te voeren.
-  - De `<serverName>` is een unieke identificatie voor elke MCP serverconfiguratie.
-  - Elke MCP server kan worden geconfigureerd met behulp van een van de vier verbindingstypen:
-    - `stdio`
-    - `websocket`
-    - `sse`
-    - `streamable-http`
-  - Het `type` veld specificeert het verbindingstype naar de MCP server.
-  - Als `type` wordt weggelaten, wordt de standaardwaarde bepaald op basis van de aanwezigheid en het formaat van `url` of `command`:
-    - Als `url` is opgegeven en begint met `http` of `https`, dan is de standaardwaarde voor `type` `sse`.
-    - Als `url` is opgegeven en begint met `ws` of `wss`, dan is de standaardwaarde voor `type` `websocket`.
-    - Als `command` is opgegeven, is de standaardwaarde voor `type` `stdio`.
-  - Aanvullende configuratieopties zijn onder andere:
-    - `timeout`: Time-out in milliseconden voor MCP server-verzoeken. Bepaalt hoe lang er gewacht moet worden op een antwoord voor tool-verzoeken.
-    - `initTimeout`: Timeout in milliseconden voor MCP server-initialisatie. Bepaalt hoe lang er gewacht moet worden tot de server is geïnitialiseerd.
-    - `serverInstructions`: Bepaalt of serverinstructies worden opgenomen in de context van de agent. Kan `true` (gebruik door de server verstrekte), `false` (uitgeschakeld) of een aangepaste string (overschrijft door de server verstrekte) zijn.
-    - `customUserVars`: (Optioneel) Definieert aangepaste variabelen (bijv. API-sleutels, URL's) die individuele gebruikers kunnen instellen voor een MCP-server. Deze waarden per gebruiker, die via de UI worden verstrekt, kunnen vervolgens worden verwezen in de `headers` of `env` configuraties van de server met behulp van de `{{VARIABLE_NAME}}` syntaxis. Dit maakt authenticatie of aanpassing per gebruiker voor MCP-tools mogelijk.
-  - zie: [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_servers)
+- Ondersteunt vier transporten: `stdio` (alleen YAML), `websocket`, `sse` en `streamable-http` (alias `http`).
+- Als `type` wordt weggelaten, gebruiken `http`/`https`-URL's standaard `sse`, gebruiken `ws`/`wss`-URL's standaard `websocket`, en gebruikt `command` standaard `stdio`.
+- Veelvoorkomende opties zijn `timeout`, `initTimeout`, `serverInstructions` en `customUserVars`. Zie [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_servers) voor alle subsleutels, standaardwaarden en OAuth-configuratie.
 
 **Voorbeeld:**
 
@@ -1216,7 +2839,7 @@ mcpServers:
     timeout: 30000
   per-user-crendentials-example:
     type: sse
-    url: 'https//some.mcp/sse'
+    url: 'https://some.mcp/sse'
     headers:
       X-Custom-Auth-Token: '{{USER_API_KEY}}' # Placeholder for the user-provided API key, defined in `customUserVars` below.
     customUserVars:
@@ -1226,9 +2849,9 @@ mcpServers:
     serverInstructions: true
 ```
 
-zie: [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_servers)
-
 ## speech
+
+Configureert server-side Text-to-Speech (TTS), Speech-to-Text (STT) en standaardinstellingen van het spraaktabblad. Uitgeschakeld wanneer weggelaten.
 
 **Sleutel:**
 
@@ -1237,7 +2860,7 @@ zie: [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_st
     [
       'speech',
       'Object',
-      'Configureert Text-to-Speech (TTS) en Speech-to-Text (STT) providers voor de applicatie.',
+      'Server-side Text-to-Speech (TTS), Speech-to-Text (STT), en spraakgebruikersinterface-standaarden. Standaard: niet ingesteld (uit).',
       '',
     ],
   ]}
@@ -1250,17 +2873,19 @@ zie: [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_st
     [
       'tts',
       'Object',
-      'Configuraties voor Text-to-Speech-providers (OpenAI, Azure OpenAI, ElevenLabs, LocalAI).',
+      'Text-to-Speech provider-instellingen (OpenAI, Azure OpenAI, ElevenLabs, LocalAI). Standaard: niet ingesteld.',
       '',
     ],
-    ['stt', 'Object', 'Configuraties voor Speech-to-Text providers (OpenAI, Azure OpenAI).', ''],
-    ['speechTab', 'Object', 'Standaard UI-instellingen voor spraakfuncties.', ''],
+    ['stt', 'Object', 'Spraak-naar-tekst-providerinstellingen (OpenAI, Azure OpenAI). Standaard: niet ingesteld.', ''],
+    ['speechTab', 'Object', 'Standaardinstellingen van de gebruikersinterface voor spraakfuncties. Standaard: niet ingesteld.', ''],
   ]}
 />
 
-zie: [Speech Object Structure](/docs/configuration/librechat_yaml/object_structure/speech)
+Zowel `speech.tts` als `speech.stt` accepteren `allowedAddresses` (alleen YAML) voor vertrouwde uitzonderingen op privé-`host:port`-adressen. Spraakverzoeken dwingen de standaard blokkering van privé-adressen af op het moment van verbinding. Zie [SSRF-beveiliging](/docs/configuration/librechat_yaml/object_structure/speech#ssrf-protection) en [Speech Object Structure](/docs/configuration/librechat_yaml/object_structure/speech).
 
 ## turnstile
+
+Configureert Cloudflare Turnstile-botbeveiliging op de registratie- en inlogformulieren. Uitgeschakeld wanneer dit wordt weggelaten, en wordt alleen gelezen uit `librechat.yaml`.
 
 **Sleutel:**
 
@@ -1269,7 +2894,7 @@ zie: [Speech Object Structure](/docs/configuration/librechat_yaml/object_structu
     [
       'turnstile',
       'Object',
-      'Configureert Cloudflare Turnstile voor bot-bescherming op registratie- en inlogformulieren.',
+      'Cloudflare Turnstile-botbeveiliging voor registratie- en inlogformulieren. Alleen YAML. Standaard: niet ingesteld (uit).',
       '',
     ],
   ]}
@@ -1279,30 +2904,549 @@ zie: [Speech Object Structure](/docs/configuration/librechat_yaml/object_structu
 
 <OptionTable
   options={[
-    ['siteKey', 'String', 'Uw Cloudflare Turnstile site key (vereist).', ''],
-    ['options', 'Object', 'Aanvullende Turnstile widget-opties (optioneel).', ''],
+    ['siteKey', 'String', 'Vereiste Cloudflare Turnstile-sitesleutel. Standaard: niet ingesteld.', ''],
+    ['options', 'Object', 'Optionele Turnstile-widgetopties. Standaard: niet ingesteld.', ''],
   ]}
 />
 
-zie: [Turnstile Object Structure](/docs/configuration/librechat_yaml/object_structure/turnstile)
+Zie [Turnstile-objectstructuur](/docs/configuration/librechat_yaml/object_structure/turnstile).
 
 ## transactions
+
+Bepaalt of transactierecords van tokengebruik worden opgeslagen in MongoDB. Standaard ingeschakeld (`enabled: true`) en blijft altijd ingeschakeld zolang `balance.enabled` `true` is.
 
 **Sleutel:**
 
 <OptionTable
   options={[
-    ['transactions', 'Object', 'Beheert functies voor transactielogboekregistratie en zichtbaarheid.', ''],
+    ['transactions', 'Object', 'Bepaalt of de opslag van transacties van tokengebruik in de database wordt ingeschakeld. Standaard: ingeschakeld (true).', ''],
   ]}
 />
 
 **Subkeys:**
 
 <OptionTable
-  options={[['enabled', 'Boolean', 'Schakelt transactielogboekregistratie in of uit. Standaard: true.', '']]}
+  options={[['enabled', 'Boolean', 'Slaat tokengebruikstransacties op in MongoDB. Standaard: true.', 'true']]}
 />
 
-zie: [Transactions Object Structure](/docs/configuration/librechat_yaml/object_structure/transactions)
+Zie [Transactions Object Structure](/docs/configuration/librechat_yaml/object_structure/transactions).
+
+## telemetry
+
+Bepaalt de diepte van foutstacks, browser-realtime gebruikersmonitoring (RUM) en door de host aangeleverde productgebeurtenistracking. Leest alleen uit het basisbestand `librechat.yaml`; onbekende sleutels leiden tot een validatiefout.
+
+<OptionTable
+  options={[
+    [
+      'stackTraceLimit',
+      'Integer',
+      'Foutstackframes vastgelegd door V8 (1 tot 1000). Standaard: niet ingesteld (behoudt de standaardwaarde van het Node-proces, meestal 10 of NODE_OPTIONS --stack-trace-limit).',
+      '',
+    ],
+    [
+      'rum.enabled',
+      'Boolean',
+      'Activeert browser-RUM. Wanneer dit wordt weggelaten, bepaalt RUM_ENABLED het gedrag. Standaard: niet ingesteld.',
+      '',
+    ],
+    [
+      'rum.sessionReplay.enabled',
+      'Boolean',
+      'Schakelt sessieherhaling in wanneer browser-RUM is ingeschakeld. Standaard: false.',
+      'false',
+    ],
+    [
+      'productTracking.enabled',
+      'Boolean',
+      'Maakt productgebeurtenistracking mogelijk met een door de host aangeleverde sink. Vereist een herstart van de server en een vernieuwing van de browser. Standaard: false.',
+      'false',
+    ],
+    [
+      'productTracking.maxPendingDeliveries',
+      'Integer',
+      'Onbevestigde serverleveringen die een sink mag vasthouden voordat nieuwe feiten worden weggegooid (1 tot 1000000). Standaard: 1000.',
+      '1000',
+    ],
+    [
+      'productTracking.session.shareAcrossTabs',
+      'Boolean',
+      'Deelt één trackingsessie tussen tabbladen voor hetzelfde browserprofiel, dezelfde gebruiker en dezelfde tenant. Standaard: true.',
+      'true',
+    ],
+    [
+      'productTracking.session.idleTimeoutMs',
+      'Integer',
+      'Milliseconden zonder gebruikersactiviteit voordat een sessie eindigt (60000 tot 2147483647). Standaard: 1800000.',
+      '1800000',
+    ],
+    [
+      'productTracking.session.activityIntervalMs',
+      'Integer',
+      'Milliseconden tussen activiteitstijdstempel-controlepunten (1000 tot 2147483647). Verzamelt geen klikken of tekst. Standaard: 60000.',
+      '60000',
+    ],
+  ]}
+/>
+
+Als `productTracking.enabled` `true` is zonder een door de hostomgeving aangeleverde sink (een aangepaste gebeurtenisontvanger die door de deployment-host is gekoppeld), logt het opstarten een waarschuwing en blijft tracking uitgeschakeld.
+
+```yaml filename="telemetry"
+telemetry:
+  rum:
+    enabled: true
+    sessionReplay:
+      enabled: false
+  productTracking:
+    enabled: false
+    maxPendingDeliveries: 1000
+    session:
+      shareAcrossTabs: true
+      idleTimeoutMs: 1800000
+      activityIntervalMs: 60000
+```
+
+## credentials
+
+Kiest het opslagformaat voor nieuw geschreven gebruikersreferenties (tool-, webzoek- en MCP-aangepaste gebruikersvariabelen). Standaard is `v3`, en onbekende sleutels worden geweigerd.
+
+<OptionTable
+  options={[
+    [
+      'writeFormat',
+      'String',
+      'Opslagformaat voor nieuwe gebruikersreferenties: v3 of legacy. Beide formaten blijven leesbaar. Standaard: v3.',
+      'v3',
+    ],
+  ]}
+/>
+
+Stel `writeFormat: legacy` in tijdens een rolling upgrade, zodat nieuw geschreven credentials leesbaar blijven voor replica's met oudere releases.
+
+```yaml filename="credentials"
+credentials:
+  writeFormat: v3
+```
+
+## envDestinations
+
+Vermeldt URL's waarnaar instellingen die in het Admin Panel zijn opgeslagen specifieke omgevingsvariabelen (`${NAME}`) mogelijk verzenden. Standaard uitgeschakeld wanneer dit wordt weggelaten, en wordt alleen bij het opstarten uit `librechat.yaml` gelezen.
+
+**Sleutel:**
+
+<OptionTable
+  options={[
+    [
+      'envDestinations',
+      'Object',
+      'Koppelt namen van omgevingsvariabelen aan toegestane lijsten met bestemmings-URL\'s voor overschrijvingen via het Admin Panel. Alleen YAML. Standaard: niet ingesteld.',
+      '',
+    ],
+  ]}
+/>
+
+- Elk vermeld adres dekt paden eronder met hetzelfde schema, dezelfde host en dezelfde poort.
+- Instellingen in `librechat.yaml` en secties die door een platformbeheerder zijn opgeslagen, hoeven niet te worden opgenomen, behalve binnen het Basisprofiel van een tenant.
+- Configuratie-overrides kunnen `envDestinations` niet wijzigen.
+
+```yaml filename="envDestinations"
+envDestinations:
+  MY_GATEWAY_KEY:
+    - 'https://gateway.example.com/v1'
+```
+
+## toolCallPreviews
+
+Begrenst de uitvoer en argumenten van afgeronde toolaanroepen die worden verzonden wanneer een gesprek wordt geladen. Standaard ingeschakeld (`enabled: true`); browsers halen een volledig onderdeel pas op wanneer het wordt geopend.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Maakt begrensde voorvertoningen van afgeronde toolaanroepen mogelijk. Stel in op false om elke lading volledig te verzenden. Standaard: true.', 'true'],
+    [
+      'outputChars',
+      'Integer',
+      'Tekens behouden uit elke tool-aanroepuitvoer, de helft vanaf het begin en de helft vanaf het einde (256 tot 1000000). Standaard: 512.',
+      '512',
+    ],
+    [
+      'argsChars',
+      'Integer',
+      'Tekens bewaard uit elke geserialiseerde waarde van tool-call-argumenten (256 tot 1000000). Standaard: 512.',
+      '512',
+    ],
+    [
+      'attachmentWorkLimit',
+      'Integer',
+      'Maximaal aantal transcriptknooppunten en unieke scope-opzoekingen dat per bericht wordt verwerkt bij het opbouwen van bijlagevoorvertoningen (1 tot 1000000). Standaard: 100000.',
+      '100000',
+    ],
+  ]}
+/>
+
+Zodra `attachmentWorkLimit` op een bericht is uitgeput, behouden de overige toolaanroepen hun volledige transcript.
+
+```yaml filename="toolCallPreviews"
+toolCallPreviews:
+  enabled: true
+  outputChars: 512
+  argsChars: 512
+  attachmentWorkLimit: 100000
+```
+
+## meiliRetention
+
+Bepaalt de achtergrondtaak die verlopen chats uit Meilisearch verwijdert zodra hun bewaartermijn is verstreken. Standaard actief wanneer Meilisearch is ingeschakeld; onbekende sleutels leiden tot een validatiefout.
+
+<OptionTable
+  options={[
+    ['intervalMs', 'Integer', 'Milliseconden tussen opschoningsrondes (0 tot 2147483647). Nul schakelt de opschoning uit. Standaard: 60000.', '60000'],
+    ['batchSize', 'Integer', 'Maximaal aantal verlopen documenten dat per index in één keer wordt verwijderd (1 tot 1000). Standaard: 100.', '100'],
+  ]}
+/>
+
+Slechts één instantie voert de opschoning uit op een moment, met behulp van de bestaande database-lease. Er wordt alleen uit Meilisearch verwijderd, nooit uit MongoDB. Zie [Meilisearch](/docs/configuration/meilisearch#expired-search-documents).
+
+```yaml filename="meiliRetention"
+meiliRetention:
+  intervalMs: 60000
+  batchSize: 100
+```
+
+## githubCompare
+
+Bepaalt de GitHub Compare-tool, die de commit-afstamming in openbare GitHub-repositories vergelijkt zonder werkruimte. Alleen beschikbaar voor agents, standaard uitgeschakeld (`enabled: false`), en wijst onbekende sleutels af.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Maakt de GitHub Compare-tool beschikbaar voor agents. Standaard: false.', 'false'],
+    ['timeoutMs', 'Integer', 'Verzoektime-out in milliseconden (1 tot 30000). Standaard: 10000.', '10000'],
+  ]}
+/>
+
+```yaml filename="githubCompare"
+githubCompare:
+  enabled: true
+  timeoutMs: 10000
+```
+
+## passwordHashing
+
+Bestuurt de worker-threadpool die wachtwoorden en authenticatietokens buiten de Node.js-event-loop hasht. Is altijd actief met de standaardwaarde wanneer deze wordt weggelaten, en wordt alleen bij het opstarten gelezen uit `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxWorkers',
+      'Integer',
+      'Maximaal aantal hashing-workerthreads (1 tot 32). Standaard: één minder dan het aantal CPU\'s, minimaal 1 en maximaal 4.',
+      '',
+    ],
+  ]}
+/>
+
+```yaml filename="passwordHashing"
+passwordHashing:
+  maxWorkers: 2
+```
+
+## timeouts
+
+Stelt tijdlimieten in, in milliseconden, voor uitgaande aanroepen die binnen een verzoek worden gedaan. Optioneel; elke sleutel accepteert een positief geheel getal tot en met `2147483647`, en het overschrijden van een tijdlimiet resulteert in een fout waarin de sleutel wordt genoemd.
+
+<OptionTable
+  options={[
+    ['ragMs', 'Integer', 'RAG API-query\'s voor bestandszoekopdrachten en berichtcontext. Standaard: 30000.', '30000'],
+    ['directoryMs', 'Integer', 'Volledige fase voor verificatie van toestemmingsmappen, inclusief tokenuitwisseling en paginering. Standaard: 30000.', '30000'],
+    ['ocrMs', 'Integer', 'Elke OCR-provideraanroep (uploaden, ondertekende URL, OCR, verwijderen). Standaard: 300000.', '300000'],
+    ['actionsMs', 'Integer', 'Elke actie (OpenAPI-tool) HTTP-aanroep. Standaard: 300000.', '300000'],
+    ['moderationMs', 'Integer', 'OpenAI-moderatiecontrole uitgevoerd vóór een chatbeurt. Standaard: 10000.', '10000'],
+    ['titleMs', 'Integer', 'Het genereren van een Agent-gesprekstitel na het antwoord. Standaard: 180000.', '180000'],
+    ['imageFetchMs', 'Integer', 'Het lezen van een opgeslagen afbeelding via URL of blobopslag om deze te coderen voor een provider. Standaard: 30000.', '30000'],
+    ['fileFetchMs', 'Integer', 'Het lezen van een opgeslagen document-, audio- of videobestand om te coderen voor een provider. Standaard: 300000.', '300000'],
+    ['toolsMs', 'Integer', 'Elke ingebouwde tool-API-aanroep (weer, Wolfram, webzoeken). Standaard: 60000.', '60000'],
+    ['speechMs', 'Integer', 'Elke verzoek aan een text-to-speech- of speech-to-text-provider. Standaard: 300000.', '300000'],
+    ['imageGenerationMs', 'Integer', 'Elke Stable Diffusion-, image_gen_oai- of image_edit_oai-aanvraag. Standaard: 300000.', '300000'],
+  ]}
+/>
+
+```yaml filename="timeouts"
+timeouts:
+  ragMs: 30000
+  ocrMs: 300000
+```
+
+## violationLog
+
+Beperkt het aantal algemene overtredingsvermeldingen dat LibreChat per gebruiker bewaart. Standaard actief (`maxEntries: 100`) wanneer dit niet is opgegeven.
+
+<OptionTable
+  options={[
+    [
+      'maxEntries',
+      'Integer',
+      'Nieuwste vermeldingen die per gebruiker in het algemene overtredingenlogboek worden bewaard. Oudere vermeldingen worden bij de volgende toevoeging verwijderd. Positief geheel getal. Standaard: 100.',
+      '100',
+    ],
+  ]}
+/>
+
+```yaml filename="violationLog"
+violationLog:
+  maxEntries: 100
+```
+
+## messages
+
+Stelt limieten voor het aantal items per pagina bij het lezen van berichten en batchlimieten voor het herstel van de speeltuin in. Altijd actief met de standaardwaarden wanneer deze niet worden opgegeven.
+
+<OptionTable
+  options={[
+    [
+      'maxPageSize',
+      'Integer',
+      'Grootste pageSize die door GET /api/messages wordt geaccepteerd (1 tot 10000). Standaard: 1000.',
+      '1000',
+    ],
+    [
+      'playgroundRepairBatchSize',
+      'Integer',
+      'Maximaal aantal openstaande playground-bewerkingen en verweesde stagingrecords dat per herstelbatch van 30 seconden wordt verwerkt (1 tot 1000). Standaard: 32.',
+      '32',
+    ],
+  ]}
+/>
+
+Bij het opstarten draait een begrensde achtergrondherstelworker elke 30 seconden (de playground lease-TTL) en behandelt hij per cyclus maximaal `messages.playgroundRepairBatchSize` verlopen publicaties en verweesde `playgroundStaging`-records.
+
+- Een crash nadat het publiceren klaar is met het materialiseren van het bericht en het verplaatsen van de child-edges; een crash vóór het publiceren draait de gereserveerde rij en edges terug en laat het staging-record verlopen.
+- Als een gesprek wordt verwijderd terwijl er nog een stagingrecord bestaat, verwijdert het herstel het verweesde stagingrecord en elke niet-gekoppelde ingevoegde rij.
+- Herstel blijft draaien, ook nadat `interface.playground` is ingesteld op `false`, zodat eerder onderbroken schrijfacties alsnog worden afgerond.
+- **Herstellingslatentie:** Lezers van tool-, audio-, hervat- en fork-functies, evenals van uitgeschakelde implementaties, zien mogelijk een mislukte schrijfactie pas nadat de lease van 30 seconden is verlopen en de volgende herstelcontrole is voltooid (dit kan meerdere cycli duren wanneer er meer openstaande records zijn dan `playgroundRepairBatchSize`).
+
+Zie [`interface.playground`](/docs/configuration/librechat_yaml/object_structure/interface#playground) voor details over publicatie en MongoDB.
+
+```yaml filename="messages"
+messages:
+  maxPageSize: 1000
+  playgroundRepairBatchSize: 32
+```
+
+## concurrency
+
+Stelt bovengrenzen in voor het aantal onafhankelijke opzoekingen dat een verzoek tegelijk uitvoert. Optioneel; elke sleutel accepteert een geheel getal van `1` tot `32`, en `1` herstelt seriële opzoekingen.
+
+<OptionTable
+  options={[
+    ['permissionPrincipalLookups', 'Integer', 'Principaalverificatie en -inrichting tijdens permissie-updates. Standaard: 4.', '4'],
+    ['connectedAgentLoads', 'Integer', 'Verbonden agents werden per niveau samen geïnitialiseerd tijdens het ontdekken van een handoff-graaf. Standaard: 4.', '4'],
+    ['mcpCatalogLookups', 'Integer', 'MCP-toolcatalogus-leesbewerkingen bij het samenstellen van de tools van een agent. Standaard: 4.', '4'],
+    ['skillNameLookups', 'Integer', 'Model spec skill name resolutions. Standaard: 8.', '8'],
+    ['skillFileInspections', 'Integer', 'Gebundelde skillbestandsinspecties voordat een skill wordt geprimed. Standaard: 4.', '4'],
+    ['resumeAgentLoads', 'Integer', 'Agent leest tijdens het opbouwen van de hervatbare momentopname van een gepauzeerde run. Standaard: 4.', '4'],
+    ['codeOutputDownloads', 'Integer', 'Gegenereerde Code Interpreter-uitvoerbestanden die gelijktijdig worden gedownload voordat een toolresultaat wordt teruggegeven. Standaard: 4.', '4'],
+  ]}
+/>
+
+```yaml filename="concurrency"
+concurrency:
+  connectedAgentLoads: 4
+  skillNameLookups: 8
+```
+
+## persistence
+
+Selecteert de opslag alleen voor favorieten van tools, standaard ingesteld op `mongo`. MongoDB blijft vereist voor alle andere LibreChat-gegevens, en alleen `librechat.yaml` kan dit blok instellen (admin-basis, rol-, groep- en gebruikersprofielen kunnen dit niet wijzigen).
+
+- `favorites` accepteert `mongo` (standaard) of `postgres`. Onbekende sleutels leiden tot een validatiefout.
+- PostgreSQL-modus vereist PostgreSQL 16 en een gemigreerde, geverifieerde favorietendatabase. LibreChat valt nooit terug op MongoDB en synchroniseert schrijfacties niet tussen backends.
+- Stel de verbindingsstring in de omgevingsvariabele die is opgegeven in `connectionStringEnv`. Plaats geen letterlijke DSN (data source name) in `librechat.yaml`.
+- Poolgrootte en wachtrijlimieten: `max` (`1` tot `100`, standaard `10`) en `maxWaiting` (`1` tot `1000`, standaard `100`).
+- Pool-timeouts (ms): `acquireTimeoutMs` (`1` tot `60000`, standaard `5000`), `queryTimeoutMs` (`1` tot `300000`, standaard `15000`) en `idleTimeoutMs` (`1` tot `300000`, standaard `30000`).
+
+```yaml filename="persistence"
+persistence:
+  favorites: mongo
+  postgres:
+    connectionStringEnv: LIBRECHAT_POSTGRES_DSN
+    max: 10
+    maxWaiting: 100
+    acquireTimeoutMs: 5000
+    queryTimeoutMs: 15000
+    idleTimeoutMs: 30000
+```
+
+**Migreren naar PostgreSQL:**
+
+1. Houd `favorites: mongo` aan tijdens de voorbereiding. Stop alle applicatie-, worker- en migratieschrijvers voordat u een snapshot importeert of verifieert.
+2. Voer migratie, import en verificatie uit in de juiste volgorde:
+
+```bash
+npm run postgres -- migrate
+npm run postgres -- import --offline --dry-run
+npm run postgres -- import --offline
+npm run postgres -- verify --offline
+```
+
+3. Nadat alle stappen zijn geslaagd, stel je `favorites: postgres` in en herstart je elke instantie consistent.
+4. Eenmaal geactiveerd, wijst de importer herhaalde uitvoeringen (replay) af. Selecteer geen nieuwe lege database om migratiecontroles te omzeilen; gebruik `--verified-empty` alleen voor een expliciet geverifieerde lege bron.
+
+**Terugkeren naar MongoDB:**
+
+1. Stop elke writer na PostgreSQL-schrijfacties en maak eerst een back-up van beide stores.
+2. Verzoen de huidige PostgreSQL-snapshot terug met MongoDB:
+
+```bash
+npm run postgres -- reconcile-mongo --offline --dry-run
+npm run postgres -- reconcile-mongo --offline
+```
+
+3. Reconciliatie vervangt de MongoDB-verzameling favorites, inclusief verwijderingen, zonder `librechat.yaml` te wijzigen. Schakel terug naar `favorites: mongo` en herstart pas nadat de reconciliatie is geslaagd.
+
+## spreadsheetParsing
+
+Begrenst de ingebouwde extractie van spreadsheettekst in een apart proces met een deadline en een toegangslimiet. Altijd actief met de standaardwaarden wanneer weggelaten; onbekende sleutels leiden tot een validatiefout.
+
+<OptionTable
+  options={[
+    ['timeoutMs', 'Integer', 'Maximale parseerduur in milliseconden (100 tot 60000). Standaard: 5000.', '5000'],
+    ['maxConcurrent', 'Integer', 'Maximaal aantal gelijktijdige spreadsheet-parsings per API-proces (1 tot 8). Standaard: 2.', '2'],
+  ]}
+/>
+
+- Een verlopen of verzadigde parse mislukt in plaats van zonder limiet door te draaien.
+- Van toepassing wanneer spreadsheets als tekst worden geëxtraheerd (Code Interpreter uit, **Uploaden als tekst** gekozen, of `defaultLLMDeliveryPath` die spreadsheets naar `text` routeert).
+- Standaard slaan geüniformeerde spreadsheet-uploads de tekstextractie tijdens het uploaden over. Wanneer Code Interpreter (**Run code**) is ingeschakeld en geautoriseerd, gaan ze direct naar de code-omgeving.
+
+```yaml filename="spreadsheetParsing"
+spreadsheetParsing:
+  timeoutMs: 5000
+  maxConcurrent: 2
+```
+
+## clientLimits
+
+Stelt de time-outs voor browserverzoeken in milliseconden in en bepaalt de gelijktijdigheid van bestandsuploads naar het project. Optioneel; ontbrekende sleutels behouden hun standaardwaarden, wordt alleen uit `librechat.yaml` gelezen, en onbekende sleutels leiden tot een validatiefout.
+
+<OptionTable
+  options={[
+    ['refreshMs', 'Integer', 'Token refresh deadline (1 tot 3600000). Gebruikers worden naar de inlogpagina gestuurd wanneer deze verloopt. Standaard: 30000.', '30000'],
+    ['ttsMs', 'Integer', 'Deadline voor het starten van tekst-naar-spraak-antwoorden (1 tot 3600000). Standaard: 60000.', '60000'],
+    ['sharepointMs', 'Integer', 'Deadline om één SharePoint-bestand te downloaden (1 tot 3600000). Standaard: 300000.', '300000'],
+    ['sharepointPickerMs', 'Integer', 'Deadline voor het laden van de SharePoint-bestandskiezer voordat een fout met Opnieuw proberen wordt getoond (1 tot 3600000). Standaard: 20000.', '20000'],
+    ['cloudfrontMs', 'Integer', 'Deadline voor het vernieuwen van CloudFront signed-cookie (1 tot 3600000). Standaard: 15000.', '15000'],
+    ['logoutRetryMs', 'Integer', 'Deadline waarbinnen een aanmelding wacht op een opnieuw geprobeerde uitlogging om te reageren (1 tot 3600000). Standaard: 3000.', '3000'],
+    ['codeStatusMs', 'Integer', 'In versies na v0.9.0: deadline voor één verzoek om de status van een codewerkruimte (1 tot 3600000). Een mislukt verzoek wordt maximaal drie keer opnieuw geprobeerd. Standaard: 15000.', '15000'],
+    ['uploadConcurrency', 'Integer', 'Project-bestanden die gelijktijdig worden geüpload (1 tot 10). Standaard: 3.', '3'],
+  ]}
+/>
+
+- Verhoog een deadline alleen wanneer je infrastructuur daadwerkelijk langer nodig heeft.
+- Het eerste bericht aan een agent met een code-werkruimte wacht op de status van de werkruimte. Wanneer alle pogingen mislukken (ongeveer 48 seconden met de standaardwaarde van `codeStatusMs`), toont de editor **Workspace unavailable** en kan het bericht worden verzonden zonder de werkruimte. De server zelf wacht 10 seconden op de machine, dus houd `codeStatusMs` boven `10000`.
+- Na een onvolledige uitlogactie blijft de browser uitgelogd totdat een nieuwe poging de sessiecookies wist of een nieuwe aanmelding de sessie vervangt.
+
+```yaml filename="clientLimits"
+clientLimits:
+  refreshMs: 30000
+  uploadConcurrency: 3
+```
+
+## openapi
+
+Bepaalt of LibreChat de OpenAPI-specificatie en interactieve documentatie voor de openbare Agents API aanbiedt. Standaard uitgeschakeld (`enabled: false`) en alleen gelezen uit `librechat.yaml`.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Serveert de OpenAPI-specificatie en documentatie voor de publieke Agents API. Alleen YAML. Standaard: false.', 'false'],
+  ]}
+/>
+
+```yaml filename="openapi"
+openapi:
+  enabled: true
+```
+
+## sessionHandoff
+
+Staat een gespreksbeheerder toe om de zichtbare chattak als tekst te kopiëren naar een nieuwe chat met een andere agent. Standaard uitgeschakeld (`false`), en wordt alleen gelezen uit `librechat.yaml`.
+
+- **Gebruikersstroom:** De chatkop toont **Sessie overdragen**. De eigenaar kiest een doelagent, voert nieuwe invoer in, bekijkt het transcript en bevestigt **Kopiëren en agent starten**.
+- **Wat wordt gekopieerd:** Alleen tekst tot en met het laatste bericht van de branch wordt naar een nieuwe chat gekopieerd. Bestanden, tools en zijtakken worden weggelaten, en de oorspronkelijke chat blijft ongewijzigd.
+- **Resultaten controleren:** **Status controleren** leest het opgeslagen resultaat na een herlaadactie, zonder iets opnieuw te kopiëren of te starten.
+- **Geschiktheid:** Alleen beschikbaar voor gespreksbeheerders die toestemming hebben om agents te gebruiken en `VIEW`-toegang hebben tot de doelagent. Niet beschikbaar voor subagent-chats, gepensioneerde Assistants-chats, of wanneer [`modelSpecs.enforce`](/docs/configuration/librechat_yaml/object_structure/model_specs#enforce) of `outputProtection.toolText` is ingeschakeld.
+- Configuratie-overschrijvingen kunnen `sessionHandoff` niet wijzigen.
+
+**Standaard:** `false`
+
+```yaml filename="sessionHandoff"
+sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+Stelt in hoeveel dagen LibreChat een bevestiging van een sessie-overdracht bewaart, zodat de eigenaar het resultaat na een herlaad kan controleren. Standaard is `7`, er worden gehele getallen van `1` tot `365` geaccepteerd, en het wordt alleen uit `librechat.yaml` gelezen.
+
+**Standaard:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
+```
+
+## skillDeletion
+
+Bepaalt de achtergrondafhandeling en het opschonen van verwijderde Skills. Wordt alleen bij het opstarten gelezen uit `librechat.yaml` (`finalizationEnabled` staat standaard op `false`). Zie [Skill Deletion](/docs/configuration/librechat_yaml/object_structure/skill_sync#skill-deletion).
+
+## exhibits
+
+Configureert de zelfstandige Artifact Library, inclusief de afzonderlijke content-oorsprong, opslag- en versielimieten, openbare links, React-builds, live MCP-data, embeds en opmaaknotities. Standaard uitgeschakeld (`enabled: false`). Zie [Standalone Artifact Library](/docs/configuration/artifacts#standalone-artifact-library) voor alle subsleutels en standaardwaarden.
+
+## visuals
+
+Limieten voor de visuals die agents zelf tekenen, in releases na v0.9.0. Ze gelden alleen als de capability `custom_visuals` is ingeschakeld. Zie [Custom visuals](/docs/features/visuals#turn-on-custom-visuals).
+
+<OptionTable
+  options={[
+    [
+      'custom.maxCharacters',
+      'Integer',
+      'Langste aangepaste visualisatie in tekens, inclusief de titel (1000 tot 24000). Een langere wordt weergegeven als alleen de titel en zin. Standaard: 24000.',
+      '24000',
+    ],
+    [
+      'custom.maxPerAnswer',
+      'Integer',
+      'Aangepaste visuals getekend per antwoord (1 tot 10). Andere worden weergegeven als hun titel en zin. Standaard: 2.',
+      '2',
+    ],
+    [
+      'custom.maxHeight',
+      'Integer',
+      'Grootste hoogte in pixels (100 tot 2000). Een hoger visueel element scrolt binnen het frame. Standaard: 800.',
+      '800',
+    ],
+    [
+      'custom.silentMs',
+      'Integer',
+      'Milliseconden dat een zichtbare aangepaste visuele weergave mag blijven zonder te reageren voordat LibreChat deze sluit (1000 tot 60000). Standaard: 3000.',
+      '3000',
+    ],
+  ]}
+/>
+
+```yaml filename="visuals"
+visuals:
+  custom:
+    maxCharacters: 24000
+    maxPerAnswer: 2
+    maxHeight: 800
+    silentMs: 3000
+```
+
+## mcpAppSandbox
+
+Configureert de speciale sandbox-oorsprong, groottelimieten en snelheidslimieten voor MCP Apps die in de chat worden weergegeven. Optioneel met ingebouwde standaardwaarden, en uitsluitend gelezen uit `librechat.yaml`. Zie [MCP App Sandbox Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_app_sandbox).
+
+## balance
+
+Configureert tokensaldi, automatische bijvullingen, bijvulmodi en de weergave van het saldo. Standaard uitgeschakeld (`enabled: false`). Zie [Balance Object Structuur](/docs/configuration/librechat_yaml/object_structure/balance).
 
 ## Aanvullende links [#additional-links]
 
@@ -1319,3 +3463,22 @@ zie: [Transactions Object Structure](/docs/configuration/librechat_yaml/object_s
 - [Balance Object Structure](/docs/configuration/librechat_yaml/object_structure/balance)
 - [Structuur van het Web Search-object](/docs/configuration/librechat_yaml/object_structure/web_search)
 - [Memory Object Structure](/docs/configuration/librechat_yaml/object_structure/memory)
+
+## Langfuse Prompt-synchronisatie [#langfuse-prompt-synchronization]
+
+`langfuse.promptSync` configureert de synchronisatie van de promptcatalogus vanuit Langfuse. Deze staat uit totdat de operator `LANGFUSE_PROMPT_SYNC_AVAILABLE=true` instelt en een geautoriseerde beheerder de opgeslagen Base-schakelaar inschakelt in **Settings > Integrations > Langfuse**.
+
+| Veld | Standaard | Geaccepteerde waarden |
+| --- | --- | --- |
+| `enabled` | Uit totdat ingeschakeld in Instellingen | Boolean; vereist beschikbaarheid van de deployment en een bruikbare verbinding |
+| `lockLeaseMs` | `300000` | Geheel getal `60000` tot `3600000`, milliseconden voor de synchronisatielease per tenant |
+| `maxPages` | `50` | Geheel getal `1` tot `1000`, maximaal 100 tekstprompts per pagina |
+
+- Een YAML-waarde alleen vervangt niet de actieve opgeslagen Base-instelling.
+- Synchronisatie is alleen-toevoegen (append-only). Een run die is beperkt tot een maximaal aantal pagina's begint bij een nieuwe poging opnieuw bij pagina 1; verhoog `maxPages` om prompts voorbij die limiet te bereiken. Zie de [Langfuse-gids](/docs/configuration/langfuse#prompt-catalog).
+
+## Admin Catalog Model Cache [#admin-catalog-model-cache]
+
+`endpoints.catalogModelsTtlMs` bepaalt hoe lang de scopecatalogus van het Admin Panel modellijsten hergebruikt zolang de endpointconfiguratie ongewijzigd blijft. De standaardwaarde is `120000` milliseconden (`0` tot `3600000`) en wordt uitsluitend gelezen uit de `librechat.yaml` van de deployment.
+
+Het instellen van `0` zorgt ervoor dat modellen bij elke catalogusaanvraag opnieuw worden opgehaald, al kan een opgehaalde lijst nog steeds afkomstig zijn uit de afzonderlijke cache voor modellijsten van de provider, die twee minuten geldig is.

@@ -1,0 +1,70 @@
+---
+title: MongoDB
+seoTitle: MongoDB と Amazon DocumentDB による LibreChat
+icon: MongoDB
+description: >-
+  LibreChatが会話とアカウントを保存する場所、MongoDBへの接続方法、および使用すべきAmazon
+  DocumentDBのバージョンとクエリプランナー設定
+---
+
+LibreChat は、ユーザーアカウント、会話、メッセージ、プリセットを MongoDB に保存します。ブラウザで LibreChat を利用する場合、お使いのコンピューターに MongoDB をインストールする必要はありません。
+
+## データの保存場所 [#where-the-data-is]
+
+付属の`docker-compose.yml`は、`mongodb`コンテナ内の`LibreChat`データベースにLibreChatを接続します。MongoDBはコンテナ内の`/data/db`に書き込みを行い、これは`docker-compose.yml`と同じディレクトリにあるホスト上の`./data-node`にマッピングされます。
+
+[MongoDB認証](/docs/configuration/mongodb/mongodb_auth)を参照してデータベースのログインを追加し、[MongoDBのバックアップ方法](https://www.mongodb.com/docs/manual/core/backups/)を参照してバックアップとリストアを計画してください。
+
+## 独自のデータベースに接続する [#connect-your-own-database]
+
+既存のデータを先にバックアップしてください。接続文字列を変更しても、アカウントや会話は新しいデータベースに移行されません。
+
+[`MONGO_URI`](/docs/configuration/dotenv#mongodb-database) を `.env` で設定し、データベース名を含むデータベースの接続文字列を指定してください。ホスト型データベースの場合は [MongoDB Atlas](/docs/configuration/mongodb/mongodb_atlas) を、ローカルの場合は [MongoDB Community Server](/docs/configuration/mongodb/mongodb_community) を参照してください。
+
+Docker Composeでは、`api`サービスが独自の`MONGO_URI`を設定します。`.env`の値を使用し、付属のデータベースを使わないようにするには、`docker-compose.override.yml.example`の**Disable the MongoDB container**の下にある`api`および`mongodb`の設定をコピーしてください。そのうえで、[`docker-compose.override.yml`](/docs/configuration/docker_override)の`services`配下にあるそれらの行のコメントを解除します。
+
+LibreChat を再起動して、新しい接続を使用してください。
+
+## Amazon DocumentDB 互換性 [#amazon-documentdb-compatibility]
+
+Amazon DocumentDB 5.0 以降を使用する**インスタンスベースのクラスター**を使用してください。LibreChat がお使いの VPC 内のクラスターに接続できることを確認し、[最新の AWS CA バンドル](https://docs.aws.amazon.com/documentdb/latest/devguide/connect_programmatically.html)を読み込めるようにしてください。
+
+この例では TLS を使用し、[DocumentDB のバージョン 8.0.2 より前のバージョンは再試行可能な書き込みをサポートしていない](https://docs.aws.amazon.com/documentdb/latest/devguide/functional-differences.html)ため、`retryWrites=false` を設定しています。
+
+```bash filename=".env"
+MONGO_URI=mongodb://<user>:<password>@<cluster>:27017/LibreChat?tls=true&tlsCAFile=/path/to/global-bundle.pem&replicaSet=rs0&readPreference=secondaryPreferred&retryWrites=false
+```
+
+[Elastic clusters](https://docs.aws.amazon.com/documentdb/latest/devguide/docdb-using-elastic-clusters.html)は一意インデックスをサポートしていないため、LibreChatがユーザーIDに使用している一意インデックスも利用できません。そのため、LibreChatはこれらのクラスターをサポートしていません。
+
+DocumentDB 4.0 でも LibreChat は動作しますが、OAuth ID、生成されたコードファイル、外部グループ ID の一意性を強制することはできません。LibreChat は起動時に、失敗したインデックスの構築をログに記録します。バージョン 5.0 以降のインスタンスベースのクラスターは、これらのチェックに必要な[部分インデックス](https://docs.aws.amazon.com/documentdb/latest/devguide/partial-index.html)をサポートしています。
+
+デフォルトでは、LibreChat は起動時にインデックスを作成します。DocumentDB のデータベースを移行するために `Model.syncIndexes()` を実行しないでください。DocumentDB がサポートしているのは一部の `collMod` 操作のみです。
+
+### People search and query planner version [#people-search-and-query-planner-version]
+
+もし人物の検索が遅い場合は、クラスターのクエリプランナーのバージョンを確認してください。これはユーザー、グループ、プリンシパルのピッカー、管理者のユーザー検索、およびボットマネージャーの検索に影響します。
+
+- **DocumentDB 5.0** でエンジンパッチ `3.0.15902` 以降を使用している場合、[クエリプランナー v2](https://docs.aws.amazon.com/documentdb/latest/devguide/query-planner.html) がサポートされます。クラスターパラメータ `plannerVersion` を `2.0` に設定し、**Apply immediately** を選択すると、ヒントを指定しなくてもプレフィックス検索でインデックスを使用できるようになります。
+- **DocumentDB 8.0** は、デフォルトで [planner v3](https://docs.aws.amazon.com/documentdb/latest/devguide/query-planner-v3.html) を使用します。
+- **DocumentDB 4.0** にはプランナー v1 しかないため、人物検索ではコレクション全体をスキャンしてしまいます。
+
+LibreChatは、検索トークン配列に対する単語の前方一致を、`$or`クエリ内の各フィールドごとにアンカー付きの`$regex`で行います。Planner v1では、`$regex`でインデックスを使用するために`hint()`が必要です。ヒントで指定できるインデックスは1つだけのため、検索はコレクション全体をスキャンします(`COLLSCAN`)。
+
+起動時に、LibreChat は `users` と `groups` の検索トークンインデックスを確認します。それぞれのコレクションについて、これらのインデックスが存在する場合、LibreChat は `explain('queryPlanner')` を呼び出し、人物検索のクエリプランを、実際には実行せずに取得します。
+
+選択されたプランがコレクションをスキャンする場合、LibreChat は利用可能であれば `queryPlanner.plannerVersion` を含む `[SearchTokenMigration]` 警告をログに出力します。バージョンが `1` であるか、バージョン情報がない場合、この警告では DocumentDB クラスターパラメーターの変更を推奨します。
+
+<span id="note" className="scroll-m-28" />
+
+## 古いプロセッサ [#older-processors]
+
+付属の Compose ファイルは `docker.io/library/mongo:8.0.20` を使用します。x86-64 では、MongoDB 5.0 以降は AVX が必要です。プロセッサが AVX をサポートしていない場合、または仮想マシンで AVX が非表示になっている場合、MongoDB は起動しません。ARM64 では、[MongoDB は ARMv8.2-A 以降を必要とします](https://www.mongodb.com/docs/manual/administration/production-notes/)。
+
+<Callout type="warning" title="既存のデータを保護する">
+  イメージを変更する前に、必ずデータベースをバックアップしてください。MongoDB 8.0 の `data-node` ディレクトリを古いイメージで読み込ませることは、決して行わないでください。MongoDB Community Edition は[バイナリのダウングレードをサポートしていません](https://www.mongodb.com/docs/v8.0/release-notes/8.0-downgrade/)。
+</Callout>
+
+もしお使いの CPU がこれらの要件を満たしていない場合は、[別のホストの MongoDB に接続](#connect-your-own-database)してください。
+
+x86 で AVX 非対応の古いプロセッサでは、`docker-compose.override.yml.example` で `docker.io/library/mongo:4.4.18` が指定されています。[MongoDB 4.4 は 2024 年 2 月にサポート終了(EOL)を迎えました](https://www.mongodb.com/legal/support-policy/lifecycles)。このイメージを [`docker-compose.override.yml`](/docs/configuration/docker_override) の `services.mongodb.image` に使用するのは、新規かつ空のデータベースの場合に限ってください。

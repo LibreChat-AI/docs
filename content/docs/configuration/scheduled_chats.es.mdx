@@ -1,0 +1,189 @@
+---
+title: Chats programados
+seoTitle: Habilitar y configurar chats programados en LibreChat
+icon: CalendarClock
+description: >-
+  Activa los Chats programados, define límites y reglas de proyecto, permite el
+  acceso MCP desatendido y cumple los requisitos de Redis y del checkpointer.
+---
+
+[Chats programados](/docs/features/scheduled_chats) son experimentales y están desactivados hasta que decida habilitarlos. Las ejecuciones programadas utilizan recursos de modelos, herramientas e Intérprete de código mientras nadie las supervisa, así que revise los requisitos de despliegue que se indican a continuación antes de activarlos.
+
+<ThemeImage
+  light="/images/user_guides/automations/automations-panel-menu-light.webp"
+  dark="/images/user_guides/automations/automations-panel-menu-dark.webp"
+  alt="Panel lateral de Automatizaciones que muestra los horarios activos y pausados con puntos de estado en sus iconos de reloj y un menú de Más opciones abierto con las opciones Editar, Desactivar, Ejecutar ahora y Eliminar"
+/>
+
+## Habilitar [#enable]
+
+Añade `interface.schedules` a `librechat.yaml` y reinicia LibreChat:
+
+```yaml filename="librechat.yaml"
+interface:
+  schedules:
+    use: true
+    create: true
+    maxPerUser: 10
+    minIntervalMinutes: 60
+    autoDisableAfterFailures: 5
+    fireConcurrency: 5
+    requireProject: false
+    # projectId: '000000000000000000000000'
+```
+
+`use` y `create` asignan los permisos de `SCHEDULES` para los roles integrados `USER` y `ADMIN` al iniciar y cuando un administrador recarga `librechat.yaml` desde el Panel de administración. Las claves explícitas se vuelven a escribir en cada inicio y recarga, por lo que los cambios realizados por rol en el [Panel de administración](/docs/features/admin_panel) solo se mantienen mientras la clave se omita de `librechat.yaml`. `use` permite a un usuario ver sus programaciones, y `create` también le permite crearlas, editarlas, habilitarlas, ejecutarlas y eliminarlas.
+
+Las claves restantes establecen los límites de ejecución.
+
+<OptionTable
+  options={[
+    ['maxPerUser', 'Number', 'Máximo de programaciones que cada usuario puede tener, contando las deshabilitadas (las programaciones finalizadas no cuentan). Establézcalo en 0 para impedir la creación.', '10'],
+    ['minIntervalMinutes', 'Number', 'Intervalo mínimo permitido entre dos ejecuciones de una misma programación. Se aplica a todas las frecuencias, incluido el cron personalizado.', '60'],
+    ['autoDisableAfterFailures', 'Number', 'Ejecuciones fallidas consecutivas antes de que una programación se desactive automáticamente.', '5'],
+    ['fireConcurrency', 'Number', 'Máximo de ejecuciones programadas admitidas al mismo tiempo en todo el despliegue.', '5'],
+    ['requireProject', 'Boolean', 'Todo horario debe resolverse a un Chat Project, lo cual se verifica al guardarlo y antes de cada ejecución.', 'false'],
+    ['projectId', 'String', 'Fija cada conversación programada a un único Proyecto de Chat e implica requireProject.', ''],
+  ]}
+/>
+
+`schedules: true` habilita la función con estos valores predeterminados. Establecer `schedules: false` o `use: false` desactiva las programaciones en todo el despliegue, y las anulaciones por rol, grupo o usuario no pueden revertirlo.
+
+Las reglas del proyecto se vuelven a verificar antes de cada ejecución. Si una programación deja de cumplir `requireProject`, o si su proyecto fue eliminado, se desactiva automáticamente en lugar de iniciar un chat sin alcance.
+
+Un `projectId` a nivel de despliegue funciona para cualquier persona que pueda abrir ese Proyecto de Chat (su propietario o cualquiera con quien esté compartido). Configure `projectId` en las anulaciones por rol, grupo o usuario cuando los propietarios necesiten destinos diferentes.
+
+Para obtener la lista completa de campos, incluidos `admissionConcurrency`, `mcpPreflightConcurrency`, `mcpPreflightTimeoutMs`, `once.keepDays` y `history.pageSize` / `history.maxPageSize`, consulta [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules).
+
+## Ejecuciones perdidas [#missed-runs]
+
+Antes de la v0.9.0, una ejecución que no podía iniciarse en un plazo de 15 minutos se omitía, dejando solo una línea en el registro del servidor.
+
+Desde la v0.9.0, cuando todas las ranuras de ejecución están ocupadas, una programación pendiente espera y se inicia en cuanto se libera una ranura:
+
+- **Horarios repetitivos:** espere hasta `startWithinMinutes` (por defecto `60` minutos, rango de `5` a `1440`, en [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules)). La espera no se puede desactivar, ya que el mínimo es `5` minutos; aumente `fireConcurrency` (por defecto `5`) para añadir ranuras.
+- **Programaciones de una sola vez:** en su lugar, espere hasta `once.lateMinutes` (`1440` minutos por defecto; los valores inferiores a `2` siguen teniendo una ventana de puntualidad de 2 minutos).
+- **Orden de turnos:** los espacios libres se asignan primero al usuario con menos ejecuciones activas y, después, a quien haya esperado más tiempo. Una programación conserva su turno si su próxima fecha de vencimiento llega mientras está en espera.
+
+Lo que LibreChat registra después depende de si la ejecución se inicia a tiempo:
+
+- **Las ejecuciones atrasadas que comienzan dentro de su ventana:** para los horarios repetitivos, también se enumeran hasta las 12 horas de ejecución pasadas más recientes (antes de cualquier último día). Los horarios de una sola vez no tienen horas posteriores que pasar por alto.
+- **Tiempos pasados mientras una ejecución tardía esperaba:** los tiempos en los que se observó que todos los espacios estaban ocupados aparecen como **Omitida** (**La ejecución anterior seguía esperando**). Otros tiempos pasados, como el tiempo de inactividad del servidor, aparecen como **Perdida** (**No se inició a tiempo**). Ninguno de los dos reemplaza la última ejecución de la tarjeta ni cuenta para `autoDisableAfterFailures`.
+- **Ventana sin inicio:** LibreChat registra una única entrada **Missed** para la primera hora programada vencida y omite las horas perdidas anteriores. El motivo es **No free run slot in time** si todas las ranuras estaban ocupadas desde que venció y dentro de los últimos 5 minutos. De lo contrario, el motivo es **Not started in time**.
+- **Estado de la programación tras una ejecución perdida:** las programaciones repetitivas permanecen activas y pasan a la primera hora que aún esté dentro de `startWithinMinutes` o a la siguiente hora futura (o finalizan al superar su último día). Las programaciones de una sola vez finalizan como perdidas. Las ejecuciones perdidas nunca cuentan para `autoDisableAfterFailures`.
+- **Horario desactivado:** no aparece nada en la lista.
+
+Cómo un servidor terminado de forma forzada libera sus espacios de programación depende de tu configuración de Redis y de los leases:
+
+| Configuración | Cuándo se liberan los slots tras un cierre forzado |
+| --- | --- |
+| Streams de Redis y [`endpoints.agents.redisGenerationLease`](/docs/configuration/librechat_yaml/object_structure/agents#redisgenerationlease) habilitado (por defecto), la ejecución ya ha comenzado | Otro servidor finaliza la ejecución después de `ttlMs` más `recoverAfterMs` (40 segundos por defecto, comprobado cada 15 segundos). |
+| Misma configuración, el servidor murió antes de su primer lease | Otro servidor libera el slot después de `startWithinMs` (2 minutos por defecto, más el barrido de 15 segundos). |
+| Sin streams de Redis (por ejemplo, `SCHEDULES_SINGLE_PROCESS=true`), o el servidor murió antes de crear un job de Redis sin entrega fallida | El servidor caído retiene sus slots de programación durante hasta 30 minutos. |
+| `redisGenerationLease: false` | Ningún otro servidor finaliza automáticamente sus ejecuciones de Redis. |
+
+Si los propietarios de los programas siguen viendo **Missed**, solucione el problema según el motivo mostrado:
+
+- **Sin ranura de ejecución libre a tiempo:** todas las ranuras por debajo de `fireConcurrency` (valor predeterminado `5`) estaban ocupadas con ejecuciones programadas o ejecuciones de **Run now**. Aumente `fireConcurrency` o `startWithinMinutes`, distribuya las programaciones en diferentes horarios o revise si hay ejecuciones muy largas.
+- **Límites por usuario en las ranuras:** la opción **Ejecutar ahora** de una programación también usa una de las ranuras de chat del propietario cuando `LIMIT_CONCURRENT_MESSAGES` está activado. Un rol, grupo o anulación de usuario también puede establecer un `fireConcurrency` más bajo para usuarios específicos.
+- **No iniciado a tiempo:** confirme que LibreChat estaba en ejecución y que las programaciones no se detuvieron con `SCHEDULES_DISABLED` ni con `interface.schedules: false`. Este motivo también aparece para las horas que pasaron antes de que comenzara una ejecución tardía cuando los espacios no estaban llenos.
+- **Lectura de los registros del servidor:** el registro omite el nombre de la programación y la causa, mostrando `[schedules] Protected worker diagnostic (details withheld)`. Una entrada de tipo `error` de ese tipo cerca de la hora programada sigue confirmando un fallo del planificador.
+
+### Actualizar con ejecuciones en espera [#upgrading-with-waiting-runs]
+
+Mientras los servidores anteriores a v0.9.0 se ejecuten junto con versiones más recientes, los servidores antiguos seguirán marcando como omitidas las programaciones con más de 15 minutos de retraso. Detenga todos los servidores antiguos antes de iniciar los nuevos, o actualice durante un período de poca actividad.
+
+## Acceso MCP desatendido [#unattended-mcp-access]
+
+Antes de que comience una ejecución, LibreChat comprueba cada herramienta MCP requerida por el agente programado y sus subagentes. Nunca se espera a un servidor que necesita que el usuario inicie sesión o configure ajustes; consulta [servidores MCP que necesitan inicio de sesión](/docs/user_guides/automations#mcp-servers-that-need-a-sign-in).
+
+Desde la v0.9.0, una programación vencida espera hasta [`interface.schedules.mcpWaitMinutes`](/docs/configuration/librechat_yaml/object_structure/interface#schedules) (entero `0` a `60`, por defecto `5`; `0` omite la espera) a que un servidor inaccesible responda. Vuelve a comprobarlo aproximadamente una vez por minuto. Tras la espera, se ejecuta sin el servidor o omite la ejecución según la opción **Si una herramienta no está disponible**.
+
+Esa espera está limitada a la mitad de `startWithinMinutes` (o `once.lateMinutes` para programaciones de una sola vez). LibreChat no vuelve a esperar si el mismo servidor ya no estaba accesible en la ejecución anterior.
+
+Para permitir que los usuarios autoricen herramientas MCP para ejecuciones desatendidas, configura `interface.schedules.mcpConsent`:
+
+| Clave | Detalles |
+| --- | --- |
+| `mcpConsent.enabled` | Activa la autorización MCP desatendida. |
+| `mcpConsent.maxLifetimeHours` | Limita la duración de una autorización, de `1` a `8760` horas (valor predeterminado `168`). |
+| `mcpConsent.resources` | Enumera los recursos MCP que los propietarios pueden autorizar. Consulta [`schedules.mcpConsent.resources`](/docs/configuration/librechat_yaml/object_structure/interface#schedulesmcpconsentresources). |
+| `mcpConsent.requireAfter` | Marca de tiempo entre comillas con zona horaria, como `'2027-01-31T00:00:00Z'`. Después de este momento, las programaciones no autorizadas no pueden usar herramientas MCP; sin este valor, las programaciones existentes siguen ejecutándose hasta que se editen. |
+| `mcpConsent.renewOnSignIn` | Desde la v0.9.0, valor predeterminado `true` (en [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules)). Renueva el acceso sin pausar y sin cambios concedido durante al menos `168` horas (o `maxLifetimeHours`, si es menor) al iniciar sesión de nuevo, no al actualizar una sesión de pestaña. |
+| `mcpReceiptRetry.baseMs`, `mcpReceiptRetry.maxMs` | Establecen el retroceso de reintentos para los recibos de consentimiento (valores predeterminados `250` ms y `30000` ms). |
+
+Cuando `mcpConsent.renewOnSignIn` está habilitado, volver a iniciar sesión también reactiva una programación si se detuvo únicamente porque su acceso caducó. Configure la concurrencia y el tiempo de espera por inicio de sesión en [`endpoints.agents.signInRenewal`](/docs/configuration/librechat_yaml/object_structure/agents#signinrenewal).
+
+Una vez habilitado, los propietarios de las programaciones autorizan las herramientas en **Autorización MCP programada** dentro del editor de programaciones. Consulta [Servidores MCP que requieren inicio de sesión](/docs/user_guides/automations#mcp-servers-that-need-a-sign-in) para ver los pasos del usuario.
+
+Los propietarios pueden elegir servidores y herramientas específicos, el agente completo, un servidor completo o las Skills como un único elemento (que abarca las incorporaciones posteriores). La autorización cubre solo esa selección hasta su fecha límite, incluidas las herramientas de escritura si el propietario lo permite.
+
+Cada agente puede autorizar hasta 1,000 herramientas y habilidades (256 por agente en cada servidor MCP declarado). Las selecciones más grandes se rechazan con un mensaje claro.
+
+### Acceso a herramientas mediante disparador de eventos [#event-trigger-tool-access]
+
+Los disparadores de eventos siempre requieren acceso explícito mediante el nombre de una herramienta o habilidad individual. No se necesita ninguna clave de configuración para activar esta función.
+
+**Ejecutar todo el agente** no se ofrece para los disparadores de eventos. Guardar un disparador o confirmar en **Acceso a herramientas** renueva el acceso almacenado; consulta [Permitir las herramientas del agente](/docs/user_guides/event_triggers#allow-the-agents-tools).
+
+<ThemeImage
+  light="/images/user_guides/automations/event-tool-access-light.webp"
+  dark="/images/user_guides/automations/event-tool-access-dark.webp"
+  alt="Diálogo de acceso a herramientas para un disparador de eventos que muestra el estado Autorizado con la marca de tiempo Permitido hasta, casillas de verificación por herramienta bajo Herramientas, Duración de la autorización (horas), Se renueva cada vez que inicias sesión, y los botones Confirmar autorización y Revocar autorización"
+  width={460}
+/>
+
+- **Renovación al iniciar sesión:** habilitada por defecto mediante [`endpoints.agents.events.renewGrantsOnSignIn`](/docs/configuration/librechat_yaml/object_structure/agents#eventsrenewgrantsonsignin) (`true`). Un nuevo inicio de sesión (no una sesión de pestaña actualizada) renueva los disparadores habilitados (y los suspendidos por el servidor, que permanecen suspendidos) que tengan concedido un plazo de al menos 168 horas, o el tiempo máximo permitido si es menor.
+- **Exclusiones de renovación:** los disparadores que fueron revocados o modificados, o que todavía tienen acceso a todo el agente o a todo el grupo, no se renuevan al iniciar sesión. Para ambos tipos de programación, tanto los disparadores de programación como los de eventos, la concurrencia por inicio de sesión y el tiempo total se rigen por [`endpoints.agents.signInRenewal`](/docs/configuration/librechat_yaml/object_structure/agents#signinrenewal).
+- **Límites de selección:** hasta **1,000** herramientas y habilidades por agente y **100** agentes (incluidos los subagentes) por disparador, durante como máximo **168 horas** (7 días). Elegir más de esto se rechaza sin guardar.
+- **Límites de listado y de claves API:** una lista de servidores o de skills con más de 1,000 elementos se considera imposible de listar. Las claves API de agentes y las herramientas seleccionadas en un servidor MCP declarado mantienen el límite de **256** por agente y servidor.
+- **Tiempo de espera al listar servidores:** cuando el agente de un disparador selecciona un servidor MCP completo que no está en caché, la lista usa [`mcpSettings.catalogRecovery.discoveryTimeoutMs`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#catalogrecovery) (valor predeterminado `3000` ms) como tiempo de espera por paso para inspeccionar servidores, cargar configuraciones y listar herramientas.
+- **Actualizaciones progresivas:** termina de actualizar todos los servidores antes de que los usuarios creen o guarden disparadores de eventos. Consulta [Actualización y despliegues progresivos](/docs/configuration/upgrade#details-for-some-setups).
+
+### Servidores que actúan como el usuario [#servers-that-act-as-the-user]
+
+Un servidor MCP que utiliza [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo) necesita el inicio de sesión del propietario de la programación mientras este no está presente. Active el [inicio de sesión en segundo plano](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in) en `librechat.yaml`:
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['automations']
+```
+
+`automations` abarca tanto los programas como los disparadores de eventos. Una vez habilitados, cada programa y disparador de eventos propiedad de un usuario de OpenID requiere un inicio de sesión almacenado, con o sin MCP. Con [`require: whenNeeded`](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in#ask-for-it-only-when-a-run-needs-it), solo los que usan el token del usuario lo requieren. Los usuarios almacenan uno en **Settings > Integrations > Background sign-in**; consulte [Background sign-in](/docs/user_guides/automations#background-sign-in).
+
+- Con el inicio de sesión en segundo plano desactivado, el mensaje para un servidor MCP `obo` solicita a un administrador que lo configure para los programas; volver a conectar el servidor en el chat no resuelve el problema.
+- Con el inicio de sesión en segundo plano activado, **Omitir la ejecución** seleccionado en **Si una herramienta no está disponible**, y sin ningún inicio de sesión almacenado, al guardar o activar la programación se le indica al usuario que inicie sesión en **Configuración > Integraciones**.
+
+Cerrar la sesión elimina el inicio de sesión almacenado. También caduca después de `maxAgeDays` (por defecto `30`) o después de `idleDays` (por defecto `14`) sin una ejecución, por lo que conviene que `idleDays` sea mayor que el intervalo entre ejecuciones. Dejar `runs` sin definir también incluye `channels` para los [canales de agente](/docs/features/agent_channels) por usuario.
+
+Un servidor que envía `{{LIBRECHAT_OPENID_ACCESS_TOKEN}}` como su token de portador no puede ser usado por una programación, con o sin un inicio de sesión almacenado. Su mensaje pide al usuario que un administrador configure un proveedor de credenciales renovables y señala que volver a conectarse en el chat no lo solucionará.
+
+## Horarios de chat fijos [#fixed-chat-schedules]
+
+Por defecto, cada ejecución programada inicia una nueva conversación. Para permitir que las programaciones continúen una conversación existente con el agente, habilite ambas claves en [`interface.schedules`](/docs/configuration/librechat_yaml/object_structure/interface#schedules) (ambas tienen `false` como valor predeterminado):
+
+- `interface.schedules.fixed: true` habilita la opción de elegir un chat existente en **Chat destination** al crear una programación.
+- `interface.schedules.fixedDispatch: true` habilita el envío de ejecuciones a chats fijos en toda la implementación.
+
+Actualice y vacíe los programadores y escritores de chat más antiguos antes de habilitar `fixedDispatch`, y use flujos de Redis compartidos entre réplicas, además de un checkpointer compartido y duradero para las ejecuciones que puedan pausarse. Antes de deshabilitar `fixedDispatch` o hacer una reversión a una versión anterior, detenga las nuevas ejecuciones, finalice o detenga las ejecuciones fijas activas y vacíe las escrituras mientras la barrera de escritura de la conversación sigue activa.
+
+## Requisitos de despliegue [#deployment-requirements]
+
+Desde la v0.9.0, `filters.messages.pii.action: redact` reemplaza las coincidencias en los prompts de programación, los prompts de suscripción y los datos de eventos de suscripción. Consulta [Redacción](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction).
+
+Los chats programados se coordinan mediante arrendamientos (leases) de MongoDB, de modo que varias réplicas pueden compartir el trabajo. También requieren:
+
+- **Redis streams en despliegues con múltiples réplicas:** establezca `USE_REDIS=true` (con `USE_REDIS_STREAMS` sin definir o en `true`). Establecer `USE_REDIS_STREAMS=true` sin `USE_REDIS=true` recurre a streams en memoria y, sin streams compartidos, guardar una programación falla en lugar de iniciar un trabajo que otra réplica no podría reanudar o detener.
+- **Un checkpointer duradero para agentes que pueden pausarse**: los agentes que usan Ask User o la aprobación de herramientas necesitan Redis streams y un checkpointer compartido, incluso en un solo proceso. El [`checkpointer`](/docs/configuration/librechat_yaml/object_structure/agents#checkpointer) predeterminado de MongoDB funciona; `type: memory` no.
+- **Comportamiento cuando falta alguno de los dos:** la ejecución se inicia igualmente, pero no puede pausarse. Ask User se omite y las herramientas que requieren aprobación son rechazadas.
+- **El punto de entrada estándar del servidor:** el punto de entrada agrupado (clúster) experimental heredado no inicia el motor de programación.
+
+Dos variables de entorno controlan el motor (también listadas en [dotenv](/docs/configuration/dotenv#scheduled-chats)):
+
+<OptionTable
+  options={[
+    ['SCHEDULES_SINGLE_PROCESS', 'Boolean', 'Permite Chats programados sin Redis. Actívelo solo cuando la implementación ejecute realmente un único proceso de LibreChat.', '# SCHEDULES_SINGLE_PROCESS=true'],
+    ['SCHEDULES_DISABLED', 'Boolean', 'Parada de emergencia tanto para las ejecuciones automáticas como para Ejecutar ahora. Las programaciones se conservan, no se eliminan.', '# SCHEDULES_DISABLED=true'],
+  ]}
+/>

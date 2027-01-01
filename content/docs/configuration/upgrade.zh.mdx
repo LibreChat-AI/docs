@@ -1,0 +1,436 @@
+---
+title: 升级与滚动部署
+seoTitle: '升级 LibreChat:检查、滚动部署、回滚'
+icon: RefreshCw
+description: '升级 LibreChat 的安全之道:升级前需检查的事项、滚动部署的兼容性开关,以及迁移后可回滚的范围'
+---
+
+升级到 v0.9.0 之后的版本?在开始之前,请先查看[首次清理可以删除哪些文件](#file-cleanup-after-v090),即使您跳过了 v0.9.0 也请这样做。
+
+## 准备迎接 v0.9.0 [#preparing-for-v090]
+
+### 升级之前 [#before-you-upgrade]
+
+以下每一项都可能导致现有安装的登录、工具、流量或数据访问中断。如果某项与您的设置无关,请跳过。[部分设置的详细信息](#details-for-some-setups)涵盖 LDAP 和 SAML、自定义 endpoint、agent 密钥、脱敏等内容。
+
+1. **所有人:** 请备份 [MongoDB](/docs/configuration/mongodb#where-the-data-is)(需要 4.4 或更高版本)、`librechat.yaml` 以及加密凭据。
+   - 在自定义的 Docker Compose 文件中,请将 API 服务的 `stop_grace_period` 设置为大于 60 秒(随附的文件使用 `75s`),以便正在进行的运行任务能够完成。
+   - 如果您自己的 Compose 文件或 `docker run` 命令中仍然使用 `clickhouse/librechat-admin-panel`,请将其更改为 `librechat-ai/librechat-admin-panel`:旧地址已不再接收更新,并且不会显示任何错误。
+   - 在新版本接收流量之前，停止所有 v0.8.9 服务器；不要同时运行两个版本。在人们使用回收站之前，停止所有 v0.8.9 服务器：旧服务器仍会显示并使用已移入回收站的文件，而 v0.9.0 默认会在 30 天后永久删除这些文件（`fileTrashRetentionDays`），即使有人在旧服务器上再次使用过它们。
+   - Helm chart 默认会逐个替换 Pod,因此在运行 `helm upgrade` 之前,请先将 LibreChat 部署的副本数缩放为 `0`。
+   - 仅在切换到版本 v0.9.0 时,才在 `librechat.yaml` 中添加新增的设置,因为 v0.8.9 无法启动其中的许多设置。请参阅[已更改的默认值](/changelog/config_v1.3.20#changed-defaults)。
+   - `endpoints.openAI.addParams.useResponsesApi` 只接受不带引号的 `true` 或 `false`。任何其他值都会导致启动中止。
+   - 从 `MONGO_URI` 中移除 `useNewUrlParser` 和 `useUnifiedTopology`。这两个参数已不再起作用,LibreChat 会忽略它们并输出警告。
+2. **LibreChat 运行在反向代理或 Ingress 之后:** 将 `TRUST_PROXY` 设置为代理的数量。默认值现已从 `1` 改为 `0`。若未设置该项,速率限制和封禁会将所有用户视为同一个用户,并且通过 HTTPS 进行的 OpenID 登录可能会失败。参见 [trust proxy](/docs/configuration/dotenv#trust-proxy)。
+   - `docker-compose.yml` 本身已设置 `0`，因此 `.env` 中的值在该文件中不会生效。请在 [Compose 覆盖文件](/docs/configuration/docker_override) 中进行设置。
+   - `deploy-compose.yml` 为其自身的 Nginx 设置了 `1`，并且不再发布端口 3080。默认情况下，请通过端口 80 上的 Nginx 访问 LibreChat；如果在那里配置了 TLS，则通过端口 443 访问。如果前面运行着 TLS 代理，也请更新 Nginx。参见[已移除的设置和新要求](/changelog/config_v1.3.20#removed-settings-and-new-requirements)。
+   - Helm Chart 未设置 `TRUST_PROXY`。请将其添加到 `librechat.configEnv` 下。
+   - 如果不使用代理,请设置 `TRUST_PROXY=0`。从 v0.8.9 复制过来的 `.env` 文件仍将其设置为 `1`。
+3. **MCP 服务器或 Actions 使用私有地址**(例如 Docker 服务名称):请将每个私有 `host:port` 添加到 `librechat.yaml` 中的 `mcpSettings.allowedAddresses` 或 `actions.allowedAddresses`,包括 Action 的私有 OAuth 授权端点和令牌端点。如果你设置了 `allowedDomains`,每个主机还必须匹配其中的某条规则。
+   - 如果 MCP 服务器的 URL 主机名由每个用户或每次请求单独填写，并且会发送共享密钥或请求头，请将其域名添加到 `mcpSettings.allowedDomains` 中。参见[出站请求与登录](/changelog/config_v1.3.20#outbound-requests-and-sign-in)。
+4. **People sign in through a provider:** check these [登录规则](/changelog/config_v1.3.20#outbound-requests-and-sign-in).
+   - OpenID 角色从访问令牌中读取时，仅当令牌的 `aud` 包含在 `OPENID_ROLE_TOKEN_AUDIENCE` 中时才会生效。若未设置该变量，则依次使用 `OPENID_AUDIENCE`，然后是 `OPENID_CLIENT_ID`。
+   - OpenID 和社交登录仅在提供方报告邮箱已验证时,才会通过邮箱匹配现有账户。已持有该提供方用户 ID 的账户不受影响。
+   - SAML 登录必须从 LibreChat 发起。将仪表板磁贴指向 `${DOMAIN_SERVER}/oauth/saml`,跨站回调使用 HTTPS,并在各 API 副本之间共享 Redis 缓存和 `SAML_SESSION_SECRET`。
+   - 使用密码登录需要已保存的密码和本地账户（包括没有提供方信息的旧记录）；已关联其他提供方的账户则使用该提供方登录。
+   - **LDAP 与管理面板:** 当同时设置了 `LDAP_URL` 和 `LDAP_USER_SEARCH_BASE` 时,管理面板的密码登录将改为通过 LDAP 进行身份验证,而不再使用本地账户,因此本地管理员账户在此处将被拒绝登录。升级之前,请确保某个 LDAP 用户或已配置的 SSO 用户拥有管理员权限。请参阅 [管理面板](/docs/configuration/admin_panel#single-sign-on) 和 [LDAP/AD](/docs/configuration/authentication/ldap)。
+5. **共享代理使用 LibreChat 中创建的 MCP 服务器:** 所有服务器都运行新版本后,请备份数据库,然后运行 `npm run migrate:agent-mcp-grants:dry-run`,再运行 `npm run migrate:agent-mcp-grants`。
+   - **Docker:** 在 API 容器中从 `/app` 目录运行两者,例如 `docker compose exec -w /app api npm run migrate:agent-mcp-grants:dry-run`。
+   - **Kubernetes:** 设置一个可写的日志目录,因为容器无法在 `/app` 中创建日志:`kubectl exec deploy/<your LibreChat deployment> -- sh -c 'cd /app && LIBRECHAT_LOG_DIR=/tmp/logs npm run migrate:agent-mcp-grants:dry-run'`。
+   - **使用 Redis 时:**该命令在打印报告后可能保持运行;可使用 Ctrl+C 停止它。
+   - **需要迁移的原因:** 智能体现在只有在其所有者能够使用某服务器时才会与该服务器共享,而 v0.8.9 版本的智能体缺少这一记录。在完成迁移之前,仅通过该智能体访问此服务器的用户将无法获得其工具。请参阅 [通过共享智能体访问的 MCP 服务器](/changelog/config_v1.3.20#mcp-servers-reached-through-a-shared-agent)。
+6. **您使用 OpenAI 或 Azure Assistants 端点:** 在升级之前,请先将助手重建为 [智能体](/docs/features/agents),因为这些端点已被移除。自定义端点不能使用 `Assistants` 或 `azureAssistants` 这些名称(无论大小写如何)。旧聊天记录仍可查看,但无法继续对话。请参阅 [已移除的设置和新要求](/changelog/config_v1.3.20#removed-settings-and-new-requirements)。
+7. **当 `modelSpecs.enforce` 已开启且 `modelSpecs.list` 非空时:** 对于通过 API 密钥、A2A 或 Slack 直接调用的每个代理,都需要包含一个带有其 `preset.agent_id` 的 Agents 规格(使用 `showInMenu: false` 可将其从菜单中隐藏)。[Agent API 与集成](/changelog/config_v1.3.20#agent-api-and-integrations)会跳过对被其他代理调用的代理的此项检查。
+8. **管理面板中保存的设置**包含私有地址、`${MY_KEY}` 之类的变量或代码环境时,请在 `librechat.yaml` 中添加对应的条目(对于变量,还需添加 `envDestinations` 配对,除非 `librechat.yaml`、内置提供商映射或平台管理员保存的配置已经涵盖这些变量)。没有匹配项的条目将被省略。请参阅[管理面板中保存的设置](/changelog/config_v1.3.20#settings-saved-in-the-admin-panel)。
+9. **你使用了 Slack 应用:** 对于任何拥有独立 Slack 机器人令牌的频道,请检查是否已启用 `users:read` 权限;如果您是新添加该权限,请在 Slack 中重新安装该应用(如果不添加,该频道将停止响应;共享工作区应用不受影响)。
+
+   对于 v0.8.9 及以上版本的 Slack 应用,还需添加新的 [机器人权限范围](/docs/features/agent_channels/slack#slack-app-permissions),重新安装该应用,并在更新渠道网关之前先更新服务器。
+
+   如果您在 v0.8.9 版本中使用过 Slack,并计划在同一个应用中添加第二个工作区,请先运行 `npm run migrate:slack-workspaces:dry-run`。如果输出结果中 `legacyIndex` 为 true,请在确认不再有旧版服务器运行后,执行 `npm run migrate:slack-workspaces -- --writers-upgraded`。
+
+可选操作,适用于 Agent Marketplace 中的 **Popular** 排序:如果启动日志中提到 `AgentFavoriteCountMigration`,请运行 `npm run migrate:agent-favorite-counts:dry-run` 和 `npm run migrate:agent-favorite-counts`。在此之前,LibreChat 会逐页统计收藏数。该警告不会阻止启动。
+
+使用 [Docker](/docs/local/docker#updating-librechat) 或 [Helm](/docs/local/helm_chart) 进行更新。如果您运行多个 LibreChat 服务器,请在它们之间共享 [Redis](/docs/configuration/redis)。
+
+在回退到 v0.8.9 之前:
+
+1. 关闭或删除尚未完成的一次性计划任务，以及带有结束日期的重复计划任务。v0.8.9 会将一次性计划任务视为每年一次的计划任务，并忽略结束日期。
+2. 将回收站中您想保留的文件恢复即可。在 v0.8.9 中,留在回收站里的文件会重新变得可见且可用,包括通过共享代理和链接访问,对于原本已有访问权限的用户同样如此。
+3. 停止所有新服务器,并从第 1 步中恢复备份。如果您使用 Redis,还需清除 `ROLES` 缓存。
+
+如果您保留数据库,并在之后再次升级,请检查内置 `USER` 和 `ADMIN` 角色的权限。v0.9.0 中新增的权限(例如 Projects)将恢复为默认值。
+
+升级之后,请在服务器日志中搜索 `is not available`、`Summarization is disabled for agents on` 和 `Not connecting`。每一行日志都会指明需要检查的设置项。
+
+有关其他启动、登录、配置或迁移错误，请参阅[故障排除](/docs/configuration/troubleshooting)。
+
+### 需要了解的信息 [#good-to-know]
+
+[Config v1.3.21](/changelog/config_v1.3.21) 列出了 v0.9.0-rc1 之后新增的设置,[Config v1.3.20](/changelog/config_v1.3.20) 则列出了自 v0.8.9 以来的其他新增设置和更改的默认值。这些变化是用户最容易注意到的。
+
+**在应用中**
+
+- 来自其他站点的图片只有在聊天中点击后才会加载。
+- 管理员默认可以看到 [Insights](/docs/features/insights),除非你设置 `interface.insights: false` 并保持 `ENABLE_INSIGHTS` 关闭。
+- 对于没有保存偏好的用户,**MCP Servers** 默认不会固定显示,除非 `interface.defaultPinnedTools` 中包含 `mcp` 或某个已配置的服务器名称。
+- 以 `submit=true` 结尾的链接会将提示词填入输入框,但不会自动发送。设置 `interface.autoSubmitFromUrl: true` 即可使其自动发送。
+- 已删除的文件会在[回收站](/docs/features/my_files#delete-files-and-use-trash)中保留 30 天。可通过 `fileTrashRetentionDays` 进行更改。
+- 创建者在 **Selected** 下选定的技能，默认对所有使用该智能体且有权访问这些技能的用户生效，除非用户明确将某项技能关闭。参见[更改的默认设置](/changelog/config_v1.3.20#changed-defaults)。
+- 自定义角色需要启用 **Allow using Skills**,Agent 中的技能才能加载。请参阅[自定义角色](/docs/configuration/access_control#turn-on-skills-for-a-custom-role)。
+- 等待回答或审批的对话在升级后仍会继续。
+
+**Agents API 与 Slack**
+
+- 一个用户或 API 密钥每分钟最多可以启动 40 次运行，一个用户同时最多可以运行 10 次。超出此限制，或余额耗尽时，API 会返回 `429`。参见 [Agent API and integrations](/changelog/config_v1.3.20#agent-api-and-integrations)。
+- 请求中的 `temperature`、`top_p`、惩罚项、输出长度上限、`instructions` 和 `reasoning.effort` 的取值会生效。超出范围的值将返回 `400`。参见[为单次请求更改设置](/docs/features/agents_api#change-settings-for-one-request)。
+- 通过 API 或事件启动的 Agent 在其所有者启用该功能之前不会获得记忆，除非它们具有记忆工具。请参阅 [记忆](/changelog/config_v1.3.20#memories)。
+- Slack 以原生 AI 应用的形式运行。在启用原生会话(默认设置)时,组织级和手动创建的 Slack 应用都会请求 `assistant:write` 权限范围。请参阅[已更改的默认值](/changelog/config_v1.3.20#changed-defaults)。
+
+**文件、模型与代理**
+
+- 根据`fileConfig.endpoints.default`下的限制现在适用于智能体、Anthropic以及没有自身配置条目的自定义端点。参见[已更改的默认值](/changelog/config_v1.3.20#changed-defaults)。
+- 如果技能包含脚本,则其 `references/` 文件夹中的文件才会进入代码沙箱。参见[已更改的默认设置](/changelog/config_v1.3.20#changed-defaults)。
+- Code Interpreter 的文件上传需要服务器端配置 `LIBRECHAT_CODE_BASEURL` 或 `LIBRECHAT_CODE_API_KEY`。请参阅[已移除的设置与新的要求](/changelog/config_v1.3.20#removed-settings-and-new-requirements)。
+- 一个无法加载或运行的工具审批钩子会请求审批。无人值守且无人可询问的运行会被拒绝。参见[已更改的默认值](/changelog/config_v1.3.20#changed-defaults)。
+- An MCP server 自身的 `proxy` 也必须能够访问其登录主机。在 SOCKS 登录中,将字面量 `%` 写为 `%25`。参见 [出站请求与登录](/changelog/config_v1.3.20#outbound-requests-and-sign-in)。
+- 当 `summarization` 设置了 `provider` 或 `parameters.baseURL` 时,摘要将使用该端点的服务器凭据。`parameters.baseURL` 需要配对的或服务器端配置的 API 密钥;否则将跳过摘要功能并记录警告日志,聊天会继续进行。参见[出站请求与登录](/changelog/config_v1.3.20#outbound-requests-and-sign-in)。
+- 输出限制适用于 Chat Completions 上的 GPT-5，并且包括其推理过程。GPT-6 的网关必须接受角色 `developer`。请参阅 [models](/changelog/config_v1.3.20#generated-images-and-models)。
+
+**服务器与部署**
+
+- Helm chart 会在 `/readyz` 检查就绪状态，并为 Pod 提供 75 秒的关闭时间。当其自带的 Meilisearch 已启用且未设置 `SEARCH` 时，它还会将 `SEARCH` 设置为 `true`。
+- 从源码安装需要 Node.js 24.24.0。
+- LibreChat 在 `JWT_SECRET` 或 `JWT_REFRESH_SECRET` 的值为 `secret` 时无法启动。请为每个变量设置唯一的值。
+- 在 Amazon DocumentDB 上使用 `readPreference=secondaryPreferred` 时,请先检查索引并创建缺失的集合。参见[仓库升级指南](https://github.com/LibreChat-AI/LibreChat/blob/main/UPGRADING.md#amazon-documentdb-and-secondary-reads)。
+
+### 部分配置的详细说明 [#details-for-some-setups]
+
+以下各部分仅在您使用其中提到的内容时才与您相关。
+
+**Slack 链接的可选已验证邮箱匹配**
+
+部署运维人员可以设置 `endpoints.agents.channels.requireSlackLinkEmailMatch: true`,以便在关联 Slack 账户时,要求 Slack 与 LibreChat 账户之间的已验证邮箱地址相互匹配。该选项默认为 `false`,以保留现有的 Slack 权限范围和关联行为。启用该选项会添加 `users:read.email` 权限范围,因此共享工作区必须由管理员重新连接,专用应用必须更新其清单(manifest)并重新安装。请参阅 [Agent Channels 安全性](/docs/features/agent_channels/security#account-links)。
+
+**Calculator 仅限于标量运算**
+
+内置的 Calculator 工具仅用于计算有界实数标量算术表达式（最多 4,096 个字符），并会拒绝符号数学、变量、矩阵和单位。有关支持的运算和函数，请参阅 [Calculator](/docs/configuration/tools/calculator)。
+
+**MCP 登录提供商检查**
+
+LibreChat 会检查 MCP 服务器所发现的 OAuth 元数据与回调中的 `iss` 参数(RFC 9207)是否与其授权端点和令牌端点保持一致。
+
+- **用户在界面中自行添加的服务器:** 如果已发现的元数据或回调中的 `iss` 所指向的颁发者,其自身公布的元数据中列出的 `token_endpoint` 与之不一致,则拒绝登录。通过界面创建的服务器无法禁用此检查。
+- **由运维人员配置且 `protocol: auto` 的服务器**:只要无法确认提供方身份,登录即被拒绝;即使提供方宣告了 `authorization_response_iss_parameter_supported: true`,但回调中省略了 `iss`,同样会被拒绝。
+- **允许受信任的提供方：**在 `librechat.yaml` 或管理面板中配置服务器，并设置 `oauth.skip_issuer_check: true`。在默认 `protocol: legacy` 下，由运维人员配置的服务器会记录一条警告并继续运行。参见 [MCP OAuth 设置](/docs/configuration/librechat_yaml/object_structure/mcp_servers#oauth)。
+
+**Admin Panel 单点登录**
+
+[Admin Panel 单点登录](/docs/configuration/admin_panel#single-sign-on) 必须在同一浏览器中于 5 分钟内完成。LibreChat 和 Admin Panel 请使用 HTTPS。
+
+在反向代理后面运行时，请在 API 副本之间共享 `JWT_SECRET` 和 Redis 缓存，并设置 `TRUST_PROXY`；在生产环境中，如果是非 localhost 的纯 HTTP 访问，请在 LibreChat 上设置 `SESSION_COOKIE_SECURE=false`（Apple 登录始终需要 HTTPS）。对于 SAML，还需在副本之间共享 `SAML_SESSION_SECRET`，并对跨站回调使用 HTTPS。
+
+**基于目录配置文件的登录（LDAP、SAML、OpenID Connect）**
+
+[LDAP/AD](/docs/configuration/authentication/ldap) 会拒绝邮箱地址无效的新账户,并为缺少邮箱的账户自动生成邮箱;已有账户在这两种情况下都会保留其已保存的邮箱。请为 `LDAP_ID` 选择一个唯一属性。除非第一个有值的属性(依次为 `LDAP_ID`、`uid`、`sAMAccountName`、`mail`)的第一个值是非空白字符串,否则登录会失败(`AUTH_FAILED`)。
+
+[OpenID Connect](/docs/configuration/authentication/OAuth2-OIDC#required-profile-claims) 要求 `sub` 为非空字符串,若提供 `oid` 则其必须为字符串,并且在创建账户或更新已验证的邮箱地址时,必须提供有效的电子邮件地址。
+
+[SAML](/docs/configuration/authentication/SAML#stable-identity-binding) 为新账户要求一个有效的单一电子邮件地址。当 NameID 匹配的现有账户收到的声明不可用时，该账户将保留其已保存的电子邮件。若设置了 `registration.allowedDomains`，则声明必须存在，并且声明中的电子邮件和已保存的电子邮件都必须在允许列表中。
+
+**LDAP 证书验证(使用 `LDAP_CA_CERT_PATH`)**
+
+LibreChat 在设置了 `LDAP_CA_CERT_PATH` 且 `LDAP_TLS_REJECT_UNAUTHORIZED` 未设置或不为 `false` 时，默认会验证 LDAP 服务器证书。
+
+如果您的目录证书并非由该 CA 签发，或与主机名不匹配，更新后 LDAP 登录将失效。更新之前，请先在当前版本上设置 `LDAP_TLS_REJECT_UNAUTHORIZED=true`，并测试一次登录。参见 [LDAP 身份验证](/docs/configuration/authentication/ldap)。
+
+**Agent 在其自有进程中运行（Agent 宿主）**
+
+您可以在同一发行版的第二个进程中运行智能体（Agent）对话轮次、Agents API 运行以及 `stdio` 类型的 MCP 服务器。此功能默认关闭。可通过 `docker-compose.agent-host.yml` 配置 `endpoints.agents.host`，或在 Helm 中设置 `agentHost.enabled: true`。
+
+请同时更新这两个进程,并在升级前刷新外部 MongoDB 中 `agent-host` 角色的权限。在没有 agent host 接收排队中的定时任务、事件、聊天消息和后台响应时,它们会等待最多 `endpoints.agents.host.startWithinMinutes`(默认 `60` 分钟;设置为 `0` 则在几秒后放弃)。请参阅 [Agent Host](/docs/configuration/agent_host)。
+
+**Event 触发器在 v0.9.0-rc1 上保存**
+
+仅当你在 v0.9.0-rc1 上使用了事件触发器时,本内容才适用。事件触发器现在允许按名称指定单个工具和技能,而不再是整个智能体;保存触发器会更新其访问权限。请参阅[事件触发器工具访问](/docs/configuration/scheduled_chats#event-trigger-tool-access)。
+
+- **登录续期:**除非通过 `endpoints.agents.events.renewGrantsOnSignIn: false` 禁用,否则再次登录时,将续期未被撤销或修改的已启用触发器。访问权限须至少授予 168 小时(若最长允许时间更短,则以最长允许时间为准)。在已打开的标签页中刷新会话不算登录。
+- **更新前的访问权限:** 更新前创建的授权(整个智能体、整个服务器或所有技能)会继续有效直至到期,无需在登录时重新续期。所有者下次保存时,会将其转换为当时存在的单个工具和技能。
+
+  如果在 v0.9.0-rc1 上保存的触发器允许了名称中包含 `_mcp_` 的单个 MCP 工具(工具名或服务器名中包含该字符串),则该工具不会被使用,并且会以未勾选的状态开始,直到所有者重新选择并保存。
+- **滚动更新:**在新旧服务器同时运行期间,旧版本服务器会拒绝会更新访问权限的保存操作(不会丢失任何数据)。它们还会从不带工具的新版浏览器创建触发器,并且无法识别单项的服务器或技能条目,也无法处理每个智能体超过 256 项的授权。请先将所有服务器更新完毕,然后再让用户创建或保存触发器。
+
+**依赖服务器提供商变量的自定义 endpoint**
+
+在 `librechat.yaml` 中定义的自定义端点不再从服务器环境变量中继承 `OPENAI_ORG_ID`、`OPENAI_ORGANIZATION`、`OPENAI_PROJECT_ID`、`OPENAI_CUSTOM_HEADERS`、`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_CUSTOM_HEADERS`。
+
+除了一个例外情况外:当 OpenAI 兼容的自定义端点使用服务器配置的、地址位于 `openai.com` 或其子域名下的情况时,`OPENAI_ORGANIZATION` 是例外。请在每个端点的 [`headers`](/docs/configuration/librechat_yaml/object_structure/custom_endpoint#headers) 下设置所需的请求头。内置的 OpenAI、Anthropic 和 Azure 端点不受影响。
+
+**人们可以连接自己的计算机**
+
+用户可以在浏览器中批准计算机，而无需在 `librechat.yaml` 中配置 `browserSetup`。仅当你已允许使用个人计算机，且 Code Interpreter 已设置 `CODEAPI_BRIDGE_RECOVERY_SERVER_ID` 时，此功能才适用。
+
+- **检查浏览器地址:** 确保 `endpoints.agents.statefulCodeSessions.principalWorkers.browserSetup.instance`(如未设置,则为 `DOMAIN_CLIENT`)与用户打开的 `https://` 地址一致。
+- **滚动更新期间:** 正在进行的设置可能会中断;之后请重新运行一次。
+- **仅保留配对代码:** 设置 `endpoints.agents.statefulCodeSessions.principalWorkers.browserSetup.enabled: false`。请仅在所有服务器都更新之后再添加此项,因为旧版本在没有 `instance` 的情况下会拒绝该配置块。参见 [让用户连接他们的电脑](/docs/configuration/tools/code_interpreter#let-people-connect-their-computers)。
+
+**智能体的密钥**
+
+Agent 编辑者默认可以保存[密钥](/docs/features/agent_secrets)，用于命令、MCP 服务器和内置工具，且无需将密钥值写入提示词。如果你自行列出了 `endpoints.agents.capabilities`，请在所有服务器都更新完成后，将 `secrets` 添加到该列表中，因为旧版本不接受该配置项。
+
+要关闭密钥功能,请在能力列表中去掉 `secrets`。已保存的密钥会保留,编辑者仍可看到其名称并将其删除。此后命令将在不使用这些密钥的情况下运行。对于编辑者选择了密钥的工具,在该密钥被删除之前不会运行,因为它绝不会改用其他密钥。
+
+命令仅在工作进程足够新的计算机上使用密钥：请依次更新 LibreChat，将 Code Interpreter 更新至 v1.29.12 或更高版本，然后在每台计算机上将 `@librechat/code` 更新至 0.2.0 或更高版本，并使用您的访问级别运行 `lc-code access` 以重启工作进程。在此之前，命令将像以前一样运行，不使用密钥。
+
+MCP 服务器和内置工具只需要 LibreChat。当所有 LibreChat 服务器都运行新版本后，选择其中一个的第一个密钥；如果你使用了代理主机，也需要在代理主机上完成此操作。
+
+**Organization Slack 应用与频道网关**
+
+请先更新 LibreChat API 服务器,再更新渠道网关,并将两者一起更新。更新之前已连接的应用无需任何更改。
+
+当两者都已更新时,在打开**Add Slack app**后一小时内创建组织应用,应能通过 Slack 的 Events URL 验证,且不会出现红色错误。而当只有一方完成更新,或回滚之后:
+
+| 状态 | 行为 |
+| --- | --- |
+| **旧网关，新版 LibreChat** | 已连接的应用照常工作。第一个 **Create in Slack** 链接不携带回调地址。在支持保留地址检查之前的网关上，Slack 仍会显示红色的 Events URL 错误，直到保存凭据并选择 **Retry**。 |
+| **新网关，旧版 LibreChat** | 回调 URL 中已包含应用 ID 的已连接应用照常工作。使用不含应用 ID 的回调地址的新应用会未通过地址验证，且未命名的请求（`503`）会失败，直到 LibreChat 更新完成，暂时不会收到任何内容。 |
+| **网关回滚到旧版本** | 从新链接创建的应用在网关再次更新或粘贴完整清单之前不会收到任何内容。回滚后最多两分钟内，新的 **Create in Slack** 链接仍会携带不含应用 ID 的回调地址。 |
+
+**Redaction outside the web chat**
+
+仅当 `filters.messages.pii.action` 为 `redact` 时适用。`redact` 还会替换定时任务、事件订阅、Slack、Discord、Agents API 和 A2A 中的匹配内容。这些运行会启动,模型、其工具及其回答都会使用标记替代原始值。
+
+- **先更新所有服务器。** 在滚动更新期间,较旧的服务器仍会拒绝匹配,或在本应显示原始内容的位置显示标记。
+- **已存储的文本保持不变。** 开启 `redact` 或进行更新不会重写任何内容。已排队和已完成的计划任务与订阅运行记录最长保留 90 天,Slack 消息则会保留其文本,直到对应会话被删除。
+- **API 调用方可能会收到 `503`。** 如果数据库暂时无法连接,带有匹配项的请求将返回 `503` 以及错误代码 `service_unavailable`(A2A 协议中为 `UNAVAILABLE`)。此时没有任何内容被存储或发送给模型,因此调用方可以重新发送该请求。
+
+请参阅[脱敏](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction)了解每个位置会被替换的内容。
+
+**带脱敏的备份**
+
+这适用于 `filters.messages.pii.action` 当前或曾经为 `redact` 的情况。每位用户的加密原文只能通过其在 `usertextkeys` 集合中的密钥打开。
+
+- **将 `usertextkeys` 与 `messages` 一起备份。** 备份整个数据库，或者在备份 `messages` 之后再备份 `usertextkeys`，以确保每条消息都有对应的密钥。同时保留 `CREDS_KEY`，因为没有它，这些密钥将无法解密。
+- **在启动任何服务器之前恢复密钥。** 先停止所有服务器,恢复两个集合,然后再启动。否则,LibreChat 会在用户的下一条消息中为其生成一个新密钥,随后的 `mongorestore` 会跳过该用户的旧密钥,导致更早的原始内容显示为"原始内容不可用"。
+- **再次删除账户。** 恢复较早的备份后,删除自该备份创建以来被删除的所有账户。
+
+**存储、数据库与 MCP 详情**
+
+- **Docker 更新脚本(`npm run update` / `npm run update:docker`):** 使用更新脚本的 Docker 安装需要 Docker Compose v2.15.0 或更高版本;如果版本较低,脚本会在更改任何容器或镜像之前停止运行。请先升级 Docker Compose,再运行该脚本。参见[更新 LibreChat](/docs/local/docker#updating-librechat)。
+- **MCP 服务器使用 `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}`:** 在运营方配置的服务器(例如在 `librechat.yaml` 中配置)上,如果这些服务器与没有 OpenID 账户的用户共享,则对这些用户而言,任何包含 `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` 的请求头都会被省略;如果 `url`、`args`、`env` 或 `oauth` 中请求了该占位符,则不会发送任何内容,该服务器对这些用户将无法使用(v0.8.9 版本会发送字面占位符文本)。若 OpenID 用户无法获取其 Graph 令牌,系统会提示其重新登录或重试。对于非 OpenID 账户也会使用的服务器,请仅在请求头中使用 `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}`。参见 [MCP 服务器请求头](/docs/configuration/librechat_yaml/object_structure/mcp_servers#headers)。
+- **已保存的以 `LIBRECHAT_` 开头的 MCP 变量名:** 对于 `customUserVars` 中变量名以 `LIBRECHAT_` 开头的 MCP 服务器,已保存的值在运行时会被忽略,并且保存新值的请求会被拒绝(`400`)。请重命名这些变量,使其名称不以 `LIBRECHAT_` 开头。参见 [`customUserVars`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#customuservars)。
+- **Azure Blob Storage 使用 SAS 连接字符串:** 如果 `AZURE_STORAGE_CONNECTION_STRING` 包含 `SharedAccessSignature=`,MongoDB 中较早的文件和头像记录仍可能保存着 SAS 查询字符串。请备份数据库,依次运行 `npm run migrate:azure-blob-urls:dry-run` 和 `npm run migrate:azure-blob-urls`,并轮换 SAS 令牌。在私有容器(`AZURE_STORAGE_PUBLIC_ACCESS=false`)上,在迁移清理这些记录之前,其他用户可能无法看到部分旧的用户或智能体头像。请参阅[从 SAS 连接字符串迁移 URL](/docs/configuration/cdn/azure#migrating-urls-from-a-sas-connection-string)。
+- **Firebase Storage 规则:** 当 `fileStrategy: "firebase"` 时,非图片上传现在会存放在 `/uploads/{userId}/{fileName}` 下,而不是 `/images/{userId}/{fileName}`。如果你的 Firebase Storage 规则仅允许 `/images/{userId}/{fileName}`,非图片上传将被拒绝;请添加 `/uploads/{userId}/{fileName}` 的规则。现有文件保持原位不变。请参阅 [更新存储规则](/docs/configuration/cdn/firebase#update-storage-rules)。
+- **无 `RAG_API_URL` 时的项目文件:** 在未设置 `RAG_API_URL` 的服务器上,向聊天项目附加文件会返回 `409`(`Project file search is disabled`)。如果用户需要向项目附加文件,请配置 RAG API。参见 [项目](/docs/features/projects#what-it-needs)。
+- **受限的 MongoDB 或 DocumentDB 用户:** 如果您的数据库用户仅限于指定的集合,那么使用数据库时钟的锁可能会失败。请授予对新 `resourceLockClocks` 集合的读写权限。参见 [受集合限制的数据库用户](/docs/configuration/mongodb/mongodb_auth#collection-restricted-database-users)。
+- **MCP OAuth 撤销位于其他源上的情况:** 对于已配置 OAuth 客户端、且所发现的撤销端点(revocation endpoint)与其令牌端点(token endpoint)源不同的 MCP 服务器,断开连接时仅会在本地移除令牌,而不会在提供方处撤销这些令牌。请在该服务器上显式设置 `oauth.revocation_endpoint`。参见 [MCP OAuth 设置](/docs/configuration/librechat_yaml/object_structure/mcp_servers#oauth)。
+- **自行管理的 MongoDB 索引(`MONGO_AUTO_INDEX=false`):** 如果没有新的 v0.9.0 架构索引,新的唯一性保证将缺失,部分列表的运行速度也会变慢。请在升级之前或之后立即在 `roles`(唯一、稀疏的 `names`)、`files` 和 `agents` 上创建新索引。当缺少 `sharedlinks` 的声明索引时,LibreChat 会自行构建该索引;对于 `agents`,`npm run migrate:agent-favorite-counts`(参见 [升级前准备](#before-you-upgrade) 下的 **Popular** 排序说明)只会创建收藏计数索引,因此请自行创建其他新的 `agents` 索引。参见 [MongoDB 架构配置](/docs/configuration/dotenv#mongodb-schema-configuration)。
+- **Langfuse 扇出指标标签:** 如果你对 `langfuse_fanout_trace_exports_total` 配置了仪表板或告警,请将查询中的标签 `tenant_id` 更新为 `librechat_tenant_id`。参见 [导出诊断](/docs/configuration/langfuse#export-diagnostics)。
+
+## v0.9.0 之后的发布版本 [#releases-after-v090]
+
+这些更改不在 v0.9.0 中。
+
+### 文件清理默认开启 [#file-cleanup-after-v090]
+
+**更新后首次计划清理可能会永久删除文件。** 这包括已过期的文件以及超过回收站日期的文件，即使这些文件拥有 Code Interpreter 副本也不例外。仍在使用中的文件会被保留。如果计划清理此前从未拒绝过符合条件的文件，则它会在首次扫描到该文件时将其删除。
+
+在更新之前,请提醒用户检查他们的[文件库](/docs/user_guides/files#manage-your-files-in-the-file-library)。在 v0.9.0 中,**回收站**会显示**删除时间**。当文件的日期到期后,可能会从该列表中消失,因此该列表并不会显示所有即将被删除的文件。
+
+**要保持 Code Interpreter 和 File Search 副本不被清理**，请在更新之前，在每台服务器的 `librechat.yaml` 中设置以下内容。`fileConfig.retainedFileCleanup` 的默认值将从 `false` 更改为 `true`。
+
+```yaml
+fileConfig:
+  retainedFileCleanup: false
+```
+
+检查每个租户、角色、组和用户的已保存覆盖设置。定时清理现在使用文件所有者的设置，这些设置可能会覆盖 `librechat.yaml`。
+
+当该设置为 `false` 时,无论使用哪种副本,文件的永久删除都会失败。该文件会保留在回收站中,拥有该文件的账户也无法被删除。清理任务仍会删除其他已过期的文件。
+
+**在启动新版本之前，请备份数据库并停止所有旧版本的服务器和 worker**，包括每一个 v0.8.9 和 v0.9.0 实例。切勿让两个版本并行运行。旧版本的服务器可能无法识别某个文件正在被使用。
+
+如果服务器在启动期间无法读取其配置的设置源,它会停止运行,而不会继续使用默认值。
+
+如果旧版本的定时清理程序拒绝了已过期的文件或超过回收站保留日期的文件,该文件在符合条件时将再获得一个回收站保留周期。等待时间使用所有者的 `fileTrashRetentionDays`,上限为 30 天。服务器日志会显示日期;如果首次和最后一次日期不同,则显示这两个日期。
+
+文件搜索中的文件会保持受保护状态,直到你将 `fileConfig.vectorOwnershipTrackingStart` 设置为仅 v0.8.9 或更高版本的服务器开始写入文件的 UTC 时间。切勿使用未来的时间。LibreChat 还需要完整的所有权记录以及 `RAG_API_URL`。请参阅[文件搜索要求与恢复](/docs/configuration/librechat_yaml/object_structure/file_config#file-search-requirements)。
+
+**在回退到 v0.8.8 或更早版本之前**,请先完成所有中断的删除操作,并将 `fileConfig.retainedFileCleanup` 设置为 `false`。这些版本无法读取因删除操作未完成而遗留的记录。仅关闭清理功能并不能修复这些记录。
+
+### v0.9.0 之后的其他变更 [#other-changes-after-v090]
+
+- **Agent host:** 如果您使用了 [`endpoints.agents.host`](/docs/configuration/agent_host#configuration-keys-and-environment-variables),请检查两个进程中的 `BAN_VIOLATIONS` 是否一致,并确认 `url` 和 `webUrl` 直接指向各自的服务。更新后的 Compose 覆盖文件会从 `.env` 中读取 `BAN_VIOLATIONS`,即使 `.env.agent-host` 中已对其进行设置也是如此。请[先更新 web 进程](/docs/configuration/agent_host#updating-rolling-updates-mixed-versions-and-rollback),然后再更新 agent host。
+
+- **登录回调 URL:** 在 v0.9.0 之后的版本中,在拼接 OAuth2、OpenID Connect 和 SAML(常规登录及管理面板登录)的回调路径之前,会移除 `DOMAIN_SERVER` 末尾的斜杠。如果你的 `DOMAIN_SERVER` 以 `/` 结尾,并且在身份提供方处注册的回调 URL 包含双斜杠(`//`),请改为注册单斜杠的 URL。参见 [回调 URL](/docs/configuration/authentication/OAuth2-OIDC#callback-urls)。
+
+- **内置模型列表与回退模型:** 在 v0.9.0 之后的版本中,服务提供商于 2026 年 12 月 29 日或之前下线的模型,将从 LibreChat 为 OpenAI、Anthropic、Google、AWS Bedrock 和 Vertex AI 内置的模型列表中移除。
+
+  回退默认模型变更如下:Anthropic 的回退默认模型改为 `claude-sonnet-5-6`(v0.9.0 中为 `claude-3-5-sonnet-latest`),Google 的回退默认模型改为 `gemini-3.5-flash-lite`(v0.9.0 中为 `gemini-1.5-flash-latest`)。由管理员配置的显式列表(`OPENAI_MODELS`、`ANTHROPIC_MODELS`、`GOOGLE_MODELS`、`BEDROCK_AWS_MODELS`,或 `librechat.yaml` 中的 `models`)保持不变,令牌上限、定价和能力检查也保持不变。
+
+  已保存的对话、预设、智能体以及引用了已移除模型的 Model Specs 仍会在界面中显示该模型;未明确配置模型列表的服务端密钥端点会以 `illegal_model_request` 拒绝对该模型的请求,而用户自行提供密钥的端点则会绕过该检查。
+
+- **文档服务:** 默认的 Compose 文件和 Helm chart(从 `3.3.0` 版本开始)会启动第二个容器,用于读取上传的文档。
+  - **Docker:** 服务器必须能够拉取其镜像,否则 `docker compose up` 会在启动任何服务之前就中止。容器最多可使用 2 GB 内存。如果安装时 `api` 以 `network_mode: host` 运行,则需要先进行修改。请参阅[文档服务](/docs/local/docker#document-service)。
+  - **Kubernetes:** 每个 LibreChat Pod 会额外请求 256 MiB 内存，并且可能额外使用 2.5 GiB 内存。参见 [Document service](/docs/local/helm_chart#document-service)。
+- **带有 `command` 的 MCP 服务器:** Compose 文件可以在其独立的容器中运行这些服务器。此功能默认关闭。LibreChat 启动时可能会记录一行日志,提示此类服务器使用了 LibreChat 容器的某个文件夹或地址。
+
+  没有出现故障:后续版本会默认启用该容器,该提示信息也说明了在此之前需要添加什么。若要立即使用,请在 `.env` 中设置 `MCP_PROGRAMS=1`;若要让服务器继续在原处运行,请设置 `MCP_PROGRAMS=0`。参见 [MCP Programs](/docs/local/docker#mcp-programs)。
+- **通过 Agents API 使用后台工具：** 开启 `run_in_background` 功能后，通过 API、Slack 或 Agent2Agent (A2A) 调用的智能体可以使用后台工具，响应时间最多可增加 10 分钟。对于不使用流式传输的客户端，请提高其 HTTP 超时时间，或降低 `endpoints.agents.backgroundTasks.runEndWaitMs` 的值。参见 [通过 API 使用后台工具](/docs/features/agents_api#background-tools-over-the-api)。
+- **会在后台响应中创建内容的工具:** 具备定时任务、订阅或 Agent Builder 相关工具的智能体,可以在后台响应和 Agent2Agent (A2A) 任务中使用这些工具。响应会暂停,直到 API 密钥的所有者在浏览器中批准。
+
+  如果一个密钥供多人使用,请使用仅限**该密钥参与过的对话**的密钥,此类密钥不提供这些工具。请参阅[计划任务、订阅和智能体](/docs/features/background_responses#schedules-subscriptions-and-agents)。
+- **浏览器监控与脱敏:** 当 `filters.messages.pii` 使用 `action: redact` 时,在包含聊天文本的路由上,请求和响应正文会被排除在外。参见 [脱敏](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction)。
+- **回收站与旧版服务器:** 如果旧版服务器使用的文件位于回收站中,定时清理会将该文件恢复,或将其在回收站中再保留一个周期,但无法察觉每一次使用。相关规则请参阅 [`fileTrashPurgeIntervalHours`](/docs/configuration/librechat_yaml/object_structure/config#filetrashpurgeintervalhours)。
+  - 恢复带有日期的聊天上传文件会使其至少再保留一天;之后,将以仍在使用该文件的聊天中最晚的结束日期为准(永久聊天会保留该文件,未被使用的暂存上传文件则保留其原始上传过期时间)。
+- **从 Agent 中移除文件：** 当没有其他内容使用某个文件时，在 Agent Builder 中移除你拥有的文件会将其移至回收站，即使 `fileConfig.retainedFileCleanup` 处于关闭状态。在 v0.9.0 中，移除文件时可能会将其永久删除。
+
+  当聊天、其他智能体、项目、计划任务、已保存的版本、共享链接、预设或技能仍在使用该文件时,系统会将其保留在文件库中。请参阅[从智能体中移除文件](/docs/user_guides/agents#remove-a-file-from-an-agent)。
+- **自定义 PII 模式与 `action: redact`:** 在 `filters.<source>.pii.customPatterns` 下,任何可能匹配空字符串的正则表达式(如 `a*`、`foo|`、`\b`)现在会阻止启动,并导致 Admin Panel 重新加载失败(`Regex must not match an empty string when action is redact`)。而在 v0.9.0 中,此类正则表达式可以正常加载,但在处理消息时会拒绝消息。
+
+  在更新之前,请检查任何 `action: redact` 来源上的 `customPatterns`,并收紧模式,使其至少要求一个字符(例如,用 `a+` 代替 `a*`);`block`、`audit` 以及省略 `action` 的情况保持不变。请参阅[模式配置](/docs/configuration/librechat_yaml/object_structure/message_filter#pattern-configuration)。
+- **租户索引迁移(`groups` 集合):** `npm run migrate:tenant-indexes` 现在还会删除 `groups` 上已存在的唯一 `name_1` 索引,而非唯一的 `name_1` 索引则保持不变。对于 v0.9.0 及更早版本,若数据库中带有唯一的 `groups.name_1` 索引,需手动删除该索引;详见 [租户索引迁移](/docs/configuration/mongodb/tenant_index_migration#safety-and-recovery)。
+
+## 为 v0.8.9 做准备 [#preparing-for-v089]
+
+使用 Node.js **24.22.3** 进行本地安装。在更改版本之前,请备份 MongoDB、`librechat.yaml` 以及加密凭据。务必保留 `CREDS_KEY` 和 `CREDS_IV`,因为替换它们并不是迁移。请查阅 [Config v1.3.19](/changelog/config_v1.3.19),了解相对于候选版本 [Config v1.3.18](/changelog/config_v1.3.18) 基线的变更。
+
+在启用旧版副本无法强制执行的任何功能之前,请先升级每个 LibreChat API 副本。请分别更新兼容的客户端、Code API 服务以及所连接的工作进程。LibreChat 镜像不会升级独立部署的 Code API,也不会升级其已安装的语言包。
+
+### 混合版本兼容性 [#mixed-version-compatibility]
+
+| 表面 | 在仍存在不兼容副本或客户端时 | 发布完成后 |
+| --- | --- | --- |
+| 已存储的用户凭据 | 在每个副本的部署 YAML 中设置 `credentials.writeFormat: legacy`。 | 移除该覆盖设置,即可为每个值使用随机 IV 写入 `v3` 格式。本版本同时支持读取两种格式。 |
+| 双因素备份码 | 如果较旧的后端或客户端无法读取强备份码,请在每个副本上设置 `TWO_FACTOR_BACKUP_CODE_FORMAT=legacy`。 | 移除该设置,即可签发 128 位随机、各自加盐的备份码。旧备份码在重新生成之前仍然有效。 |
+| 电子邮件地址更改 | 设置 `emailChange.enabled: false` 或 `ALLOW_EMAIL_CHANGE=false`。YAML 标志优先。 | 仅在每个节点都支持绑定地址的密码重置链接之后再启用。否则,旧节点发出的链接可能会在邮箱更改后仍然有效。 |
+| 每个聊天的机器选择 | 设置 `CODE_ENVIRONMENT_DECISION_VERSION=0` 或 `endpoints.agents.statefulCodeSessions.allowEnvironmentSelection: false`。 | 决策协议 v1 和机器选择默认启用。只有配置了明确机器白名单的智能体才能提供选项。 |
+| 已保存聊天的工作区更改 | 保持 `statefulCodeSessions.conversationMoves.enabled` 关闭;`allowAttachDetach` 是单独的可选项。 | 仅在每个 API 副本以及兼容的 Code API 和工作进程上都启用协议 v1 时再开启。之后刷新客户端。 |
+| 记住的工具批准 | 保持 `endpoints.agents.toolApproval.agentModes: false`。 | 在每个副本都支持该模式之后,显式选择启用。管理员设置的"询问"和"拒绝"规则仍然具有最终效力。 |
+| 批量后台完成通知 | 在旧版副本仍在处理流量时,设置 `endpoints.agents.backgroundTasks.completionReceiptBatching: false`。 | 移除该覆盖设置,即可将已完成的结果一并投递。 |
+| 重命名正在运行的聊天 | 在旧版标题生成任务清空之前,设置 `interface.runningChatRename: false`。 | 移除该覆盖设置,即可允许重命名正在运行的或使用占位标题的聊天。 |
+
+将写入格式开关切回旧值**不会**转换已经存储的数据。旧版本无法读取以 `v3` 格式保存的凭据,也无法识别新签发的强备份码。回滚之前,请有意识地替换或迁移不兼容的数据,而不是轮换加密密钥。
+
+### 身份验证与安全策略 [#authentication-and-security-policy]
+
+[通行密钥登录](/docs/configuration/authentication)需要通过 `ALLOW_PASSKEY_LOGIN=true` 主动开启,并且在生产环境中必须使用 HTTPS。请保持 `PASSKEY_RP_ID` 稳定,因为更改它可能会使现有的注册信息失效。`passkeys.perUserMax` 会覆盖 `MAX_PASSKEYS_PER_USER`,默认值为 `20`。
+
+`ENFORCE_TWO_FACTOR_AUTHENTICATION` 默认值为 `false`。启用后，电子邮件/密码账户和 LDAP 账户必须先完成注册，才能获得完整会话；联合身份提供商则由其自行处理多因素认证（MFA）。临时验证码的频率限制（`TWO_FACTOR_TEMP_MAX`、`TWO_FACTOR_TEMP_WINDOW`）与设置步骤的频率限制（`TWO_FACTOR_SETUP_MAX`、`TWO_FACTOR_SETUP_WINDOW`）相互独立。
+
+系统级授权分配以及扩大资源共享范围的变更，若其变更前的审计写入失败，默认会采用失败关闭（fail closed）策略予以拒绝。撤销操作不会因审计服务中断而被阻止，并且只有设置 `AUDIT_LOG_FAIL_CLOSED=false` 才能禁用此项保护。其他管理员变更操作采用针对具体操作的审计顺序，因此审计错误并不总是意味着需要回滚。
+
+### 管理员配置与密钥 [#admin-configuration-and-secrets]
+
+**配置文件优先级与墓碑记录**
+
+活动的数据库 Base 配置文件会先于角色、用户组和用户配置文件覆盖可覆盖的部署 YAML 字段,与 Base 的数字优先级无关。仅限部署的字段仍来自 YAML,Base 无法覆盖它们。其他活动配置文件按优先级升序合并,优先级相同时采用确定性的排序规则。
+
+移除覆盖项会恢复继承关系,而墓碑标记(tombstone)则会屏蔽从上层继承的值。普通数组会被整体屏蔽,受支持的键控集合还允许只隐藏其中某个指定的条目。移除该墓碑标记即可恢复继承。
+
+**原子化批量写入**
+
+管理员配置 `changes` 端点会以原子方式将一批变更应用到单个配置档案。使用 `dryRun` 进行验证,使用 `expectedRevision` 实现乐观并发控制(版本过期时返回 `409`)。请检查被忽略的结果,因为受保护的设置可能保持未应用状态,而不会导致整批变更被拒绝。涉及多个文档的管理员操作(例如角色重命名)不具备原子性。
+
+**环境变量白名单**
+
+管理员编写的 `${ENV_VAR}` 引用仅限于部署 YAML 中使用的变量名、内置端点凭据以及 `CONFIG_OVERRIDE_ENV_ALLOWLIST`(以逗号或空格分隔)中列出的变量名。未知的变量名在写入时会被拒绝,并且在运行时解析为空值。
+
+Vertex AI 的覆盖规则更为严格:`endpoints.anthropic.vertex` 只能使用部署 YAML 的 Vertex 配置中所引用的环境变量名称,而不能使用通用的允许列表。以下字面文本字段不受此限制:`interface`、`modelSpecs`、端点的标题/活动/推理标签提示词、摘要提示词、记忆指令,以及 Firecrawl 变更追踪提示词。
+
+**目标绑定的密钥**
+
+存储的网络搜索、MCP 和 Azure 凭据与其目标地址绑定。任何更改或删除已绑定目标地址的写入操作，都必须在同一次写入中重新输入或删除已存储的密钥。收到 `secret_reentry_required` 时，应重新收集密钥，而不是静默地将旧密钥用于新的 URL。管理员配置文件不能重定向环境变量所有或用户所有的凭据。
+
+**重新推导端点（`CONFIG_REDERIVE_ENDPOINTS`）**
+
+`CONFIG_REDERIVE_ENDPOINTS` 在本版本中默认关闭。Azure 分组的配置文件覆盖项、`endpoints.anthropic.vertex` 以及（在 v0.8.9 中）Azure Assistants 开关都会保持存储状态，但在启用之前不会生效。v0.9.0 [移除了 Assistants 端点](/docs/configuration/pre_configured_ai/assistants)及该开关。
+
+在对所有副本启用 `CONFIG_REDERIVE_ENDPOINTS` 之前,请先检查受影响配置文件和无法解析的分组的启动诊断信息。Vertex 配置文件设置仅适用于部署 YAML 中已配置 Vertex 的情况,并使用部署所属的密钥文件和区域。
+
+**角色重命名与删除**
+
+重命名自定义角色时,会在其租户内移动该角色的成员、配置文件、授权(grants)和 ACL 条目。删除自定义角色时,会将成员重新分配为 `USER`,并移除依赖的配置和授权。这些跨多个文档的变更并非原子事务。发生失败后,请先检查当前状态再重试;已撤销的访问权限可能会保持撤销状态。
+
+### 严格的租户身份验证 [#strict-tenant-authentication]
+
+在 `TENANT_ISOLATION_STRICT=true` 时,身份验证和账户路由在查找用户之前,要求存在真实的、非系统租户。缺少租户上下文时,将返回 `403` 和 `TENANT_CONTEXT_REQUIRED`,OAuth 流程则使用其失败重定向。
+
+在可信代理或身份验证边界处验证租户路由,包括登录和刷新路由。不要通过禁用严格隔离或信任任意公共请求头来绕过缺失的租户信息。
+
+部署范围的启动检查、索引同步和权限迁移均在显式的系统作用域中运行。当迁移写入某项资源时,会保留该资源的租户分区。这些检查不会为普通身份验证请求提供系统租户的回退机制。
+
+### Trigger delivery polling indexes [#trigger-delivery-polling-indexes]
+
+启动时会为新的后台投递轮询索引使用简短名称 `trigger_delivery_background_poll`,以避开 Cosmos DB 的 128 个字符名称长度限制。已存在的等效索引会保留其名称、键和生效的排序规则,因此无需删除或重命名。
+
+不兼容的索引定义以及元数据或权限失败仍会以错误形式显示。此启动修复与下文的 MCP 保留迁移相互独立。
+
+### MCP 名称保留迁移 [#mcp-name-reservation-migration]
+
+MCP 名称现在按租户进行保留，并使用唯一的 `{ name, tenantId }` 索引。没有租户身份的现有保留记录将作为全局墓碑保留。由于无法安全地恢复其原始所有者，因此请勿删除或重新分配这些记录。
+
+要仅迁移 `mcpnames` 同时保持聊天功能可用:
+
+1. 在您的数据库引擎和版本上备份数据库并进行演练。MongoDB 的测试和试运行无法证明与 DocumentDB 的兼容性。
+2. 在您的边缘层临时阻止 MCP 创建、MCP 删除和账户清除操作，包括基础路径别名。覆盖 `POST /api/mcp/servers`、`DELETE /api/mcp/servers/:serverName` 和 `DELETE /api/user/delete`。同时暂停 CLI、管理员、后台以及分支特定的预留写入程序，然后排空已准入的操作。此门控属于运维层面，而非内置开关；聊天和读取操作可以继续保持运行。
+3. 在重新开放写入之前，升级每个 API 副本和写入节点。核验镜像摘要（digest），排空旧进程、任务和脚本，并防止回滚或自动扩缩容到旧镜像上。
+4. 运行一个维护容器,使用更新后的镜像,并配置部署所用的写入端 `MONGO_URI`、凭据和 TLS 设置。在 `/app` 目录下运行以下命令。`--writers-upgraded` 用于确认所有写入端均已升级;该命令无法检测或隔离旧的副本。
+
+```bash
+npm run migrate:mcp-reservations:dry-run
+npm run migrate:mcp-reservations -- --writers-upgraded
+```
+
+5. 要求退出状态为零。检查 `db.mcpnames.getIndexes()`:必须存在完整的唯一索引 `name_1_tenantId_1`,且旧版 `name_1` 必须不存在。在移除临时闸门之前,先演练跨租户同名创建以及单个和批量删除操作。
+
+该命令会先验证替换约束,然后再删除旧约束;在此过程中会保留文档和自定义索引,并禁用自动索引创建。试运行(dry run)仅检查索引是否存在,不会构建索引,也不会验证权限。
+
+如果失败,请保持开关关闭,检查剩余的索引,并在修复原因后重新运行。已完成的迁移是幂等的,但索引构建可能会占用资源或增加延迟。更广泛的 `migrate:tenant-indexes` 流程要求停止所有写入方;切勿在生产环境运行中的部署上执行它。请参阅[上游升级说明](https://github.com/LibreChat-AI/LibreChat/blob/main/UPGRADING.md#mcp-name-reservations)。
+
+### 共享包兼容性 [#shared-package-compatibility]
+
+刷新后的共享包使用 Zod 4。导入并组合 LibreChat 模式(schema)的自定义集成必须更新其 Zod 用法,并使用匹配的包版本重新构建。请勿将这些包降级回 Zod 3。
+
+本次发布保留了省略的可选配置字段和校验诊断信息。库迁移无需提升 YAML 版本号,也无需进行全面的配置重写。
+
+自定义前端如果导入了已移除的 `@librechat/client` 控件(`Select`、`SelectDropDown`、`Dialog`、`DialogTemplate` 以及 Radix `DropdownMenu`),必须迁移到受维护的控件。对话框请使用 `OGDialog` 或 `OGDialogTemplate`,单值选择器请使用 `Dropdown`,操作菜单请使用 `DropdownPopup` 或 Ariakit 原语。LibreChat 自身的调用方已完成迁移,自托管部署无需重写设置。
+
+### 浏览器遥测 [#browser-telemetry]
+
+RUM、客户端日志和会话回放是相互独立的可选功能。YAML 中的 `telemetry.rum.enabled` 和 `telemetry.rum.sessionReplay.enabled` 会覆盖环境变量的回退设置;如果省略这些配置项,则保留环境变量的设置;而空的 `sessionReplay: {}` 会禁用会话回放。
+
+- `RUM_CLIENT_LOGS=true` 仅在已认证的代理模式下启用经过脱敏处理的客户端诊断日志。
+- `RUM_SESSION_REPLAY_ENABLED=true` 用于在启用 RUM 时选择开启会话回放,并取代已弃用的反向变量 `RUM_DISABLE_REPLAY` 作为回退配置。
+- `RUM_PROXY_BODY_LIMIT` 默认为 `3mb`。追踪(traces)和日志(logs)共享已认证用户的请求配额(每 `RUM_PROXY_USER_WINDOW=1` 分钟最多 `RUM_PROXY_USER_MAX=240` 次);超出的请求将返回 `429`。
+- Replay 会遮蔽文本和输入框的值，并排除登录页面，但它**并非通用的数据防泄漏（DLP）工具**。在录制真实用户之前，请先使用合成数据进行测试。直接的公共令牌摄取会绕过服务器端的回放过滤，因此需要为其制定独立的收集器策略。
+
+导出追踪数据时会去除授权（authorization）、Cookie、API 密钥（API-key）、令牌（token）和签名（signature）等请求头，包括名称与之匹配的自定义请求头；对于认证和凭据端点，则会省略其请求体。普通请求体在启用高级采集（advanced capture）后仍可获取。如果已启用高级采集，请检查已保留的遥测数据和采集器（collector）的访问权限，废止已暴露的凭据，并依据您的保留策略删除受影响的数据。
+
+`LOG_REDACTION_MAX_NODES=5000` 限制每条服务器日志记录的脱敏处理工作量。对象和按长度加权的字符串会消耗该预算,超出的字段将被替换,而不会以未脱敏的形式导出。此进程级设置在日志记录器初始化时读取。
+
+### 连接编码与 MCP 应用 [#connected-coding-and-mcp-apps]
+
+Stateful Code 会话仍处于高度实验阶段。仅凭浏览器批准的注册并不会授予每个智能体对某台机器的访问权限。请配置所附的环境,启用 principal-worker 注册和 `browserSetup.enabled`,设置规范的公共 `instance`,启动一个兼容的 worker,然后保存智能体明确的机器允许列表。新建聊天只能从该允许列表中选择;现有聊天则保留其已记录的决定。
+
+可选的 `endpoints.agents.pullRequests` 集成需要一个兼容的 Worker 来报告 Git 状态、Code API `CODEAPI_BRIDGE_LANE_GIT=true`、一个仓库范围以及一个限定范围的提供方令牌。GitHub 需要只读的 Pull requests、Checks 和 Contents 访问权限;GitLab 和 Bitbucket 则使用各自提供方专用的凭据。按用户进行的 OAuth 授权是另外一项需要单独启用的可选功能。
+
+新的 MCP 应用需要设置 `mcpSettings.apps: true`。省略该项时保留旧版内联 HTML 行为,设置为 `false` 则同时禁用两者。请将 MCP 应用沙箱部署在专用源上,并路由到 `/api/mcp/sandbox`;部署级沙箱策略不是角色、用户组或用户级别的覆盖设置。有关沙箱源和构建时设置,请参阅 [MCP 配置指南](/docs/configuration/librechat_yaml/object_structure/mcp_settings)。
+
+### 文件清理上线 [#file-cleanup-rollout]
+
+如果您要直接升级到 v0.9.0 之后的版本,请在启动新版本之前先阅读并执行[默认启用文件清理](#file-cleanup-after-v090)。
+
+**仅适用于 v0.8.9 和 v0.9.0**，Code Interpreter 和 File Search 副本的清理默认处于关闭状态。要启用该功能，请仅在所有服务器以及您可能回滚到的所有版本均为 v0.8.9 或更高版本时，在 `librechat.yaml` 中将 `fileConfig.retainedFileCleanup` 设置为 `true`。
+
+在这些版本中,定时清理不会检查每个文件所有者的覆盖配置。它可能在第一次运行时就删除已过期的文件,而不会有等待期。有关附加的文件搜索要求和恢复步骤,请参阅[无法删除文件的情况](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup)。
+
+### 其他已更改的默认值 [#other-changed-defaults]
+
+- 默认情况下,按 Enter 键发送消息。用户可以在“设置”中更改此偏好。
+- 浏览器端图像缩放默认处于开启状态,前提是省略了 `fileConfig.clientImageResize.enabled`。显式设置为 `true` 或 `false` 时,将强制执行整个部署范围内的选择。
+- `interface.retentionMode: ephemeral` 会强制每个对话都是临时的。在切换回 `temporary` 之前，请先清除那些不应再过期的记录的保留截止时间；现有的截止时间不会被自动迁移。
+- 临时聊天（包括临时模式聊天）不会被追踪或进行反馈评分，除非启用 `langfuse.trace.temporaryChats`。
+- `interface.historyCacheTtlMs` 默认值为 `60000`,`historyCacheRecent` 默认值为 `1`,`historyCacheMaxBytes` 默认值为 `8388608` 字节,用于限制最近离开的历史记录会被缓存多长时间。
+- `toolCallPreviews` 默认对请求预览的客户端提供有限长度的预览(`outputChars` 和 `argsChars` 默认为 `512`)。导出内容以及未请求预览的客户端则保留完整内容。
+
+有关现有选项，请参阅[界面参考](/docs/configuration/librechat_yaml/object_structure/interface)、[Agents 参考](/docs/configuration/librechat_yaml/object_structure/agents)和[环境变量参考](/docs/configuration/dotenv)。

@@ -1,0 +1,531 @@
+---
+title: Agent Host
+seoTitle: LibreChat Agent Çalıştırmalarını Ayrı Bir İşlemde Çalıştırın
+icon: Cpu
+description: >-
+  LibreChat ajan çalıştırmalarını, kendi ortam değişkenleriyle, en az
+  ayrıcalıklı MongoDB girişiyle ve Docker Compose veya Helm kurulumuyla ayrı bir
+  süreçte çalıştırın.
+---
+
+v0.9.0 sürümünden itibaren LibreChat, agent çalıştırmalarını aynı sürümün ikinci bir işleminde (agent host) yürütebilir. Web işlemi oturum açma, sayfalar ve HTTP API'sini yönetmeye devam eder, agent çalıştırmalarını ikinci işleme devreder ve yanıtları geri iletir.
+
+Küçük kurulumların bu yapılandırmaya ihtiyacı yoktur. `librechat.yaml` dosyasında `endpoints.agents.host` tanımlanmazsa her şey tek bir işlemde çalışmaya devam eder ve hiçbir şey değişmez.
+
+## Gereksinimler ve Süreç Ayrımı [#requirements-and-process-split]
+
+Ajan çalıştırmalarının kendi süreçlerinde çalışması için şunlar gerekir:
+
+- **Her iki süreçte aynı sürüm:** Her iki süreç de aynı LibreChat sürümünü, v0.9.0 veya daha yeni bir sürümü çalıştırmalıdır.
+- **Redis Streams ile Redis:** Her iki süreç de tek bir Redis örneğini paylaşmalıdır (Redis Streams, süreçler arasında akış olaylarını iletmek için kullanılan Redis'in yalnızca ekleme yapılabilen (append-only) günlüğüdür). `USE_REDIS=true` olarak ayarlayın ve `USE_REDIS_STREAMS` değişkenini ayarlamadan bırakın (varsayılan olarak `USE_REDIS` değerini alır) veya `true` olarak ayarlayın.
+- **Kalıcı checkpointer:** Bir checkpointer, adımlar arasında agent çalıştırma durumunu saklar. `endpoints.agents.checkpointer.type` alanını atlayın veya `mongo` olarak ayarlayın; `memory` ise başlangıçta reddedilir.
+- **Paylaşılan dahili gizli anahtarlar:** Her iki süreç de `AGENT_SIGNING_KEY` anahtarını paylaşır (en az 32 karakter olmalı ve `JWT_SECRET` ile farklı olmalıdır). Ayrıca hizmet belirteci de paylaşılır (`AGENT_HOST_TOKEN` veya `endpoints.agents.host.tokenFile`, en az 32 görünür ASCII karakterden oluşmalıdır).
+- **Veritabanı oturumları:** En az ayrıcalık ilkesi için web süreci, LibreChat veritabanında `readWrite` ve `run_users` görünümünde `collMod` yetkisine ihtiyaç duyar (veya `dbAdmin`, `dbOwner` ya da `root`). Ajan sunucusu ise yalnızca koleksiyon bazında yetkiler içeren kendi oturumuna sahip olur.
+- **Paylaşılan dosyalar:** Nesne depolama (S3, Azure veya Firebase) önerilir. Yerel dosya depolama kullanılıyorsa, her iki süreç de `/app/client/public/images` ve `/app/uploads` dizinlerini (ayrıca kullanılıyorsa `/app/skill` veya `DEPLOYMENT_PLUGINS_DIR`) paylaşmak zorundadır.
+
+### Her Sürecin Tuttukları [#what-each-process-holds]
+
+| Alan | Web süreci (`api`) | Çalıştırma süreci (`agent-host`) |
+| --- | --- | --- |
+| Değişkenler | `.env` (Compose) veya `global.librechat.existingSecretName`, `librechat.configEnv` ve `global.librechat.env` (Helm) | `.env.agent-host` artı Compose servis adresleri veya `agentHost.existingSecretName`, filtrelenmiş `librechat.configEnv`, `agentHost.configEnv` ve `agentHost.env` (Helm) |
+| MongoDB girişi | `librechat` (LibreChat veritabanında `readWrite`, ayrıca `run_users` üzerinde `collMod`) | `agent-host` (yalnızca koleksiyon bazında haklar; kullanıcıları `run_users` üzerinden okur; koleksiyon veya dizin oluşturamaz ya da silemez) |
+| Yalnızca web için gizli bilgiler | Evet | Yok (herhangi biri mevcutsa başlatmayı reddeder) |
+| Paylaşılan gizli bilgiler | `AGENT_SIGNING_KEY` ve servis belirteci (`tokenFile` veya `AGENT_HOST_TOKEN`) | `AGENT_SIGNING_KEY` ve servis belirteci (`AGENT_HOST_TOKEN` veya `tokenFile`) |
+| Ağ | Varsayılan ağ ve `agents`, ayrıca v0.9.0 sonrası sürümlerde `extraction` (Compose); Ingress ve küme Service'leri (Helm) | `agents` ağı, ayrıca v0.9.0 sonrası sürümlerde `extraction` (Compose); dahili ClusterIP Service ve isteğe bağlı NetworkPolicy (Helm) |
+| Yayımlanmış port | Evet (örneğin `3080`) | Yok (varsayılan dahili port `3081`) |
+| ServiceAccount (Helm) | Chart varsayılanı | `automountServiceAccountToken: false` ayarlı özel ServiceAccount |
+| Node ikili dosyası (Docker/Helm) | Standart `node` | `/usr/local/libexec/librechat/node` (yalnızca çalıştırma modu `0111`) |
+
+### Neden Gizli Bilgiler Ayrılır [#why-secrets-are-split]
+
+Web süreci, oturum açma, dinlenme halindeki şifreleme, gelen entegrasyonlar veya hizmet imzalama için kullanılan tüm kimlik bilgilerini barındırır. Ajan ana bilgisayarı, bu değişkenlerden herhangi biri ortamında veya env dosyasında ayarlanmışsa başlatılmayı reddeder.
+
+- **Dinlenme halindeki şifreleme:** `CREDS_KEY`, `CREDS_KEY_PREVIOUS`, `CREDS_IV`
+- **Kullanıcı oturumları ve kimlik sağlayıcıları:** `JWT_SECRET`, `JWT_REFRESH_SECRET`, `OPENID_CLIENT_SECRET`, `OPENID_SESSION_SECRET`, `SAML_SESSION_SECRET`, `GOOGLE_CLIENT_SECRET`, `FACEBOOK_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`, `DISCORD_CLIENT_SECRET`, `APPLE_PRIVATE_KEY_PATH`, `LDAP_BIND_CREDENTIALS`, `ADMIN_PANEL_SESSION_SECRET`
+- **Posta ve kanal hizmetleri:** `EMAIL_PASSWORD`, `MAILGUN_API_KEY`, `CHANNEL_SERVICE_TOKEN`, `DISCORD_SERVICE_TOKEN`, `DISCORD_EDGE_SIGNING_KEY`
+- **Kod sandbox'ı ve RAG imzalama:** `CODEAPI_JWT_PRIVATE_KEY`, `CODEAPI_JWT_PRIVATE_KEY_BASE64`, `CODEAPI_JWT_PRIVATE_JWK_JSON`, `RAG_JWT_SECRET` (diğer `CODEAPI_JWT_*` ayarları her iki işleme de iletilir)
+- **Kişisel bilgisayar eşleştirme yönetici belirteçleri:** `CODE_BRIDGE_ADMIN_TOKEN`, ayrıca `librechat.yaml` dosyasındaki `endpoints.agents.statefulCodeSessions.environments[].pairing.tokenEnv` tarafından adı verilen herhangi bir değişken
+
+Bir çalıştırma (run), kullanıcının kayıtlı bir API anahtarına, eklenti veya MCP kimlik bilgisine ya da OAuth veya OpenID belirtecine ihtiyaç duyduğunda, bunu web süreciyle talep eder. Ayrıca imzalı, çalıştırmaya özgü bir bilet (ticket) kullanarak kısa ömürlü RAG veya sandbox belirteçleri ile kişisel bilgisayar durumunu da ister.
+
+`filters.messages.pii.action: redact` ile her kullanıcının, redakte edilmiş mesaj orijinalleri için kendine ait bir anahtarı vardır. LibreChat bu anahtarı, `CREDS_KEY` ile şifrelenmiş olarak `usertextkeys` içinde saklar; böylece agent host veritabanı oturum açma bilgileri bu anahtarı okuyamaz. Agent host, bir kullanıcının anahtarını yalnızca metni değiştirilmiş bir mesajla birlikte alır.
+
+v0.9.0 sonrasındaki sürümlerde, agent ana makinesi, Agents API'nin sakladığı akıl yürütme, dosya ve kuyruğa alınmış istekler için ve duraklatılmış bir zamanlamayı onaylamak için bundan türetilmiş bir anahtar da isteyebilir. Bu anahtarı yalnızca çalıştırmanın kullanıcısı için alır ve bu anahtar hiçbir mesajın kilidini açmaz. Herhangi bir kurulum yapmanız gerekmez.
+
+Her iki süreç de `JWT_SECRET` değerini agent host'a açmadan `AGENT_SIGNING_KEY` değişkenini paylaşır. Agent host, bu anahtarı daha sonra web süreci tarafından doğrulanan kısa ömürlü token'ları (eylem oturum açma bağlantıları ve kalıcı MCP App bağlamaları) imzalamak için kullanır.
+
+Her iki süreç de iç çağrılar arasında kimlik doğrulaması yapmak için hizmet belirtecini (`tokenFile` veya `AGENT_HOST_TOKEN`) paylaşır. Diğer gizli bilgilerinizde olduğu gibi bunu özel tutun ve yalnızca bu iki sürece sağlayın.
+
+MongoDB'de web süreci, indeksleri ve `run_users` görünümünü oluşturur ve günceller. Bu görünüm, parola hash'lerini, ikinci faktör sırlarını, yenileme token'larını ve diğer özel kullanıcı alanlarını dışarıda bırakır.
+
+Agent ana bilgisayarı kullanıcıları `run_users` üzerinden okur ve koleksiyon veya dizin oluşturamaz ya da silemez. Bakiye düşümleri, araç onayı kalıcılığı, başlangıç kaynak sahipliği yetkileri ve moderasyon ihlalleri, kaydedilmek üzere web işlemine gönderilir.
+
+Resmi Docker imajlarında, agent host `/usr/local/libexec/librechat/node` yolundan başlatılır. Bu dosyanın sahibi `root` olup izin modu `0111`dir (çalıştırılabilir, ancak root olmayan konteyner kullanıcısı tarafından okunamaz). Linux'ta bu yapı, aynı kullanıcı olarak çalışan diğer süreçlerin, örneğin `stdio` MCP sunucularının, agent host'un ortam değişkenlerini veya belleğini okumasını engeller.
+
+Bir kabuk (shell), `docker compose exec` komutuyla manuel olarak başlatıldığında yine de konteyner ortamını alır. Bu, tam bir konteyner sandbox'ı değil, süreç düzeyinde bir işletim sistemi sınırıdır.
+
+## Docker Compose ile Kurulum [#setup-with-docker-compose]
+
+`docker-compose.agent-host.yml`, `docker-compose.yml` için bir katmandır (overlay). Hem `api` hem de `agent-host` servislerini `ghcr.io/librechat-ai/librechat:${LIBRECHAT_IMAGE_TAG:-latest}` imajından çalıştırır; ayrıca Redis ile tek seferlik çalışan bir `mongodb-logins` konteyneri ekler. Ayrıca MongoDB kimlik doğrulamasını (`mongod --auth`) etkinleştirir ve `agent-host` servisini, yayımlanmış bir portu olmayan ayrı bir `agents` ağına yerleştirir.
+
+`deploy-compose.yml` (bu dosya `librechat-api` kullanır) farklı bir yapıya sahiptir ve bu overlay ile çalışmaz. `docker-compose.mongo-replica.yml` de bununla birleştirilemez, çünkü kimlik doğrulamalı bir replica set bir key dosyası gerektirir.
+
+LibreChat deposunu yerel olarak klonlamadıysanız, `docker-compose.agent-host.yml` dosyasını sürümünüzden `docker-compose.yml` ile aynı dizine indirin. Başlatmadan önce, bu dizinde `librechat.yaml` adlı bir dosyanın zaten var olduğundan emin olun.
+
+<Steps>
+  <Step>
+
+### `.env` Dosyasına Paylaşılan Değişkenler Ekleyin [#add-shared-variables-to-env]
+
+`.env` dosyasına bu değişkenleri ekleyin. Benzersiz rastgele değerler oluşturmak için `openssl rand -hex 32` komutunu kullanın:
+
+- `MONGO_ROOT_PASSWORD`, `MONGO_APP_PASSWORD` ve `MONGO_AGENT_HOST_PASSWORD` değerlerinin her biri en az 16 karakter uzunluğunda olmalı ve yalnızca harf, rakam, `_` veya `-` karakterlerinden oluşmalıdır. Üç değer de birbirinden farklı olmalıdır.
+- `AGENT_HOST_TOKEN` en az 32 görünür ASCII karakter olmalıdır.
+- `AGENT_SIGNING_KEY` en az 32 karakter olmalı ve `JWT_SECRET` ile farklı olmalıdır.
+
+```bash filename=".env"
+LIBRECHAT_IMAGE_TAG=v0.9.0
+AGENT_HOST_TOKEN=<random-32+-chars>
+AGENT_SIGNING_KEY=<random-32+-chars>
+MONGO_ROOT_PASSWORD=<random-16+-alnum-or-dash-underscore>
+MONGO_APP_PASSWORD=<different-random-16+-chars>
+MONGO_AGENT_HOST_PASSWORD=<different-random-16+-chars>
+REDIS_PASSWORD=<random-password>
+```
+
+**Ne görmelisiniz:** Çalıştırma ortamı dosyasını oluşturmadan önce `.env` dosyasında `LIBRECHAT_IMAGE_TAG`, `AGENT_HOST_TOKEN`, `AGENT_SIGNING_KEY`, üç ayrı MongoDB parolası ve `REDIS_PASSWORD` bulunmalıdır.
+
+  </Step>
+  <Step>
+
+### `.env.agent-host` Oluşturun [#create-envagent-host]
+
+`.env.agent-host` dosyasını çalıştırma süreci için oluşturun. `.env` dosyasını bu dosyaya kopyalamayın, çünkü agent host, web'e özgü gizli anahtarlardan herhangi biri mevcutsa başlatılmayı reddeder. Overlay, `MONGO_URI`, Redis ayarları, `DOMAIN_CLIENT`, `DOMAIN_SERVER`, `MEILI_HOST`, `RAG_API_URL`, `AGENT_HOST_TOKEN` ve `AGENT_SIGNING_KEY` değerlerini otomatik olarak sağlar.
+
+```bash filename=".env.agent-host"
+# Model provider keys that agents use, plus every variable referenced by
+# librechat.yaml for models, MCP servers, remote A2A agents, or tools.
+OPENAI_API_KEY=<your-key>
+ANTHROPIC_API_KEY=<your-key>
+
+# Copy any run-relevant non-secret settings from .env with the same values:
+# file storage, code execution (excluding CODEAPI_JWT_PRIVATE_KEY*),
+# web search, moderation, and limits.
+
+# Optional: index answers in Meilisearch as soon as they are saved.
+# SEARCH=true
+# MEILI_MASTER_KEY=<same-as-meilisearch>
+
+# Optional: enable /metrics on port 3081 with Authorization: Bearer <METRICS_SECRET>.
+# METRICS_SECRET=<random-secret>
+```
+
+**Ne görmeniz gerekir:** `.env.agent-host` dosyası `.env` dosyasının yanında bulunur ve yalnızca sağlayıcı anahtarlarını, `librechat.yaml` tarafından referans verilen değişkenleri ve gizli olmayan çalışma ayarlarını içerir (yalnızca web'e özgü gizli bilgiler yer almaz).
+
+  </Step>
+  <Step>
+
+### `librechat.yaml` içinde `endpoints.agents.host` yapılandırması [#configure-endpointsagentshost-in-librechatyaml]
+
+`librechat.yaml` dosyasında `endpoints.agents` altına `host` bloğunu, konteynerleri başlatmadan **önce** ekleyin. `webUrl` değerini `.env` dosyasındaki `PORT` ile eşleşecek şekilde ayarlayın (varsayılan olarak `3080`).
+
+```yaml filename="librechat.yaml"
+version: 1.3.21
+endpoints:
+  agents:
+    host:
+      url: http://agent-host:3081
+      webUrl: http://api:3080
+      tokenFile: /run/secrets/agent-host-token
+```
+
+**Ne görmeniz gerekir:** `librechat.yaml`, `endpoints.agents.host` öğesini `url`, `webUrl` ve `tokenFile: /run/secrets/agent-host-token` ile tanımlar; her iki konteynerin de salt okunur olarak bağlanmasına hazırdır.
+
+  </Step>
+  <Step>
+
+### Her İki Süreci Başlatın [#start-both-processes]
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml up -d
+```
+
+Bu sırayı koruyun: önce `librechat.yaml` dosyasını güncelleyin, ardından başlatın. Web süreci, gerekli MongoDB indekslerini ve `run_users` görünümünü yalnızca `endpoints.agents.host` yapılandırılmış olarak başladığında oluşturur.
+
+**Ne görmeniz gerekir:** `mongodb-logins` günlüğüne `MongoDB logins are ready` yazar ve `0` çıkış koduyla sonlanır. `redis` ve `agent-host` `healthy` durumuna geçer ve `agent-host` günlüğüne `Agent host listening on port 3081` yazar.
+
+Because `up -d` does not restart a running container when only `librechat.yaml` changes, restart both services after any later edit to `librechat.yaml`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml restart api agent-host
+```
+
+  </Step>
+</Steps>
+
+### Compose ve Harici MongoDB'de Veritabanı Girişleri [#database-logins-in-compose-and-external-mongodb]
+
+Ajan ana bilgisayarı için `docker-compose.agent-host.yml` kullanıldığında, `mongodb-logins` her başlatmada `api` ve `agent-host` servislerinden önce çalışır. Bu servis `root`, `librechat` ve `agent-host` kullanıcılarını oluşturur. Bu işlem, daha önce kimlik doğrulaması olmayan mevcut bir veritabanında da gerçekleştirilir. Ayrıca `.env` dosyası değiştiğinde `librechat` ve `agent-host` parolalarını günceller ve çalışan sürüm için `agent-host` rol yetkilerini yeniler.
+
+`checkpointCollectionName` ve `checkpointWritesCollectionName` değerlerini `mongodb-logins` kullanırken ayarlamadan bırakın, böylece varsayılan koleksiyon adları eşleşir. `root` parolası ilk kurulumdaki değerinde kalır; değiştirmek için önce MongoDB'de, ardından `.env` dosyasında güncelleyin.
+
+Harici bir MongoDB kullanıyorsanız, Compose overlay'inde bulunan paketlenmiş veritabanı yerine, rolü ve kullanıcıyı kendiniz oluşturmanız gerekir. Önce sürümün gerektirdiği yetkileri yazdırın (`LibreChat` ifadesini veritabanı adınızla değiştirin):
+
+```bash
+docker run --rm ghcr.io/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+```
+
+Tam `librechat` imajında, `npm run --silent agent-host:rights -- LibreChat` komutu aynı JSON çıktısını verir; `node /app/config/agent-host-rights.js` komutu ise hem `librechat` hem de `librechat-api` üzerinde çalışır. `librechat.yaml` dosyası `agent_checkpoints` veya `agent_checkpoint_writes` adlarını değiştiriyorsa, `rights.json` dosyasını uygulamadan önce bu adları da o dosyada güncelleyin.
+
+Bu komutları, `rights.json` dosyasını içeren dizinde yönetici olarak `mongosh` içinde çalıştırın:
+
+```js
+use admin
+const privileges = JSON.parse(fs.readFileSync('rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+Oluşturulan yetkiler arasında `run_users` rolünü doğrulamak için kullanılan `listCollections` ve `processpresences` üzerinde yazma hakları (`find`, `insert`, `update`, `remove`) bulunmaktadır.
+
+Web sürecinin girişi ayrıca `run_users` koleksiyonunu `collMod` ile güncellemelidir; MongoDB'nin yerleşik `readWrite` rolü bu yetkiyi içermez. Web girişinizde zaten `dbAdmin`, `dbOwner` veya `root` rolü yoksa, bu rolü `admin` veritabanında oluşturun ve web girişinin kimlik doğrulama veritabanında verin. `LibreChat`, `librechat` ve ikinci `use` hedefini kendi veritabanınız, giriş adınız ve `authSource` veritabanınızla değiştirin:
+
+```js
+use admin
+db.createRole({
+  role: 'run-users-view',
+  privileges: [{ resource: { db: 'LibreChat', collection: 'run_users' }, actions: ['collMod'] }],
+  roles: [],
+})
+
+// Switch to the web login's authentication database (for example, admin or LibreChat)
+use admin
+db.grantRolesToUser('librechat', [{ role: 'run-users-view', db: 'admin' }])
+```
+
+<Callout type="warning" title="Amazon DocumentDB 5 ve daha eski sürümler">
+  Amazon DocumentDB 5 ve önceki sürümleri görünümleri (view) desteklemediğinden, agent host `run_users` üzerinden kullanıcılara erişemez. Bu sürümlerde host'un oturum açması için `users` üzerinde `find` yetkisine de ihtiyaç duyulur; bu da agent host'un parola karmalarına ve ikinci doğrulama alanlarına okuyabileceği anlamına gelir. Kullanıcı gizli bilgilerinin çalışma sürecinden gizlenmesini istiyorsanız, görünümleri destekleyen bir MongoDB sürümü kullanın.
+</Callout>
+
+### Docker Compose Kurulumunu Doğrulayın [#verify-docker-compose-setup]
+
+1. Konteyner sağlığını `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml ps` komutuyla kontrol edin. `api` servisinin çalışır durumda olduğunu ve `agent-host` servisinin `healthy` olarak bildirildiğini görmelisiniz (sağlık kontrolü `http://127.0.0.1:3081/readyz` adresini çağırır).
+2. Başlangıç günlüklerini `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml logs api agent-host` komutuyla kontrol edin. `Agent host listening on port 3081` satırını görmeniz ve `[agent host] Not ready` veya reddedilen komut satırlarının bulunmaması gerekir.
+3. Web uygulamasında bir agent'a mesaj gönderin ve akış (streaming) yoluyla gelen yanıtın tamamlandığını ve kaydedildiğini doğrulayın.
+
+### Tek Sürece Geri Dönme (Docker Compose) [#go-back-to-one-process-docker-compose]
+
+1. Yapılandırma dosyasındaki `librechat.yaml` içinde `endpoints.agents` altındaki `host` bloğunu kaldırın.
+2. Üst katman yığınını durdurun ve katman olmadan başlatın:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml down
+docker compose up -d
+```
+
+Mevcut MongoDB verileriniz bozulmadan kalır; yalnızca `docker-compose.yml` dosyası MongoDB'yi tekrar `--auth` olmadan başlatır.
+
+## Helm ile Kurulum (Kubernetes) [#setup-with-helm-kubernetes]
+
+`agentHost.enabled: true` değerini Helm chart'ında ayarlamak, ikinci bir Deployment (`<release>-librechat-agent-host`) ve filtrelenmiş bir ConfigMap ekler. Ayrıca API token'ı olmayan, özel bir ServiceAccount oluşturur.
+
+Grafik ayrıca yalnızca küme içinden erişilebilen dahili bir ClusterIP Service ve bir NetworkPolicy (pod trafiğini sınırlayan bir Kubernetes kural kümesi; `agentHost.networkPolicy.enabled: true` ile varsayılan olarak etkindir) ekler. `agentHost.enabled` için varsayılan değer `false`'tur ve bu durumda grafik çıktısı değişmez.
+
+Grafik, `librechat` veya `librechat-api` imajının herhangi biriyle çalışır (`librechat-api`, Python `stdio` MCP sunucuları için `python3`'ü önceden kurmaz). Bu kurulumu önce bir staging kümesinde test edin; çünkü grafik şablonları şimdiye kadar yalnızca render edilerek doğrulanmıştır.
+
+<Steps>
+  <Step>
+
+### Redis'i Etkinleştirin ve Uyumlu Bir Sürüm Seçin [#enable-redis-and-choose-a-compatible-release]
+
+Paketlenmiş Redis'i etkinleştirin (`redis.enabled: true`) veya `USE_REDIS: "true"`, `REDIS_URI` ayarlarıyla harici bir Redis yapılandırın ve `USE_REDIS_STREAMS` değerini ayarlamayın veya `"true"` olarak bırakın. `image.tag` değerini `v0.9.0` veya daha yeni bir sürüm olarak ayarlayın; her iki Deployment da aynı imajı ve etiketi paylaşır.
+
+Yeni bir Helm kurulumunda paketle gelen MongoDB alt grafiğini kullanmak için, `deployment/<release>-mongodb` adımdan önce çalışsın diye ilk olarak `agentHost.enabled: false` (varsayılan değer) ile kurulum yapın. Ardından Adım 5'te `agentHost.enabled: true` ile `helm upgrade` çalıştırın. Hâlihazırda çalışan harici bir MongoDB'niz varsa, önce giriş bilgilerini oluşturun ve ardından tek bir `helm upgrade --install` komutuyla dağıtımı gerçekleştirin.
+
+**Ne görmeniz gerekir:** Sürüm etiketiniz ve Redis değerleriniz seçilmiş olmalı ve (paketle gelen MongoDB için) `deployment/<release>-mongodb` çalışıyor ve hazır durumda olmalıdır.
+
+  </Step>
+  <Step>
+
+### Agent Host MongoDB Girişini Oluşturun [#create-the-agent-host-mongodb-login]
+
+Sürümün yetki (rights) JSON'unu yazdırın ve MongoDB'ye uygulayın. Paketle gelen MongoDB alt grafiği için (`deployment/<release>-mongodb` çalışır durumdayken; oluşturulan `root` parolasını okumak için bkz. [Yükseltmeler sırasında oluşturulan parolaları koruma](/docs/local/helm_chart#keeping-the-generated-passwords-across-upgrades)):
+
+```bash
+docker run --rm registry.librechat.ai/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+kubectl exec -i deployment/<release>-mongodb -- sh -c 'cat > /tmp/rights.json' < rights.json
+kubectl exec -it deployment/<release>-mongodb -- mongosh admin -u root -p
+```
+
+`mongosh` içinde:
+
+```js
+const privileges = JSON.parse(fs.readFileSync('/tmp/rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+Eğer `librechat.yaml` kontrol noktası koleksiyonlarının adlarını değiştiriyorsa, önce `rights.json` dosyasını güncelleyin. Web girişinde `root`, `dbAdmin` veya `dbOwner` rolü bulunmayan harici bir MongoDB için ayrıca `run_users` üzerinde `collMod` yetkisi verin. Ayrıntılar için bkz. [Compose ve Harici MongoDB'de Veritabanı Girişleri](#database-logins-in-compose-and-external-mongodb).
+
+**Ne görmelisiniz:** `rights.json` dosyası bir JSON dizisi halinde ayrıcalıkları içerir ve `mongosh`, hem `createRole` hem de `createUser` için `{ ok: 1 }` sonucunu doğrular.
+
+  </Step>
+  <Step>
+
+### `AGENT_SIGNING_KEY` Değerini Web Süreç Sırrına Ekleyin [#add-agent_signing_key-to-the-web-process-secret]
+
+`openssl rand -hex 32` ile bir anahtar oluşturun (en az 32 karakter olmalı ve `JWT_SECRET` ile farklı olmalıdır). `AGENT_SIGNING_KEY` değerini, `global.librechat.existingSecretName` ile belirtilen web süreci Secret'ına ekleyin.
+
+**Beklenen sonuç:** Web process Secret içinde `AGENT_SIGNING_KEY` bulunur ve aynı değer Adım 4 için hazır durumdadır.
+
+  </Step>
+  <Step>
+
+### İki Agent Host Secret'ı Oluşturun [#create-the-two-agent-host-secrets]
+
+Çalıştırma sürecinin ihtiyaç duyduğu yalnızca gerekli değerleri içeren bir env dosyası (örneğin `run.env`) oluşturun:
+
+- `MONGO_URI` değişkenini, URL'de güvenli bir parola içeren `agent-host` kullanıcısıyla kullanın; örneğin `mongodb://agent-host:<password>@<release>-mongodb:27017/LibreChat?authSource=admin`
+- `AGENT_SIGNING_KEY` (web sürecindeki Secret ile tamamen aynı değer)
+- Agent'lar tarafından kullanılan model sağlayıcı API anahtarları ve `librechat.yaml` içinde modeller, MCP sunucuları, uzak A2A agent'ları veya araçlar için tanımlanan diğer tüm değişkenler
+- `METRICS_SECRET`, agent ana bilgisayarındaki `/metrics` uç noktasını kazımayı planlıyorsanız
+
+Herhangi bir yalnızca web'e özgü gizli anahtarı (`JWT_SECRET`, `CREDS_KEY`, `RAG_JWT_SECRET`, `CODEAPI_JWT_PRIVATE_KEY*` veya [Gizli Anahtarlar Neden Ayrılır](#why-secrets-are-split) bölümünde listelenen diğerleri) dahil etmeyin. Her iki Kubernetes Secret'ı da oluşturun:
+
+```bash
+kubectl create secret generic librechat-agent-host --from-env-file=run.env
+openssl rand -hex 32 | tr -d '\n' | \
+  kubectl create secret generic librechat-agent-host-token --from-file=token=/dev/stdin
+```
+
+**Ne görmeniz gerekir:** `kubectl` çıktısı `secret/librechat-agent-host created` ve `secret/librechat-agent-host-token created` olarak görünmelidir.
+
+  </Step>
+  <Step>
+
+### `values.yaml` Dosyasını Yapılandırma ve Dağıtma [#configure-valuesyaml-and-deploy]
+
+`agentHost.enabled: true` ayarlayın, her iki Secret'a da başvurun (`agentHost.existingSecretName` değeri `global.librechat.existingSecretName` ile farklı olmalıdır), dosya depolama modunu seçin (`agentHost.sharedImageVolume`) ve `librechat.yaml` dosyasına `tokenFile: /etc/librechat/agent-host/token` değerine sahip `endpoints.agents.host` ekleyin.
+
+- Eğer `DOMAIN_CLIENT`, `DOMAIN_SERVER` veya diğer çalışma ayarları `librechat.configEnv` yerine `global.librechat.env` veya web Secret'ından geliyorsa, bunları `agentHost.configEnv` ya da `agentHost.env` içine ekleyin.
+- `librechat.configEnv` içinde herhangi bir özel `pairing.tokenEnv` değişkenini tutmayın (bunu web Secret'a veya `global.librechat.env` içine koyun). Chart, özel değişken adlarını değil, `CODE_BRIDGE_ADMIN_TOKEN` değişkenini otomatik olarak kaldırır.
+
+```yaml filename="values.yaml"
+agentHost:
+  enabled: true
+  existingSecretName: librechat-agent-host
+  tokenSecret:
+    name: librechat-agent-host-token
+  # Set false when storing files in S3, Azure, or Firebase.
+  # Set true only for local file storage (requires ReadWriteMany volumes below).
+  sharedImageVolume: false
+
+librechat:
+  configYamlContent: |
+    version: 1.3.21
+    endpoints:
+      agents:
+        host:
+          url: http://<release>-librechat-agent-host:3081
+          webUrl: http://<release>-librechat:3080
+          tokenFile: /etc/librechat/agent-host/token
+```
+
+Dosyaları nesne depolama yerine yerel olarak saklıyorsanız, `agentHost.sharedImageVolume: true` ve `librechat.imageVolume.accessModes: ReadWriteMany` değerlerini ayarlayın. (`ReadWriteMany`, birden fazla pod'un aynı birimi bağlayıp yazmasına olanak tanır.) Aynı `ReadWriteMany` PVC'yi her iki Deployment'ta da `/app/uploads` yoluna bağlayın:
+
+```yaml filename="values.yaml"
+librechat:
+  imageVolume:
+    enabled: true
+    accessModes: ReadWriteMany
+
+volumes: &shared-uploads
+  - name: uploads
+    persistentVolumeClaim:
+      claimName: librechat-uploads
+volumeMounts: &shared-uploads-mount
+  - name: uploads
+    mountPath: /app/uploads
+
+agentHost:
+  sharedImageVolume: true
+  volumes: *shared-uploads
+  volumeMounts: *shared-uploads-mount
+```
+
+Sürümü yükleyin veya yükseltin:
+
+```bash
+helm upgrade --install <release> oci://ghcr.io/librechat-ai/librechat-chart/librechat -f values.yaml
+```
+
+**Ne görmeniz gerekir:** Helm, sürüm yükseltmesini render hataları olmadan tamamlar ve hem `<release>-librechat` hem de `<release>-librechat-agent-host` Deployment'ları pod oluşturmaya başlar.
+
+Eğer `librechat.yaml` dosyasını kendi ConfigMap'inizde (`librechat.existingConfigYaml`) yönetiyorsanız, yükseltmeyi çalıştırmadan **önce** `endpoints.agents.host` değerini bu ConfigMap'e ekleyin. Helm, harici bir ConfigMap üzerinde yapılan sonraki düzenlemeleri algılamadığı için, herhangi bir düzenlemeden sonra her iki Deployment'ı birlikte yeniden başlatın:
+
+```bash
+kubectl rollout restart deployment/<release>-librechat deployment/<release>-librechat-agent-host
+```
+
+  </Step>
+</Steps>
+
+### Helm Ağ Politikası, Probe'lar ve Metrikler [#helm-network-policy-probes-and-metrics]
+
+**NetworkPolicy (`agentHost.networkPolicy.enabled: true`):**
+
+- Yalnızca kümenizin ağ eklentisi Kubernetes NetworkPolicy kurallarını uyguluyorsa zorunlu kılınır ve yalnızca agent host pod'larına uygulanır.
+- Varsayılan ingress, web pod'larından, sibling agent host pod'larından (çok replikalı `stdio` MCP yönlendirmesi için) ve `agentHost.networkPolicy.metricsFrom` değerinden port `3081`'e erişime izin verir.
+- Varsayılan çıkış (egress) trafiği; DNS, web pod'larını, kardeş agent host pod'larını ve paketlenmiş chart servislerini (MongoDB, Redis, Meilisearch, RAG API, Langfuse fanout) kabul eder. Ayrıca `agentHost.networkPolicy.publicPorts` (varsayılan olarak `[443]`) üzerinden genel IP adreslerine erişime izin verir.
+- `agentHost.networkPolicy.egress` kuralları ekleyin; chart dışındaki herhangi bir harici veritabanı, özel model endpoint'i veya özel MCP sunucusu için bu kuralları tanımlayın.
+- Because the web process also calls remote A2A agents directly, any separate NetworkPolicy on web pods must allow outbound traffic to those A2A endpoints.
+
+Wait, I should correct my previous output: the translation should be provided, not the original text. Here is the Turkish translation:
+
+Web süreci uzak A2A ajanlarını doğrudan da çağırdığından, web pod'larına uygulanan ayrı bir NetworkPolicy, bu A2A uç noktalarına giden trafiğe izin vermelidir.
+
+**Probe'lar ve metrikler:**
+
+- **Probe'lar:** Başlangıç ve canlılık (liveness) probe'ları `/livez` adresini çağırır ve dinlemeye başladığında `200 OK` döndürür. Hazırlık (readiness) probe'u `/readyz` adresini çağırır; başlatma tamamlanana kadar (Redis, MongoDB indeksleri ve `run_users`), Redis bağlantısı koptuğunda veya kapatma sırasında boşaltma yapılırken `503 NOT_READY` döndürür. v0.9.0 sonrası sürümlerde ayrıca bağlı bir Redis yanıt vermediğinde ve `server.readiness.checks.database: true` ayarlıyken veritabanı yanıt vermediğinde de aynı yanıt döndürülür.
+- **Metrikler:** Bağlantı noktası `3081` üzerindeki `/metrics`, `METRICS_SECRET` değeri `agentHost.existingSecretName` içinde ayarlanmadığı ve kazıyıcı (scraper) `Authorization: Bearer <METRICS_SECRET>` başlığını göndermediği sürece `401` döndürür. Kazıma (scrape) ek açıklamalarını `agentHost.service.annotations` altına ekleyin ve kazıyıcınıza izin vermek için `agentHost.networkPolicy.metricsFrom` alanını yapılandırın.
+
+### Helm Kurulumunu Doğrulayın [#verify-helm-setup]
+
+1. `kubectl get pods -l app.kubernetes.io/instance=<release>` komutuyla her iki Deployment'ın hazır hale gelmesini bekleyin. Hem web hem de agent host pod'ları `Running` durumunda ve `1/1` hazır olarak görünmelidir (`extraction.enabled` değeri `true` iken, v0.9.0 sonrası sürümlerde chart `3.3.0` kullanılıyorsa `2/2`).
+2. Ajan ana bilgisayarı günlüklerini `kubectl logs deployment/<release>-librechat-agent-host` komutuyla kontrol edin. `[agent host] Not ready` veya MongoDB bağlantı reddi hataları olmadan `Agent host listening on port 3081` mesajını görmelisiniz.
+3. LibreChat içindeki bir agent'a mesaj gönderin ve yanıtın normal şekilde akışla (stream) geldiğini ve kaydedildiğini doğrulayın.
+
+### Tek Sürece Geri Dönme (Helm) [#go-back-to-one-process-helm]
+
+`librechat.yaml` dosyasından (`librechat.configYamlContent` veya `librechat.existingConfigYaml` ConfigMap'iniz) `endpoints.agents.host` alanını kaldırın, values dosyanızda `agentHost.enabled: false` ayarını yapın ve `helm upgrade` komutunu çalıştırın. `librechat.existingConfigYaml` kullanıyorsanız ayrıca `kubectl rollout restart deployment/<release>-librechat` komutunu da çalıştırın.
+
+## Yapılandırma Anahtarları ve Ortam Değişkenleri [#configuration-keys-and-environment-variables]
+
+`endpoints.agents.host` bloğu yalnızca başlangıçta `librechat.yaml` dosyasından okunur ve Yönetici Paneli'nden veya kullanıcıya özel geçersiz kılmalarla değiştirilemez. Tam başvuru tabloları için bkz. [`endpoints.agents.host`](/docs/configuration/librechat_yaml/object_structure/agents#host) ve [Agent Host ortam değişkenleri](/docs/configuration/dotenv#agent-host).
+
+### `endpoints.agents.host` Anahtarları [#endpointsagentshost-keys]
+
+`url` değerini doğrudan agent host'una, `webUrl` değerini ise doğrudan web sürecine yönlendirin. v0.9.0 sürümünden sonraki sürümlerde, çalışma bilgisi, kuyruk işlemleri ve ücretlendirmeler için `webUrl`'e yapılan istekler bir yönlendirmede durur. v0.9.0 sürümünde ise bu istekler yönlendirmeleri takip eder.
+
+| Anahtar | Tür | Varsayılan | Aralık / Kurallar | Amaç |
+| --- | --- | --- | --- | --- |
+| `url` | String (URL) | Gerekli | Geçerli bir URL | Web işleminin aracı ana bilgisayara ulaştığı iç adres. Asla herkese açık olarak sunulmamalıdır. |
+| `webUrl` | String (URL) | Gerekli | Geçerli bir URL | Aracı ana bilgisayarın, takip sorgularını kuyruğa almak ve aracılı çağrılar için web işlemine ulaştığı iç adres. Asla herkese açık olarak sunulmamalıdır. |
+| `tokenFile` | String | Gerekli | Boş olmayan yol | Paylaşılan hizmet belirtecini içeren dosya (satır başına 32 veya daha fazla görünür ASCII karakter). `AGENT_HOST_TOKEN` ayarlandığında geçersiz kılınır. |
+| `queueTimeoutMs` | Integer | `30000` | `1000` ile `300000` arası | Aracı ana bilgisayarın, web işleminin takip işini kuyruğa almasını veya bir ücretlendirme isteğini kabul etmesini beklediği milisaniye cinsinden süre. |
+| `tokenTimeoutMs` | Integer | `60000` | `1000` ile `300000` arası | Aracı ana bilgisayarın, web işleminin aracılı belirteç, kimlik bilgisi, onay veya gizli anahtar isteklerini yanıtlamasını beklediği milisaniye cinsinden süre. |
+| `ticketGraceMs` | Integer | `3600000` | `0` ile `86400000` arası | Bir çalıştırma sona erdikten sonra, arka plan araçları veya alt ajanlar için hâlâ kullanıcı belirteçleri isteyebileceği milisaniye cinsinden süre. |
+| `programPingMs` | Integer | `15000` | `1000` ile `300000` arası | Web ile aracı ana bilgisayar arasındaki bir `stdio` MCP bağlantısında canlılık sinyalleri (keepalive ping) arasındaki milisaniye cinsinden süre. |
+| `programIdleMs` | Integer | `45000` | `2000` ile `600000` arası | Bir `stdio` MCP bağlantısı ve programının sonlandırılmadan önceki, hiçbir etkinliğin olmadığı milisaniye cinsinden süre. En az `2 * programPingMs` olmalıdır. |
+| `chargeAwayMs` | Integer | `180000` | `1000` ile `300000` arası | Web işlemi yanıt vermediği sürece (örneğin yeniden başlatma sırasında) aracı ana bilgisayarın bir yanıt ücretlendirmesini yeniden denediği milisaniye cinsinden süre. |
+| `chargeFailedMs` | Integer | `30000` | `1000` ile `300000` arası | Web işlemi HTTP `500` döndürdükten sonra aracı ana bilgisayarın bir yanıt ücretlendirmesini yeniden denediği milisaniye cinsinden süre. |
+| `startWithinMinutes` | Integer | `60` | `0` ile `720` arası | Hiçbir aracı ana bilgisayar almadığında (örneğin yeniden başlatma sırasında) planlanmış çalıştırmaların, olay çalıştırmalarının, kuyruğa alınmış sohbet mesajlarının ve arka plan yanıtlarının bekleyeceği dakika cinsinden süre. `0` değeri, birkaç saniye sonra vazgeçer. |
+
+### Ortam Değişkenleri [#environment-variables]
+
+| Değişken | İşlem | Varsayılan | Kurallar / Amaç |
+| --- | --- | --- | --- |
+| `AGENT_SIGNING_KEY` | Her ikisi | Yok (zorunlu) | En az 32 karakter olmalı; her iki işlemde de aynı olmalı ve `JWT_SECRET` ile farklı olmalıdır. Eylem oturum açma durumunu ve kalıcı MCP App bağlamalarını imzalar. |
+| `AGENT_HOST_TOKEN` | Agent host (veya her ikisi) | Yok | Ayarlandığında `tokenFile` değerini geçersiz kılar. Bir veya daha fazla belirteç (satır başına bir tane), her biri 32 veya daha fazla görünür ASCII karakterden oluşmalıdır. İlk satır gönderilir; tüm satırlar kabul edilir. |
+| `LIBRECHAT_ENV_PATH` | Her ikisi | `.env` (web) / `.env.agent-host` (agent host) | Başlangıçta yüklenen env dosyasının yolu. |
+| `BAN_VIOLATIONS` | Her ikisi | Bu işlemde ayarlanmamışsa `false` | Her iki işlemde de aynı değeri kullanın. v0.9.0 sonrası sürümlerde Compose katmanı bu değeri `.env` dosyasından agent host'a aktarır. v0.9.0'da bunu `.env.agent-host` dosyasında da ayarlayın. Helm, `agentHost.configEnv` içinde geçersiz kılınmadığı sürece `librechat.configEnv.BAN_VIOLATIONS` değerini paylaşır. Özel Compose dosyaları veya diğer kurulumlarda, her iki işlem için de ayarlayın. |
+| `HOST` | Agent host | `localhost` (Compose ve Helm'de `0.0.0.0`) | Dinleme adresi (yalnızca IPv6 kümeleri için Helm'de `agentHost.listenAddress` üzerinden `::`). |
+| `PORT` | Agent host | `3081` | Dahili HTTP portu (Helm'de `agentHost.service.port`). |
+| `METRICS_SECRET` | Agent host | Yok | Agent host üzerindeki `/metrics` uç noktasını kazımak için gereken taşıyıcı (bearer) belirteci. Ayarlanmadığında `401` döndürür. |
+| `CONTINUE_ON_UNCAUGHT_EXCEPTION` | Agent host | `false` | `true` olduğunda, yakalanmamış bir istisnadan sonra agent host'u çalışır durumda tutar; böylece tek bir başarısız çalıştırma, diğer devam eden çalıştırmaları sonlandırmaz. |
+
+Docker Compose (`docker-compose.agent-host.yml`) kullanılırken `.env` dosyasında ayrıca `LIBRECHAT_IMAGE_TAG` (varsayılan değeri `latest`), `MONGO_ROOT_PASSWORD`, `MONGO_APP_PASSWORD`, `MONGO_AGENT_HOST_PASSWORD` (`[A-Za-z0-9_-]` karakterlerinden oluşan, 16 veya daha fazla karakterli ve üçü de birbirinden farklı olmalı) ve `REDIS_PASSWORD` değerleri bulunmalıdır.
+
+## Nerede Neyin Çalıştığı, Sınırlar ve Kesinti Davranışı [#what-runs-where-limits-and-downtime-behavior]
+
+### İş Yükü Yerleşimi [#workload-placement]
+
+| İş yükü | Nerede çalışır | Notlar |
+| --- | --- | --- |
+| Sohbet turları (mesajlar, düzenlemeler, yeniden üretmeler, onaylar/devam ettirmeler, oturum devirleri) | Agent host | Web, kimlik doğrulamasını, yasaklamaları, koşulları, özel metni ve hız sınırlarını denetler, ardından devreder. Tarayıcı SSE akışları, Durdur ve Yönlendir, Redis üzerinden web'de kalır. |
+| Agents API (`chat/completions`, `responses`, arka plan yanıtları, Responses üzerinden A2A görevleri) | Agent host | Web kimlik doğrulaması yapar, hız sınırı uygular, devreder ve yanıtları iletir. Yönetim rotaları (`/api/agents/v1/agents`, `/api/agents/v1/skills`) ve okuma/iptal rotaları web'de kalır. |
+| Zamanlamalar | Tetikleme web'de; yürütme agent host'ta | Zamanlayıcılar, kalıcılık ve kuyruğa alma web'de kalır. Tetiklenen veya devam ettirilen turlar, sohbet yolu üzerinden agent host'a yönlendirilir. |
+| Olay tetikleyicileri | Alım ve kuyruğa alma web'de; yürütme agent host'ta | Gelen rotalar (`/api/agents/events/in`), tetikleyici kuyruğa alma ve takip kuyruğa alma web'de kalır. Gönderilen çalıştırmalar agent host'ta yürütülür. |
+| Kanallar (Slack, Discord) | Gateway/webhook'lar ve token'lar web'de; yürütme agent host'ta | Kanal servis token'ları web'de (ve kanal gateway'inde) kalır. Gönderilen agent turları agent host'ta yürütülür. |
+| `stdio` üzerinden MCP sunucuları | Agent host | Agent host, tüm `stdio` programlarını başlatır (keşif, kullanıcı başına, zamanlamalar, MCP Apps). Web hiçbir program başlatmaz ve `/api/agents/programs` üzerinden iletişim kurar. |
+| Kod oturumları | Agent host'ta çalışır; imzalama ve durum web'de | Web, `CODEAPI_JWT_PRIVATE_KEY*` ve `pairing.tokenEnv` (`CODE_BRIDGE_ADMIN_TOKEN`) değerlerini tutar, sandbox token'ları üretir ve worker durum kontrollerini yanıtlar. |
+| Oturum açma, sayfalar, faturalandırma, onaylar, ihlaller, kimlik bilgileri, lider görevleri | Web süreci | Oturum açmayı, arayüzü, bakiye düşümlerini, hatırlanan onayları, ilk sahiplik yetkilendirmelerini, yasaklamaları, kimlik bilgisi çözmeyi, OAuth yenilemelerini, veritabanı indekslerini, `run_users` tablosunu ve küme lider görevlerini yönetir. |
+
+Her iki süreç de uzak A2A ajanlarını doğrudan çağırır. `librechat.yaml` dosyasının uzak A2A ajanları veya `stdio` MCP sunucuları için başvurduğu ortam değişkenleri, her iki süreçte de aynı değerlere sahip olmalıdır.
+
+### Sınırlar ve Operasyonel Notlar [#limits-and-operational-notes]
+
+- **Đstek boyutları:** Ajan ana bilgisayarı en fazla `4 MB` JSON devir yükü kabul eder. MCP program mesajı istekleri en fazla `1 MB` kabul eder ve `512 KiB` parçalara bölünür.
+- **Kapatma penceresi:** `SIGTERM` sinyali alındığında agent host yeni çalıştırmaları kabul etmeyi durdurur ve aktif çalıştırmaları en fazla `60` saniye boyunca tamamlar veya kaydeder. `stop_grace_period` (Compose) ve `agentHost.terminationGracePeriodSeconds` (Helm) değerlerini bundan daha yüksek tutun (varsayılan olarak `75` saniye; Helm ayrıca `SIGTERM` sinyalinden önce 5 saniyelik bir `preStop` beklemesi çalıştırır).
+- **Çalıştırma bileti ömrü:** Devredilen her çalıştırma, `24` saat geçerli imzalı bir bilet taşır. Bir çalıştırma sona erdikten sonra, web süreci arka plan araçları veya alt ajanlar için kullanıcı belirteci isteklerini varsayılan olarak `ticketGraceMs` (varsayılan `1` saat) süresince kabul etmeye devam eder.
+- **`stdio` MCP sunucuları agent host dışında:** v0.9.0 sonrası sürümlerde, `.env` dosyasında `MCP_PROGRAMS=1` ayarlandığında bu programlar her iki süreç için de [kendi konteynerinde](/docs/local/docker#mcp-programs) çalıştırılır. Bu bölümdeki `stdio` sunucularıyla ilgili noktalar bu durumda geçerli değildir.
+- **`stdio` MCP belleği:** Her web replika ve her kullanıcı için her `stdio` sunucu süreci agent host içinde çalışır. Bellek limitini buna göre boyutlandırın.
+- **`stdio` MCP dosyaları ve ikili dosyaları:** `stdio` sunucuları için gerekli dosyaları agent host'a bağlayın ve kullanılıyorsa `DEPLOYMENT_PLUGINS_DIR` dizinini her iki sürece de bağlayın. `node`, `npx`, `uvx` ve `python3` dışındaki tüm çalışma zamanı ikili dosyalarını kurun (`librechat-api`, `python3` içermez).
+- **Plugin hook'ları (`DEPLOYMENT_PLUGIN_HOOKS` ve `agentPlugins.requireGuards`):** `DEPLOYMENT_PLUGIN_HOOKS` değerini `.env` ve `.env.agent-host` dosyalarında aynı olacak şekilde ayarlayın; agent'lar `agent-host` içinde çalıştığı için bu değişkeni orada bırakmak, plugin hook'larının araç çağrılarını kontrol etmemesi anlamına gelir.
+
+  Her çalıştırma devri sırasında agent host, eklentilerini, hook'larını, `agentPlugins.onGuardFailure` ve `agentPlugins.hookTimeoutMs` ayarlarını web sürecindekilerle karşılaştırır (hook'ların arkasındaki programlar karşılaştırılmaz) ve farklılıkları kaydeder (kurulum başına en fazla on dakikada bir). Herhangi bir süreçte [`agentPlugins.requireGuards: true`](/docs/configuration/librechat_yaml/object_structure/config#agentplugins) ayarlanmışsa, iki süreç farklı olduğu sürece çalıştırmalar başlatılmaz.
+- **`stdio` MCP için proxy'ler:** Web ile agent host arasındaki özel bir proxy, boşta bekleyen bağlantılara `programPingMs` değerinden (varsayılan `15` sn) daha uzun süre izin vermelidir. `/api/agents/programs` yolunu tamponlamamalıdır. Agent host `x-accel-buffering: no` başlığını gönderir, bu nedenle varsayılan nginx yapılandırmasında bir değişiklik gerekmez.
+- **Birden fazla replika için `stdio` MCP:** Replikalar `stdio` mesajlarını, akışın açıldığı pod IP'si ve bağlantı noktasına doğrudan iletir. Bir loopback adresinden bağlantıları devreden bir sidecar proxy, çoklu replika `stdio` iletimini bozar.
+
+### Agent Host Kapalıyken Kullanıcıların Gördükleri [#what-users-see-when-the-agent-host-is-down]
+
+- **Sohbet turları:** Web süreci, `code: "SERVER_NOT_READY"`, `Retry-After: 1` ve `"Agent runs are unavailable right now."` ile HTTP `503` döndürür.
+- **Sohbet yeniden deneme:** Tarayıcı, aynı istek kimliğiyle her saniyede bir yeniden deneme yapar ve bu işlem en fazla 2 dakika sürer. Ana sunucu hâlâ kullanılamıyorsa, kullanıcının mesajı yeniden gönderebilmesi için mesajın altında `"Agent runs are unavailable right now."` ifadesi görüntülenir.
+
+  v0.9.0 sonrası sürümlerde, araç onayları, agent sorularına verilen yanıtlar ve araç girdileri de aynı şekilde en fazla 2 dakika boyunca beklemeye alınır ve yeniden denenir.
+- **Agents API:** İstekler, `code: "agent_host_unavailable"`, `Retry-After: 1` ve `"Agent runs are unavailable right now."` içeren HTTP `503` yanıtı döndürür.
+- **Zamanlanmış çalıştırmalar, olaylar, kuyruğa alınmış mesajlar ve arka plan yanıtları:** Hiçbir çalıştırma işleminin çalıştırmayı üstlenmediğinden kesin olarak emin olunduğunda (5 saniye içinde bağlantı yok, hazır değil veya sürüm uyuşmazlığı), bunlar bir yeniden deneme hakkı tüketmeden `startWithinMinutes` değerine kadar (varsayılan `60` dakika; daha önceki bir zamanlama veya `events.runs` son tarihi tarafından sınırlandırılır) bekler.
+
+  Kuyruğa alınmış sohbet mesajları **"Temsilcilerin kullanılabilir olması bekleniyor"** ifadesini gösterir ve kaldırılabilir. Zamanlamalar ve etkinlikler çalıştırma geçmişinde **Bekliyor** durumunu gösterir ve kapatıldıklarında veya silindiklerinde başlamazlar. Arka plan yanıtları iptal edilebilir.
+
+  Süre dolduğunda zamanlamalar ve olaylar **Missed** (**Zamanında başlatılmadı**) olarak kaydedilir; bu bir hata sayılmaz ve arka plan yanıtları `not_started_in_time` koduyla `failed` durumunda sonlanır.
+
+  Web süreci de durdurulduysa, pencere süresi 5 dakikadan fazla önce dolmuş çalıştırmalar, süreç geri döndüğünde iptal edilir. Agent host tekrar çevrimiçi olduğunda, bekleyen çalıştırmalar olağan eşzamanlılık sınırları içinde, bir dakikaya kadar yayılarak başlatılır.
+- **Devir sırasında bağlantı kesildi (API veya istek kimliği yok):** TCP bağlantısı kurulduktan sonra bağlantı koparsa, web süreci HTTP `502` (`agent_run_outcome_unknown`) yanıtı döndürür ve isteği yeniden oynatmaz. Mesaj şöyledir: `"The connection to the agent run was lost. It may have started."` Ayrıca `x-should-retry: false` değerini ayarlar.
+- **Aktarım sırasında bağlantı kesildi (istek kimliğiyle sohbet):** İstemci istek kimliğiyle bir sohbet turunu yeniden denediğinizde, çalıştırmaya yeniden katılır veya yanıtı çift ücretlendirme yapmadan döndürür.
+- **Halihazırda devam eden çalışmalar:** Agent sunucusu bir çalışma sırasında çökerse, başka bir sunucu bu çalışmanın yazma işlemlerini engeller ve Redis kiralaması (lease) sona erdiğinde çalışmayı sonlandırır. Varsayılan olarak bu, `ttlMs + recoverAfterMs` süresini alır (40 sn, her 15 sn'de bir kontrol edilir). Çalışma ilk kiralamadan önce ölmüşse, bu süre `startWithinMs` (2 dk, artı 15 sn'lik tarama) olur.
+- **Çökme sonrası kısmi yanıtlar:** Kaydedilmiş kısmi yanıtlar korunur ve kullanıcıdan tekrar denemesi istenir. Bkz. [`redisGenerationLease`](/docs/configuration/librechat_yaml/object_structure/agents#redisgenerationlease).
+- **`stdio` MCP sunucuları:** Ajan ana bilgisayarına ulaşılamadığı sürece araç çağrıları başarısız olur. Ajan ana bilgisayarı yeniden başlatıldığında, `stdio` programları sonlanır ve web işlemi bunlara otomatik olarak yeniden bağlanır.
+
+## Güncelleme, Yuvarlanan Güncellemeler, Karışık Sürümler ve Geri Alma [#updating-rolling-updates-mixed-versions-and-rollback]
+
+v0.9.0 sonrasındaki sürümlerde, önce web sürecini, ardından agent host'u aynı sürüme güncelleyin. Her ikisi de güncellenene kadar, yarıda kalan bir çalıştırma kredilerin bloke kalmasına neden olabilir veya ayrılmış (detached) bir işlemin takip adımını ya da sırada bekleyen bir **Steer** mesajını geciktirebilir. v0.9.0'da her iki süreci birlikte güncelleyin.
+
+- **Docker Compose:** `LIBRECHAT_IMAGE_TAG` değerini ayarlayın ve `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml pull` komutunu çalıştırın. Aynı iki dosyayla `up -d api` komutunu çalıştırın, web sürecinin `/readyz` adresinde `200` döndürmesini bekleyin, ardından `up -d` komutunu çalıştırın. Overlay yalnızca `api` servisinin başlamasını bekler.
+- **MongoDB yetkilerini önce güncelleyin (Helm ve harici MongoDB):** Her sürüm, `agent-host` rolü için farklı yetkilere ihtiyaç duyabilir. Daha yeni bir agent host başlatmadan önce, yeni imajla `node /app/config/agent-host-rights.js LibreChat > rights.json` komutunu çalıştırın. Ardından `mongosh` içinde `db.updateRole('agent-host', { privileges })` komutunu çalıştırın.
+- **Compose rolü güncellemeleri:** Docker Compose (`docker-compose.agent-host.yml`) üzerinde, `up -d` komutunu çalıştırdığınızda `mongodb-logins` otomatik olarak `agent-host` rolünü yeniler.
+- **Helm:** Her iki Deployment da `image.tag` değerini paylaşır ve sabit bir sıra olmadan yayınlanır. Önce web'i güncellemek için agent çalıştırmalarını duraklatmayı planlayın. Yeni etiketle `helm upgrade` komutunu ve `agentHost.replicaCount: 0` değerini çalıştırın. Web yayını tamamlandığında, önceki agent host replika sayısını geri yükleyin ve `helm upgrade` komutunu yeniden çalıştırın.
+- **Yuvarlanan güncellemeler:** Agent host Deployment'ı `maxSurge: 1` ve `maxUnavailable: 0` kullanır. Yeni web pod'u başlamadan önce başlarsa ve `mcpServers` değiştiyse, yeni web pod'u başlayana kadar yalnızca eski sunucu listesini bilir.
+- **Güncellemeler sırasında devir (handover) sürümü değişiklikleri:** Bir sürüm, çalıştırma devir (handover) biçimini değiştirebilir. Yalnızca bir süreç güncellenirken, çalıştırma süreci yeni çalıştırmaları başlatmadan veya ücretlendirmeden önce reddeder. Sohbet turları için tarayıcı, aynı istek kimliğiyle her saniye yeniden dener ve bu işlem en fazla 2 dakika sürer.
+- **Sürümler hâlâ farklıysa:** 2 dakika sonra, yeniden gönderilecek mesajın altında `"Agent runs are unavailable right now."` ifadesi görünür. Araç onayları ve soruları, yeniden gönderilmek üzere ekranda kalır. Agents API istekleri `Retry-After: 1` başlığıyla HTTP `503` yanıtı alır.
+- **Yuvarlanan güncellemeler sırasında kuyruğa alınmış çalıştırmalar:** Kuyruğa alınmış zamanlamalar, olaylar, sohbet mesajları ve arka plan yanıtları, agent host yeniden başlatılırken veya başka bir sürüm çalışırken `startWithinMinutes` süresine kadar bekler (varsayılan olarak `60` dakika; `0` değeri ise birkaç saniye sonra vazgeçer).
+- **Yuvarlanmalı güncellemeler (`agentPlugins.requireGuards: true` ile):** Her iki süreçte de `requireGuards: true` ayarlıysa, iki süreç arasında eklentiler, hook'lar, `agentPlugins.onGuardFailure` veya `agentPlugins.hookTimeoutMs` farklılık gösterdiğinde, yuvarlanmalı güncelleme sırasında hiçbir çalıştırma başlatılmaz: doğrudan API çağrıları HTTP `503` yanıtı alır, yeni sohbet mesajları kısa süreliğine yeniden denenir ve zamanlanmış, olay tabanlı, kuyruğa alınmış ve arka plan işleri `startWithinMinutes` içinde yeniden denenir.
+- **`librechat.yaml` dosyasını düzenledikten sonra:** Compose kullanıyorsanız her iki süreci birlikte yeniden başlatın; Helm kullanıyorsanız harici bir `existingConfigYaml` ConfigMap ile birlikte yeniden başlatın. Bu sayede web süreci veritabanı indekslerini ve `run_users` görünümünü yenileyebilir.
+- **Web yeniden başlatmaları sırasındaki ücretlendirmeler:** Web işlemi yeniden başlatılırken agent host, varsayılan olarak 3 dakikaya kadar (`chargeAwayMs`) yanıt ücretlendirmelerini yeniden dener. Vazgeçilirse, onaylanmamış tutarlar günlüğe kaydedilir.
+- **Servis belirtecini adım adım döndürün:** `tokenFile` ve `AGENT_HOST_TOKEN` her satıra bir belirteç kabul eder. Her iki süreç de listelenen herhangi bir belirteci kabul eder ve ilk satırı gönderir; bu sayede kimlik doğrulama uyuşmazlığı olmadan aşamalı yeniden başlatmalar yapılabilir (tek örnekli bir yeniden başlatma ise yine de kısa süreli kesintiye neden olur).
+  1. Yeni token'ı 2. satıra ekleyin ve her iki işlemi de yeniden başlatın (veya yeniden dağıtın).
+  2. Yeni token'ı 1. satıra taşıyın (eski token 2. satırda kalsın) ve her iki işlemi yeniden başlatın (veya yuvarlayın).
+  3. Eski token'ı kaldırın ve her iki süreci yeniden başlatın (veya yeniden dağıtın).
+- **Geri alma:** Her iki süreci birlikte aynı önceki sürüme geri taşıyın veya veri kaybı olmadan tek süreçli kuruluma dönmek için `endpoints.agents.host` öğesini kaldırın. v0.9.0 öncesi bir sürüme geri dönmeden önce, önce agent host sürecini durdurun ve `endpoints.agents.host` öğesini kaldırın. Bu sürümler agent host sürecini içermez.
+
+## Yaygın Hatalar [#common-errors]
+
+| Mesaj | Neden ve ne yapılmalı |
+| --- | --- |
+| `endpoints.agents.host needs USE_REDIS and USE_REDIS_STREAMS` | Redis Streams etkin değil. `USE_REDIS=true` ayarlayın, `REDIS_URI` değerini sağlayın ve her iki süreçte de `USE_REDIS_STREAMS` değerini ayarsız bırakın veya `true` yapın. |
+| `endpoints.agents.host cannot be used with an in-memory checkpointer` | `endpoints.agents.checkpointer.type` değeri `memory`. Bu satırı kaldırın veya `type: mongo` olarak ayarlayın. |
+| `endpoints.agents.host.programIdleMs must be at least twice as long as programPingMs` | `programIdleMs` değeri `2 * programPingMs` değerinin altında. `programIdleMs` değerini artırın veya `programPingMs` değerini düşürün. |
+| `endpoints.agents.host needs AGENT_SIGNING_KEY, the same in both processes, with at least 32 characters` | `AGENT_SIGNING_KEY` eksik veya çok kısa. `openssl rand -hex 32` komutuyla bir anahtar üretin ve her iki süreçte de ayarlayın. |
+| `AGENT_SIGNING_KEY must differ from JWT_SECRET when endpoints.agents.host is set` | `AGENT_SIGNING_KEY`, `JWT_SECRET` ile aynı. `AGENT_SIGNING_KEY` için ayrı bir değer üretin. |
+| `endpoints.agents.host.tokenFile holds no token`, `A service token needs at least 32 characters` veya `A service token may hold only visible ASCII characters` | Servis belirteci boş, 32 karakterden kısa veya boşluk ya da ASCII dışı karakterler içeriyor. `openssl rand -hex 32` kullanarak değiştirin. |
+| `The agent host must not have the web process's secrets ...` | Web sürecine ait bir gizli anahtar agent host ortamında veya `.env.agent-host` (`LIBRECHAT_ENV_PATH`) dosyasında ayarlanmış. Bu anahtarı kaldırın (Helm'de, özel `pairing.tokenEnv` değerini `librechat.configEnv` dışında tutun). |
+| HTTP `401` (`invalid_service_token`, `Unauthorized`) | Web süreci ile agent host eşleşen bir servis belirteci paylaşmıyor. Her iki süreçte de `AGENT_HOST_TOKEN` veya `tokenFile` değerinin eşleştiğini doğrulayın (belirteç döndürme sırasında her iki belirteci ayrı satırlarda ekleyebilirsiniz). |
+| `endpoints.agents.host is not configured` | Agent host, `librechat.yaml` içinde `endpoints.agents.host` olmadan başlatılmış. Aynı `librechat.yaml` dosyasını her iki sürece de bağlayın. |
+| `[agent host] Not ready. The database lacks ...` | Eksik indeksler, `run_users` görünümü veya `listCollections` yetkisi nedeniyle `/readyz` `503` döndürüyor. `librechat.yaml` dosyasını düzenledikten sonra web sürecini yeniden başlatın, `run_users` üzerinde `collMod` komutunu ve `agent-host` üzerinde `listCollections` yetkisini doğrulayın. |
+| `[agent host] The database login of agent runs has no right for a command` | MongoDB bir komutu reddetti (`code: 13`). Çalışan imajdan `rights.json` dosyasını yeniden oluşturun, `db.updateRole('agent-host', { privileges })` komutunu uygulayın ve özel checkpoint adlarını kontrol edin. |
+| `The program of the MCP server "<name>" is not running: ...` | Agent host üzerinde bir `stdio` MCP sunucusu başarısız oldu. Erişilebilirliği kontrol edin, `librechat.yaml` dosyasının ve referans verilen ortam değişkenlerinin her iki süreçte eşleştiğini doğrulayın ve agent host günlüklerini inceleyin. |
+| `MONGO_ROOT_PASSWORD is not the one that this database was set up with` | `root` kullanıcısı volume içinde zaten mevcutken `mongodb-logins` tarafından yazdırılır. `MONGO_ROOT_PASSWORD` değerini mevcut `root` parolasına ayarlayın. |
+| `... needs 16 or more letters, digits, "_" or "-"` veya `Each MongoDB login needs a password of its own` | Compose'ta `mongodb-logins` tarafından yazdırılır. Üç MongoDB girişinin de `[A-Za-z0-9_-]` karakterlerinden oluşan, 16 veya daha fazla karakterli, birbirinden farklı geçerli parolaları olduğundan emin olun. |
+| Helm render hataları (`agentHost.existingSecretName must not be global.librechat.existingSecretName`, `agentHost.sharedImageVolume needs librechat.imageVolume.accessModes: ReadWriteMany` veya `agentHost.enabled needs this in librechat.configYamlContent`) | `agentHost.existingSecretName` için ayrı bir Secret kullanın; `sharedImageVolume` değerini `false` yapın veya görseller ve `/app/uploads` için `ReadWriteMany` volume bağlayın; ve `endpoints.agents.host` bölümünü `tokenFile: /etc/librechat/agent-host/token` ile ekleyin. |

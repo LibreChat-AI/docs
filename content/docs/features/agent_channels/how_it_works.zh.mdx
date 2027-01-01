@@ -1,0 +1,122 @@
+---
+title: 工作原理
+description: Agent Channels 背后的架构：从接收消息到投递回复的完整流程，以及对话、身份与部署之间如何协同工作。
+icon: Workflow
+---
+
+Agent Channels 为 LibreChat 增加了三项能力:一个与消息应用通信的 **网关(gateway)**、将每个外部用户与 LibreChat 账户关联起来的 **账户绑定(account links)**,以及确保每个请求恰好被执行并回复一次的 **持久化运行(durable runs)**。本页以 Slack 为例,逐一说明这三项能力。
+
+如果 Slack 未确认消息已送达,网关可以先暂停该线程,等待[运维人员审核](/docs/features/agent_channels/deployment/reference#delivery-recovery),然后再重新发送。
+
+## 构建模块 [#the-building-blocks]
+
+<FlowDiagram summary="Agent Channels 的组成部分:从消息应用到数据库" direction="both">
+  <FlowNode icon="Slack" title="Slack 应用" label="提供机器人身份并发送事件" />
+  <FlowNode icon="Network" title="渠道网关" label="独立服务;验证请求、格式化并发布回复" />
+  <FlowNode icon="Server" title="LibreChat API" label="私有频道路由与后台 Responses API" />
+  <FlowNode icon="Database" title="MongoDB" label="连接、链接、运行与交付记录" />
+</FlowDiagram>
+
+| 组件 | 职责 |
+| --- | --- |
+| Slack 应用 | 用户与之对话的机器人。其凭据和权限决定机器人可以查看和发布的内容。 |
+| 频道网关 | 一个独立的 Node.js 服务(位于 LibreChat 源码中的 `packages/channel-gateway`)。它接收 Slack 事件,校验其签名,请求 LibreChat 准入并运行每个请求,并将结果回传至 Slack。它从不直接读取数据库。 |
+| LibreChat API | 负责所有决策:谁已完成账号关联、谁可以使用哪个智能体,以及智能体给出了什么回答。网关通过受令牌保护的私有 API 与其通信。 |
+| 后台响应 | 每个请求都作为一个已存储的异步[后台 Response](/docs/features/background_responses)运行,因此长时间运行、审批和停止操作的行为与 Agents API 中相同。 |
+| 数据库 | 存储连接、分配、账号关联、运行记录和投递回执。每次更新都是对单个文档的条件写入,因此无需事务,独立部署的 MongoDB 从 v0.9.0 起即可使用。数据库必须支持部分索引。参见[数据库要求](/docs/features/agent_channels/deployment#database-requirement)。 |
+
+## 两种部署方式 [#two-ways-to-deploy]
+
+Slack 可以以**组织工作区**（一个共享网关，通过公共 HTTPS 为多个智能体提供服务）或**手动连接**（每个智能体一个网关，通过 Socket Mode 或 webhook）的方式运行。一旦请求到达，两种方式使用相同的网关代码和运行时行为。若要比较这两种方式，请参阅 [Slack 概览](/docs/features/agent_channels/slack) 和 [部署网关](/docs/features/agent_channels/deployment)。
+
+## 请求的生命周期 [#the-life-of-a-request]
+
+<Steps>
+<Step>
+
+**Slack 发送事件。** 有人在频道中提及机器人，或向其发送私信。Slack 通过 HTTPS（webhook）或 Socket Mode 连接传递该事件。
+
+</Step>
+<Step>
+
+**网关负责验证。** 在 Webhook 模式下,它会校验 Slack 的请求签名和时间戳。它确认事件属于已安装的工作区和应用,忽略来自机器人的消息和编辑过的消息,从文本中移除机器人的提及,并在两秒内向 Slack 确认收到该事件。
+
+</Step>
+<Step>
+
+**网关负责找到智能体。** 对于组织工作区,渠道专属的分配优先于机器人的默认分配。私信使用默认分配。如果没有任何分配,用户会收到一条私密提示,而不是回复。
+
+</Step>
+<Step>
+
+**LibreChat 会核验发送者身份。** 如果发送者没有有效的账号关联，他们会收到一条仅自己可见的 **Link account** 提示，请求将暂停等待。如果在提示仍有效期间，他们在 Slack 中确认了关联，该请求将执行一次，但不包含其附带的文件。
+
+否则，LibreChat 会在那一刻检查其账户是否处于活动状态、其角色是否仍允许该请求，以及其是否具有智能体的远程访问权限。
+
+</Step>
+<Step>
+
+**LibreChat 记录运行过程。** 请求只会存储一次，并以 Slack 自身的事件标识作为键值，因此 Slack 重试投递时，智能体不会被重复执行两次。
+
+</Step>
+<Step>
+
+**该智能体在后台运行。** 网关会先下载消息附带的文件，并读取会话上下文（如有）。下载的图片会以其检测到的格式作为文件扩展名保存（`png`、`jpg`、`gif` 或 `webp`）。
+
+它随后会使用一个与该用户及该代理绑定的短期凭证启动后台 Response。运行期间,Slack 会显示一条带有 **Stop** 的处理中消息;当代理需要回答或审批时,还会显示 **Review request**。
+
+</Step>
+<Step>
+
+**回复已送达。** 最终答案会被转换为 Slack 格式,文件会被上传;如果管理员启用了 [`telemetryFooter`](/docs/configuration/librechat_yaml/object_structure/agents#channels),还会附上一段简短的页脚,显示费用和耗时。每次发送都会记录一份回执,因此网络故障不会产生重复的回答。
+
+</Step>
+</Steps>
+
+## 对话与会话线程 [#conversations-and-threads]
+
+一个 Slack 线程对应一个 LibreChat 对话,但线程中的每个人都各自拥有一个对话。
+
+- **新的提及会开启一段新的对话。** 在频道中的顶层提及，或新的顶层私信，都会与智能体开启一段全新的对话。
+- **再次 @ 机器人以在频道话题中跟进。** 机器人只接收提及它的频道消息，因此不带 `@bot` 的回复不会发起请求。不过，该回复仍可出现在之后提及机器人的上下文中。提及机器人的回复会延续对话。
+- **每个人都有自己的通道**,即在同一线程中由其各自私有的请求与回复序列构成。当两个人在同一线程中提及机器人时,每个人都在延续各自的对话,拥有各自的文件、审批和历史记录。任何人都无法延续、停止或审批他人的请求。
+- **智能体会读取提及周围的线程内容。** 在频道线程中，网关会使用机器人自身的令牌读取较早的线程消息（或者在后续轮次中，仅读取自该用户上一次请求之后发布的消息），并将其作为带标签的、不可信的上下文传递。私信和助手线程则依赖用户自己的对话内容。参见[线程上下文](/docs/features/agent_channels/slack/using_slack#thread-context)。
+- **请求按顺序执行。** 同一会话中某人的第二个请求会在第一个请求完成后开始。来自不同用户或不同会话的请求则并行执行。
+
+当用户重新关联其账户，或连接配置被修改时，对话也会重新开始。
+
+## 身份与账户关联 [#identities-and-account-links]
+
+消息应用通过平台用户 ID 识别用户，而不是通过 LibreChat 账户。账户关联将二者连接起来，没有关联，任何功能都无法运行。
+
+在 LibreChat 中接受该链接,然后使用同一个 Slack 账户进行确认。链接是个人专属的,涵盖该 Slack 应用在工作区中服务的所有智能体;当您取消链接或工作区断开连接时,链接可能会过期或失效。
+
+请参阅 [安全与权限](/docs/features/agent_channels/security#account-links) 了解所有失效规则,并参阅 [`channels` 配置参考](/docs/configuration/librechat_yaml/object_structure/agents#channels) 了解 `ticketLifetimeMs`(默认为 10 分钟)和 `linkLifetimeMs`(默认为 30 天,每次使用时延长)。
+
+### 身份模式 [#identity-modes]
+
+组织工作区始终使用**每用户账户**,即每位已关联的成员都以自己的身份运行智能体。手动连接可以选择**每用户账户**或**仅频道所有者**,后者只允许连接创建者使用该机器人。仅频道所有者模式绝不会将所有者的账户借给他人;其他人的消息将不会运行。
+
+## 可靠性 [#reliability]
+
+消息平台会重试事件,网络会丢失响应,服务器也会重启。Agent Channels 的设计目标是在所有这些情况下始终遵守一条规则:每个被接受的请求只执行一次,并且只回复一次。
+
+- **租约。** 网关工作进程会在有限时间内认领一次运行（`leaseMs`，默认 60 秒），并在工作过程中续约。如果工作进程意外消失，租约到期后，另一个工作进程会接管该运行。
+- **投递回执。** 每条 Slack 消息在发送前后都会被记录。如果发送结果未知，网关会先进行检查，而不是再次发送，并会保持该用户的通道处于占用状态，直到结果确定。
+- **Stop 是一种请求。** **Stop** 会请求 LibreChat 取消本次运行。已完成的工具操作不会被撤销,取消完成后,对话线程会显示最终状态。
+
+Operators 可以在 [网关参考文档](/docs/features/agent_channels/deployment/reference#delivery-recovery) 中找到恢复流程。
+
+## 相关页面 [#related-pages]
+
+<Cards num={3}>
+  <Card title="安全与权限" href="/docs/features/agent_channels/security" arrow>
+    角色、权限，以及每个人可以做什么和不能做什么。
+  </Card>
+  <Card title="后台响应" href="/docs/features/background_responses" arrow>
+    执行模型，即 channel 运行所基于的机制。
+  </Card>
+  <Card title="网关参考" href="/docs/features/agent_channels/deployment/reference" arrow>
+    私有 API、交付恢复与运营限制。
+  </Card>
+</Cards>

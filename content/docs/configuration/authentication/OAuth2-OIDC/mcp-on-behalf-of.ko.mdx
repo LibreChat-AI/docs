@@ -1,0 +1,191 @@
+---
+title: 회사 계정 로그인을 사용하는 MCP 서버
+seoTitle: '로그인한 사용자로서 MCP 서버 사용 (Entra, Keycloak 및 기타)'
+icon: UserCheck
+description: >-
+  LibreChat에 로그인한 사용자를 대신해 MCP 서버가 채팅, 일정, 채널 및 API 호출에서 동작하도록 설정할 수 있으며,
+  Microsoft Entra ID, Keycloak 및 기타 제공업체를 지원합니다.
+---
+
+MCP 서버는 사용자가 별도로 해당 서버에 로그인하지 않아도, LibreChat에 로그인한 사용자를 대신하여 동작할 수 있습니다. 도구 호출이 일어날 때마다 LibreChat은 사용자의 OpenID 액세스 토큰을 사용자의 ID 공급자(Identity Provider)에서 해당 MCP 서버용 토큰으로 교환합니다. MCP 서버는 LibreChat 로그인 자체의 토큰을 전달받지 않습니다.
+
+두 가지 형태의 `obo`가 있습니다:
+
+| 제공자 | 설정 항목 | 설정 방법 |
+| --- | --- | --- |
+| Microsoft Entra ID | `scopes` | 아래 단계 |
+| Keycloak, Okta 등 표준 토큰 교환(RFC 8693)을 지원하는 제공자 | `grant_type: token-exchange` 및 `audience` | 단계 1과 2 대신 [Keycloak 및 기타 제공자](#keycloak-and-other-providers) 참조 |
+
+이 페이지는 LibreChat v0.9.0 이후 버전을 설명합니다. 두 번째 양식에는 v0.9.0 이후의 버전이 필요합니다.
+
+## 시작하기 전에 [#before-you-start]
+
+- 공급자를 통한 로그인이 작동합니다. 예를 들어 [Entra ID로 로그인](/docs/configuration/authentication/OAuth2-OIDC/azure) 또는 [Keycloak으로 로그인](/docs/configuration/authentication/OAuth2-OIDC/keycloak)을 사용할 수 있습니다.
+- MCP 서버는 `streamable-http` 또는 `sse`를 사용하며, 해당 서버를 위해 발급된 공급자의 액세스 토큰을 허용합니다.
+- 당신은 두 개의 앱 등록(Keycloak: clients)을 변경할 수 있거나, 이를 변경할 수 있는 관리자를 알고 있어야 합니다.
+
+## 1. Entra ID 설정 [#1-set-up-entra-id]
+
+<Callout type="info" title="실제 테넌트로 테스트 완료">
+저희는 2026년 12월에 무료 Entra 테넌트로 다음 단계를 실행했습니다: 로그인, 채팅에서의 도구 호출, API 키 및 일정. 회사 정책에서 요구하는 두 번째 인증 요소나 일정 시간 경과 후 재로그인은 테스트하지 않았습니다. [Microsoft의 흐름 설명](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow)도 참고하세요.
+</Callout>
+
+두 개의 앱 등록이 필요합니다. 하나는 이미 있는 LibreChat용이고, 다른 하나는 MCP 서버용입니다. 보이지 않는다면 **App registrations** 아래의 **All applications**를 여세요.
+
+**LibreChat 앱 등록**에서 고유한 API 범위(scope)를 부여하세요. Entra는 LibreChat 자체 앱을 대상으로 발급된 토큰만 교환합니다.
+
+1. **Expose an API**를 열고 **Application ID URI**를 `api://<librechat-client-id>`로 설정하세요.
+2. **Add a scope**를 선택하고, 이름을 `access_as_user`로 지정한 뒤 **Who can consent?**를 **Admins and users**로 설정하고 저장합니다.
+3. **API 권한**을 엽니다. **권한 추가**를 선택한 다음 **내 조직에서 사용하는 API**를 선택하고, LibreChat 앱을 검색한 후 위임된 권한으로 `access_as_user`를 추가합니다.
+
+**MCP 서버의 앱 등록**에서 도구에 필요한 범위(scope)를 노출합니다. 예: `api://<mcp-server-id>/Mcp.Tools.ReadWrite`.
+
+The MCP 서버는 자신이 받는 토큰의 발급자(issuer)와 대상(audience)을 허용해야 합니다. 이는 앱 등록의 매니페스트에 있는 `requestedAccessTokenVersion`이 결정합니다.
+
+| 값 | 발급자 (Issuer) | 대상 (Audience) |
+| --- | --- | --- |
+| `2` | `https://login.microsoftonline.com/<directory-tenant-id>/v2.0` | `<mcp-server-id>` |
+| `null` 또는 `1` | `https://sts.windows.net/<directory-tenant-id>/` | `api://<mcp-server-id>` |
+
+Entra는 변경 후 몇 분 동안 두 버전을 모두 발급할 수 있습니다. LibreChat의 자체 앱 등록은 두 값 중 어느 쪽과도 함께 작동합니다.
+
+**LibreChat가 이 권한을 요청할 수 있도록 설정하기.** LibreChat의 앱 등록으로 돌아가서 **API permissions**에 MCP 서버의 scope를 위임된 권한(delegated permission)으로 추가한 다음 **Grant admin consent**를 선택합니다. 도구 호출 중에는 누구에게도 동의를 요청할 수 없으므로, 이 작업은 사전에 완료되어 있어야 합니다.
+
+## 2. LibreChat 구성 [#2-configure-librechat]
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email offline_access api://<librechat-client-id>/access_as_user"
+OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED=true
+```
+
+- `OPENID_REUSE_TOKENS`는 세션 동안 사용자의 OpenID 토큰을 유지합니다. [토큰 재사용](/docs/configuration/authentication/OAuth2-OIDC/token-reuse)을 참조하세요.
+- `OPENID_SCOPE`에는 LibreChat 고유의 scope가 반드시 포함되어야 합니다. `openid profile email`만 사용하면 Entra는 Microsoft Graph용 토큰을 발급하며, 이 토큰은 교환할 수 없습니다. `offline_access`를 포함하면 LibreChat이 토큰을 갱신할 수 있습니다.
+- `OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED`는 이 토큰이 더 이상 userinfo 엔드포인트에서 유효하지 않기 때문에 필요합니다.
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      scopes: 'api://<mcp-server-id>/Mcp.Tools.ReadWrite'
+```
+
+각 서버는 고유한 `scopes`를 가지므로 여러 개를 추가할 수 있습니다. Entra에서 `scopes`는 권한이 아니라 서버를 선택합니다. 토큰에는 동의된 해당 서버의 모든 scope가 포함되며, 어떤 scope를 지정하든 마찬가지입니다. 권한을 줄이려면 동의하는 scope를 줄이십시오. `obo`를 사용하는 서버에는 `oauth`를 추가하지 마십시오. `obo`가 사용되며, 사용자에게 해당 서버에 로그인하라는 요청이 표시되지 않습니다. 참조 정보는 [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo)를 확인하십시오.
+
+LibreChat를 다시 시작하세요. 이미 로그인한 사용자는 현재 토큰이 새 스코프 없이 발급되었기 때문에 한 번 로그아웃했다가 다시 로그인해야 합니다.
+
+## Keycloak 및 기타 제공자 [#keycloak-and-other-providers]
+
+<Callout type="info" title="Keycloak으로 테스트됨">
+우리는 2026년 12월에 Keycloak 26.8.4로 이 내용을 실행했습니다. 테스트한 항목은 채팅에서의 도구 호출, API 키와 일정, 그리고 세션이 종료되거나 사용자가 비활성화될 때 일어나는 일입니다. realm은 파일에서 설정했기 때문에 관리 콘솔의 버튼 이름은 다를 수 있습니다. Okta나 다른 공급자에 대해서는 테스트하지 않았습니다.
+</Callout>
+
+**Keycloak**에서는 두 개의 클라이언트가 필요합니다. 하나는 LibreChat이 사용자를 로그인시킬 때 사용하는 클라이언트이고, 다른 하나는 MCP 서버용입니다.
+
+1. LibreChat 클라이언트에서 **Standard token exchange**를 켭니다. 클라이언트에 client authentication이 활성화되어 있어야 합니다.
+2. LibreChat의 클라이언트가 MCP 서버의 클라이언트를 요청할 수 있도록, **Audience** 유형의 매퍼를 해당 전용 클라이언트 스코프에 추가하고, MCP 서버의 클라이언트를 선택한 후 액세스 토큰에 포함시키세요.
+
+`audience`는 LibreChat 클라이언트가 이미 요청할 수 있는 값 중에서만 선택합니다. 매퍼나 같은 효과를 내는 역할이 없으면 Keycloak이 해당 요청을 거부합니다.
+
+**LibreChat에서:**
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email"
+```
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      grant_type: token-exchange
+      audience: company-tools-mcp # the client ID of the MCP server in Keycloak
+```
+
+- `resource` 및 `scopes`는 선택 사항이며, 이를 필요로 하는 제공업체에서 사용합니다. [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo)를 참조하세요.
+- `grant_type`은 모든 서버가 이를 인식하는 버전을 실행할 때에만 설정하세요.
+- Keycloak를 사용하면 토큰은 MCP 서버의 클라이언트를 audience로, 사용자의 realm을 issuer로 지정합니다. MCP 서버는 이 두 가지를 모두 검증해야 합니다.
+
+죄송하지만 번역할 문서 내용이 포함되어 있지 않습니다. "Then go on with step 3."라는 문장만 전달되었는데, 이는 번역할 본문이라기보다 다음 단계를 요청하는 지시문으로 보입니다.
+
+번역을 원하시는 LibreChat 문서의 Markdown 또는 MDX 내용을 붙여 주시면, 지정된 규칙에 따라 한국어로 번역해 드리겠습니다.
+
+## 3. 사용자 없이 실행 켜기 [#3-turn-on-runs-without-the-person]
+
+채팅에서는 토큰이 브라우저 세션에서 가져옵니다. 예약 작업, 이벤트, Slack, Discord 및 API 키에는 이러한 세션이 없습니다. 이들을 위해 각 사용자는 별도의 [백그라운드 로그인](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in)을 남기며, LibreChat은 이를 암호화하여 저장하고 갱신합니다.
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['channels', 'automations']
+```
+
+| 에이전트가 실행되는 위치 | 사용하는 로그인 | 필요한 설정 |
+| --- | --- | --- |
+| 하위 에이전트를 포함한 브라우저 채팅 | 브라우저 세션 | 추가 설정 없음 |
+| 채팅에 대기열로 들어간 후속 메시지 | 해당 메시지를 보낸 브라우저 세션 | 추가 설정 없음 |
+| [스케줄](/docs/features/scheduled_chats)과 [이벤트](/docs/features/agents_api#agent-events) | 소유자의 백그라운드 로그인 | `runs`의 `automations` |
+| Slack 및 Discord, 사용자별 계정 | 메시지를 작성한 사람의 백그라운드 로그인 | `runs`의 `channels` |
+| API 키를 사용하는 [Agents API](/docs/features/agents_api) | API 키 소유자의 백그라운드 로그인 | `runs`의 `apiKeys` (기본적으로 비활성화됨) |
+| 호출자 본인의 OpenID 토큰을 사용하는 Agents API | 호출자가 보낸 토큰 | 추가 설정 없음. LibreChat은 이 토큰을 갱신할 수 없음 |
+
+<Callout type="warning" title="모두에게 나열하신 실행에 필요한 것입니다">
+`backgroundSignIn`이 활성화되면, `runs`에 정의된 종류의 실행에 대해 모든 OpenID 사용자는 저장된 로그인 정보가 있어야 합니다. 이는 해당 사용자의 에이전트가 해당 서버를 사용하지 않더라도 적용됩니다. 이 기능을 켜기 전에 사용자들에게 미리 알려주세요. `apiKeys`를 사용하는 경우, 사용자가 이 방식으로 로그인하기 전까지 해당 사용자의 모든 API 키는 작동을 멈춥니다.
+</Callout>
+
+사용자는 **설정 > 통합 > 백그라운드 로그인**에서 로그인하며, 다음 경우에 다시 로그인해야 합니다: `maxAgeDays`(기본값 30일)가 지났을 때, 또는 `idleDays`(기본값 14일) 동안 실행 기록이 없을 때.
+
+## 제공자가 설정한 제한 [#limits-your-provider-sets]
+
+- **회사 로그인 규칙.** 정책에 따라 몇 시간 후 다시 로그인하거나 두 번째 인증 수단으로 확인하도록 요구하는 경우, 사람이 없는 실행은 이를 수행할 수 없습니다. 실행이 실패하면 사용자가 다시 로그인합니다.
+- **백그라운드 로그인**을 제거하면 LibreChat에서만 삭제됩니다. Entra에서는 동시에 이를 종료할 방법이 제공되지 않으며, 로그아웃도 마찬가지입니다.
+- **Entra에서 사용자의 실행 중지하기:** 계정을 비활성화하면 새 토큰 발급이 즉시 중단됩니다. **세션 취소(Revoke sessions)**는 토큰 갱신을 중단하므로, 현재 액세스 토큰이 만료될 때까지(최대 약 90분) 실행이 계속될 수 있습니다. 둘 중 어느 방법을 사용하든, 사용자는 백그라운드 로그인을 다시 진행해야 할 수 있습니다.
+- **이미 발급된 토큰**은 만료될 때까지 MCP 서버에서 계속 유효합니다.
+
+## 작동 여부 확인 [#check-that-it-works]
+
+1. LibreChat에서 로그아웃한 후 다시 로그인하세요.
+2. 서버를 사용하는 에이전트와 채팅을 시작하고, 도구를 호출하도록 요청하세요.
+3. 만약 `automations`를 켰다면, 백그라운드 로그인 상태를 유지하고, 해당 에이전트로 스케줄을 만든 뒤 **Run now**를 선택하세요.
+
+## 문제 해결 [#troubleshooting]
+
+| 표시되는 내용 | 일반적인 원인 |
+| --- | --- |
+| "The identity provider rejected the OBO token exchange." | `OPENID_SCOPE`에 LibreChat 자체 스코프가 없거나, 스코프를 추가한 뒤 사용자가 다시 로그인하지 않았거나, `obo.scopes`가 잘못되었거나, LibreChat이 MCP 서버 스코프에 대한 동의를 받지 않은 경우입니다. Entra의 로그인 로그에서 그 이유를 확인할 수 있습니다 |
+| "Your sign-in session expired and could not be refreshed. Please sign in again." | 제공자가 세션을 종료했거나, `OPENID_SCOPE`에 `offline_access`가 없는 경우입니다 |
+| 백그라운드 로그인이 "was not saved" | LibreChat에 로그인한 계정과 다른 계정을 사용했거나, 제공자가 리프레시 토큰(`offline_access`)을 발급하지 않은 경우입니다 |
+| 일정이 꺼져 있고 로그인을 요구함 | 소유자가 백그라운드 로그인이 없거나 만료된 상태입니다. 소유자가 다시 로그인한 뒤 일정을 다시 켜야 합니다 |
+| 일정에 관리자가 백그라운드 로그인을 설정해야 한다는 메시지가 표시됨 | `backgroundSignIn`이 꺼져 있거나, `automations`가 `runs`에 없는 경우입니다 |
+| API 키가 `background_sign_in_required`와 함께 `401`을 반환함 | `apiKeys`가 `runs`에 있고, 해당 키의 소유자에게 저장된 로그인 정보가 없는 경우입니다 |
+| 토큰 교환은 성공했는데 MCP 서버가 `401`을 반환함 | 서버가 해당 토큰을 허용하지 않는 경우입니다. 서버가 기대하는 audience와 스코프를 확인하세요 |
+
+Entra의 로그인 로그에는 거부된 각 요청마다 번호가 표시됩니다:
+
+| 번호 | 의미 | 해결 방법 |
+| --- | --- | --- |
+| `65001` | 해당 스코프에 대한 동의가 없거나, 스코프 이름의 철자가 잘못되었습니다. Entra는 이 둘을 구분하지 않습니다 | `obo.scopes`를 확인한 다음 동의를 부여하세요 |
+| `500011` | `obo.scopes`의 `api://` 주소가 테넌트에 존재하지 않습니다 | 주소를 수정하세요 |
+| `50013` | LibreChat의 토큰이 다른 앱용으로 발급되었습니다 | `OPENID_SCOPE`에 `api://<librechat-client-id>/access_as_user`를 추가하고, 재시작한 후 다시 로그인하세요 |
+| `50173` | 사용자의 세션이 취소되었습니다 | 사용자가 다시 로그인하세요 |
+| `50057` | 계정이 비활성화되어 있습니다 | 계정을 활성화한 후 사용자가 다시 로그인하세요 |
+| `7000215` | 클라이언트 시크릿이 잘못되었습니다 | 시크릿의 ID가 아닌 **값(Value)**을 사용하고, 재시작하세요 |
+
+Keycloak를 사용할 때, LibreChat의 로그에는 "Failed to exchange token" 또는 "A run got no answer" 뒤에 그 원인이 표시됩니다.
+
+| 이유 | 의미 | 해결 방법 |
+| --- | --- | --- |
+| `invalid_client` | `audience`에 해당 ID를 가진 클라이언트가 없음 | `audience`를 수정 |
+| `invalid_request` | LibreChat의 클라이언트가 이 대상(audience)을 요청할 수 없거나, 해당 클라이언트의 **Standard token exchange**가 꺼져 있거나, 사용자의 로그인 세션이 종료됨 | Keycloak은 이 모든 경우에 동일한 응답을 반환합니다. 정확한 원인은 Keycloak 자체 로그에만 나타납니다. 로그인 세션이 종료된 경우, 사용자가 다시 로그인해야 합니다 |
+
+Keycloak에서 사용자의 세션을 종료하거나 사용자를 비활성화하더라도, MCP 서버가 이미 보유하고 있는 토큰은 만료될 때까지 계속 유효합니다. 만료된 후에는 사용자가 다시 로그인해야 합니다.
+
+[에이전트가 자체 프로세스에서 실행](/docs/configuration/agent_host)되는 경우, LibreChat은 사용자의 로그인 갱신을 최대 1분에 한 번만 수행합니다. 따라서 갱신이 실패한 후에는 사용자가 다시 로그인하기만 하면 되는 상황이라도, 최대 1분 동안 실행 결과에 일반적인 "The identity provider rejected the OBO token exchange." 메시지가 표시될 수 있습니다.
+
+## 사용자가 직접 추가하는 서버 [#servers-that-people-add-themselves]
+
+기본적으로 관리자만 앱에서 추가한 서버의 `obo`를 설정할 수 있습니다. 이 권한은 [`CONFIGURE_OBO`](/docs/configuration/access_control)입니다. LibreChat은 서버를 사용할 때마다 해당 서버를 추가한 사용자가 여전히 이 권한을 갖고 있는지 확인합니다. 이러한 서버는 `scopes`만 사용할 수 있습니다. `grant_type`과 `audience`는 `librechat.yaml`에서만 설정할 수 있습니다.

@@ -1,0 +1,190 @@
+---
+title: Serwery MCP z logowaniem firmowym
+seoTitle: 'Używaj serwerów MCP jako zalogowany użytkownik (Entra, Keycloak i inne)'
+icon: UserCheck
+description: >-
+  Pozwól serwerom MCP działać w imieniu osoby zalogowanej w LibreChat, w
+  czatach, harmonogramach, kanałach i wywołaniach API, z Microsoft Entra ID,
+  Keycloak i innymi dostawcami.
+---
+
+Serwer MCP może działać w imieniu osoby zalogowanej do LibreChat, bez konieczności logowania tej osoby także do tego serwera. Przy każdym wywołaniu narzędzia LibreChat wymienia token dostępu OpenID tej osoby u Twojego dostawcy tożsamości na token przeznaczony dla danego serwera MCP. Serwer MCP nigdy nie otrzymuje tokena samego logowania do LibreChat.
+
+Istnieją dwie formy `obo`:
+
+| Twój dostawca | Co ustawiasz | Konfiguracja |
+| --- | --- | --- |
+| Microsoft Entra ID | `scopes` | Poniższe kroki |
+| Keycloak, Okta i inni z obsługą standardowej wymiany tokenów (RFC 8693) | `grant_type: token-exchange` oraz `audience` | [Keycloak i inni dostawcy](#keycloak-and-other-providers) zamiast kroków 1 i 2 |
+
+Ta strona opisuje LibreChat w wersji v0.9.0 i nowszych. Drugi formularz wymaga wersji nowszej niż v0.9.0.
+
+## Zanim zaczniesz [#before-you-start]
+
+- Logowanie za pomocą dostawcy działa, na przykład [z Entra ID](/docs/configuration/authentication/OAuth2-OIDC/azure) lub [z Keycloak](/docs/configuration/authentication/OAuth2-OIDC/keycloak).
+- Serwer MCP korzysta z `streamable-http` lub `sse` i akceptuje tokeny dostępu dostawcy, wystawione dla niego.
+- Możesz zmienić rejestracje aplikacji (Keycloak: clients) lub znać administratora, który może to zrobić.
+
+## 1. Konfiguracja Entra ID [#1-set-up-entra-id]
+
+<Callout type="info" title="Testowane na aktywnym tenancie">
+Uruchomiliśmy te kroki przy użyciu darmowego dzierżawcy Entra w grudniu 2026 roku: logowanie, wywołania narzędzi w czacie, klucze API oraz harmonogram. Nie testowaliśmy zasad firmowych, które wymagają drugiego składnika uwierzytelniania lub ponownego logowania po upływie kilku godzin. Zobacz także [opis przepływu przez Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow).
+</Callout>
+
+Potrzebujesz dwóch rejestracji aplikacji: jednej dla LibreChat, którą już masz, oraz drugiej dla serwera MCP. Jeśli ich nie widzisz, otwórz **All applications** w sekcji **App registrations**.
+
+**W rejestracji aplikacji LibreChat** nadaj jej własny zakres API. Entra wymienia wyłącznie token, który został wystawiony dla własnej aplikacji LibreChat.
+
+1. Otwórz **Expose an API** i ustaw **Application ID URI** na `api://<librechat-client-id>`.
+2. Wybierz **Add a scope**, nazwij go `access_as_user`, ustaw **Who can consent?** na **Admins and users** i zapisz.
+3. Otwórz **Uprawnienia API**, wybierz **Dodaj uprawnienie** > **Interfejsy API używane przez moją organizację**, wyszukaj swoją aplikację LibreChat i dodaj `access_as_user` jako uprawnienie delegowane.
+
+**W rejestracji aplikacji serwera MCP** udostępnij zakres (scope), którego potrzebują jego narzędzia, na przykład `api://<mcp-server-id>/Mcp.Tools.ReadWrite`.
+
+Serwer MCP musi akceptować wystawcę (issuer) i odbiorcę (audience) tokenów, które otrzymuje. Za to, które z nich, decyduje `requestedAccessTokenVersion` w manifeście jego rejestracji aplikacji:
+
+| Wartość | Wystawca | Odbiorca |
+| --- | --- | --- |
+| `2` | `https://login.microsoftonline.com/<directory-tenant-id>/v2.0` | `<mcp-server-id>` |
+| `null` lub `1` | `https://sts.windows.net/<directory-tenant-id>/` | `api://<mcp-server-id>` |
+
+Po zmianie Entra może przez kilka minut wystawiać oba wersje tokenów. Rejestracja aplikacji LibreChat działa z każdą z tych wartości.
+
+**Pozwól LibreChat na jego żądanie.** W rejestracji aplikacji LibreChat dodaj zakres serwera MCP w sekcji **Uprawnienia interfejsu API** jako uprawnienie delegowane, a następnie wybierz **Udziel zgody administratora**. Podczas wywołania narzędzia nikt nie może zostać poproszony o zgodę, dlatego musi ona zostać udzielona wcześniej.
+
+## 2. Konfiguracja LibreChat [#2-configure-librechat]
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email offline_access api://<librechat-client-id>/access_as_user"
+OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED=true
+```
+
+- `OPENID_REUSE_TOKENS` zachowuje tokeny OpenID danej osoby na czas sesji. Zobacz [Ponowne użycie tokenów](/docs/configuration/authentication/OAuth2-OIDC/token-reuse).
+- `OPENID_SCOPE` musi zawierać zakres (scope) własny dla LibreChat. Jeśli podasz tylko `openid profile email`, Entra wyda token dla Microsoft Graph, którego nie można wymienić. `offline_access` pozwala LibreChat odnawiać token.
+- `OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED` jest wymagane, ponieważ token nie jest wtedy już ważny dla punktu końcowego userinfo.
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      scopes: 'api://<mcp-server-id>/Mcp.Tools.ReadWrite'
+```
+
+Każdy serwer ma własne `scopes`, więc możesz dodać ich kilka. W przypadku Entra `scopes` wskazuje serwer, a nie uprawnienia: token zawiera wszystkie zakresy tego serwera, na które wyrażono zgodę, niezależnie od tego, który z nich podasz. Aby przyznać mniej uprawnień, wyraź zgodę na mniejszą liczbę zakresów. Nie dodawaj `oauth` do serwera z `obo`: używane jest `obo` i nikt nie jest proszony o logowanie do serwera. Pełny opis znajdziesz w sekcji [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo).
+
+Uruchom ponownie LibreChat. Osoby, które były zalogowane, muszą jeszcze raz się wylogować i zalogować, ponieważ ich obecny token został wystawiony bez nowego zakresu.
+
+## Keycloak i inni dostawcy [#keycloak-and-other-providers]
+
+<Callout type="info" title="Testowano z Keycloak">
+Uruchomiliśmy to z Keycloak 26.8.4 w grudniu 2026 roku: wywołania narzędzi w czacie, klucze API i harmonogram oraz to, co się dzieje, gdy sesja się kończy lub osoba zostaje wyłączona. Realm został skonfigurowany z pliku, więc nazwy przycisków w konsoli administracyjnej mogą się różnić. Nie testowaliśmy Okta ani innych dostawców.
+</Callout>
+
+**W Keycloak** potrzebujesz dwóch klientów: tego, za pomocą którego LibreChat loguje użytkowników, oraz tego dla serwera MCP.
+
+1. W kliencie LibreChat włącz **Standard token exchange**. Klient musi mieć włączone uwierzytelnianie klienta.
+2. Pozwól klientowi LibreChat żądać klienta serwera MCP: dodaj mapper typu **Audience** do jego dedykowanego zakresu klienta (client scope), wybierz klienta serwera MCP i dodaj go do access tokenu.
+
+`audience` wybiera tylko spośród tego, o co klient LibreChat może już prosić. Bez mappera lub roli, która działa tak samo, Keycloak to odrzuca.
+
+**W LibreChat:**
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email"
+```
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      grant_type: token-exchange
+      audience: company-tools-mcp # the client ID of the MCP server in Keycloak
+```
+
+- `resource` i `scopes` są opcjonalne, dla dostawców, którzy ich wymagają. Zobacz [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo).
+- Ustaw `grant_type` dopiero wtedy, gdy każdy serwer działa w wersji, która je obsługuje.
+- Dzięki Keycloak token określa klienta serwera MCP jako swojego odbiorcę (audience), a twoją domenę (realm) jako wystawcę (issuer). Serwer MCP musi sprawdzić oba te elementy.
+
+I don't see any content to translate. Your message says "Then go on with step 3" but doesn't include the Markdown/MDX text that needs translating. Please paste the documentation block you'd like translated into Polish.
+
+## 3. Włącz uruchomienia bez udziału osoby [#3-turn-on-runs-without-the-person]
+
+W czacie token pochodzi z sesji przeglądarki. Harmonogramy, zdarzenia, Slack, Discord i klucze API nie mają takiej sesji. W ich przypadku każda osoba pozostawia osobne [logowanie w tle](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in), które LibreChat przechowuje w postaci zaszyfrowanej i odnawia:
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['channels', 'automations']
+```
+
+| Gdzie działa agent | Jakiego logowania używa | Czego potrzebujesz |
+| --- | --- | --- |
+| Czat w przeglądarce, z subagentami | Sesja przeglądarki | Nic więcej |
+| Wiadomość w kolejce w czacie | Sesja przeglądarki, z której została wysłana | Nic więcej |
+| [Harmonogramy](/docs/features/scheduled_chats) i [zdarzenia](/docs/features/agents_api#agent-events) |作为 właściciela logowanie w tle | `automations` w `runs` |
+| Slack i Discord, konta per użytkownik | Logowanie w tle osoby, która napisała wiadomość | `channels` w `runs` |
+| [Agents API](/docs/features/agents_api) z kluczem API | Logowanie w tle właściciela klucza API | `apiKeys` w `runs` (domyślnie wyłączone) |
+| Agents API z własnym tokenem OpenID wywołującego | Token przesłany przez wywołującego | Nic więcej. LibreChat nie może go odnowić |
+
+<Callout type="warning" title="Każdy potrzebuje jednego dla uruchomień, które wymieniasz">
+Po włączeniu `backgroundSignIn` każdy użytkownik OpenID musi mieć zapisane logowanie dla typów uruchomień wymienionych w `runs`, nawet jeśli jego agenci nie korzystają z takiego serwera. Poinformuj użytkowników, zanim włączysz tę opcję. W przypadku `apiKeys` wszystkie klucze API danej osoby przestają działać, dopóki ta osoba nie zaloguje się w ten sposób.
+</Callout>
+
+Ludzie logują się w sekcji **Ustawienia > Integracje > Logowanie w tle**, a następnie ponownie, gdy sesja wygaśnie: po upływie `maxAgeDays` (domyślnie 30 dni) lub po upływie `idleDays` (domyślnie 14 dni) bez uruchomienia.
+
+## Limity ustawione przez dostawcę [#limits-your-provider-sets]
+
+- **Zasady logowania obowiązujące w Twojej firmie.** Jeśli polityka wymaga, aby użytkownicy logowali się ponownie po upływie określonej liczby godzin lub potwierdzali tożsamość drugim czynnikiem, uruchomienie bez udziału tej osoby nie będzie mogło tego zrobić. Uruchomienie kończy się niepowodzeniem, a osoba loguje się ponownie.
+- **Usunięcie tła logowania** powoduje jego usunięcie w LibreChat. Entra nie oferuje jednoczesnego zakończenia go po tej stronie, podobnie jest z wylogowaniem.
+- **Zatrzymywanie uruchomień danej osoby z poziomu Entra:** wyłączenie konta natychmiast zatrzymuje wydawanie nowych tokenów. **Unieważnienie sesji** zatrzymuje odnawianie, więc uruchomienia mogą trwać do wygaśnięcia bieżącego tokenu dostępu, czyli nawet około 90 minut. Po wykonaniu którejkolwiek z tych czynności osoba może być zmuszona do ponownego zalogowania w tle.
+- **Tokeny, które zostały już wydane**, pozostają ważne na serwerze MCP do momentu ich wygaśnięcia.
+
+## Sprawdź, czy działa [#check-that-it-works]
+
+1. Wyloguj się z LibreChat, a następnie zaloguj się ponownie.
+2. Rozpocznij czat z agentem, który korzysta z serwera, i poproś go o wywołanie narzędzia.
+3. Jeśli włączono `automations`, zostaw logowanie w tle, utwórz harmonogram z tym agentem i wybierz **Run now**.
+
+## Rozwiązywanie problemów [#troubleshooting]
+
+| Co widzisz | Typowa przyczyna |
+| --- | --- |
+| "The identity provider rejected the OBO token exchange." | `OPENID_SCOPE` nie zawiera własnego zakresu LibreChat, osoba nie zalogowała się ponownie od czasu jego dodania, `obo.scopes` jest błędne albo LibreChat nie ma zgody na zakres serwera MCP. Dzienniki logowania Entra wskazują przyczynę |
+| "Your sign-in session expired and could not be refreshed. Please sign in again." | Dostawca zakończył sesję albo w `OPENID_SCOPE` brakuje `offline_access` |
+| Logowanie w tle "was not saved" | Użyto innego konta niż to, na które zalogowano się w LibreChat, lub dostawca nie przekazał refresh tokena (`offline_access`) |
+| Harmonogram został wyłączony i wymaga logowania | Właściciel nie ma logowania w tle albo już wygasło. Po zalogowaniu włącza on harmonogram ponownie |
+| Harmonogram informuje, że administrator musi skonfigurować logowanie w tle | `backgroundSignIn` jest wyłączone albo `automations` nie znajduje się w `runs` |
+| Klucz API zwraca `401` z `background_sign_in_required` | `apiKeys` znajduje się w `runs`, a właściciel klucza nie ma zapisanego logowania |
+| Serwer MCP odpowiada `401`, mimo że wymiana tokenów się powiodła | Serwer nie akceptuje tokena: sprawdź odbiorcę (audience) i zakresy, których oczekuje |
+
+Dzienniki logowania Entra pokazują dla każdego odrzuconego żądania numer:
+
+| Numer | Znaczenie | Co pomaga |
+| --- | --- | --- |
+| `65001` | Brakuje zgody na zakres lub jego nazwa jest błędnie zapisana. Entra nie rozróżnia tych dwóch przypadków | Sprawdź `obo.scopes`, a następnie udziel zgody |
+| `500011` | Adres `api://` w `obo.scopes` nie istnieje w Twojej dzierżawie | Popraw adres |
+| `50013` | Token LibreChat został wystawiony dla innej aplikacji | Dodaj `api://<librechat-client-id>/access_as_user` do `OPENID_SCOPE`, uruchom ponownie i zaloguj się jeszcze raz |
+| `50173` | Sesje tej osoby zostały unieważnione | Osoba loguje się ponownie |
+| `50057` | Konto jest wyłączone | Włącz je, a następnie osoba loguje się ponownie |
+| `7000215` | Sekret klienta jest nieprawidłowy | Użyj **wartości** sekretu, a nie jego identyfikatora, i uruchom ponownie |
+
+Dzięki Keycloak, log LibreChat podaje przyczynę po komunikatach "Failed to exchange token" lub "A run got no answer":
+
+| Powód | Znaczenie | Co pomaga |
+| --- | --- | --- |
+| `invalid_client` | Żaden klient nie ma identyfikatora w `audience` | Popraw `audience` |
+| `invalid_request` | Klient LibreChat może nie prosić o tę grupę odbiorców, **Standard token exchange** jest dla niego wyłączone, albo logowanie użytkownika się zakończyło | Keycloak zwraca tę samą odpowiedź dla wszystkich tych przypadków. Tylko jego własny log wskazuje, który z nich wystąpił. W przypadku zakończonego logowania użytkownik loguje się ponownie |
+
+Kiedy zakończysz sesję użytkownika w Keycloak lub wyłączysz jego konto, token, który serwer MCP już posiada, pozostaje ważny do czasu jego wygaśnięcia. Dopiero po tym czasie użytkownik musi zalogować się ponownie.
+
+Jeśli agenci działają w [osobnym procesie](/docs/configuration/agent_host), LibreChat odnawia logowanie użytkownika najwyżej raz na minutę. Po nieudanym odnowieniu uruchomienie może zatem przez do minuty pokazywać ogólny komunikat „The identity provider rejected the OBO token exchange.”, mimo że użytkownik musi jedynie zalogować się ponownie.
+
+## Serwery, które użytkownicy dodają samodzielnie [#servers-that-people-add-themselves]
+
+Domyślnie tylko administratorzy mogą konfigurować `obo` na serwerze dodanym w aplikacji. Uprawnienie to to [`CONFIGURE_OBO`](/docs/configuration/access_control). LibreChat sprawdza przy każdym użyciu, czy osoba, która dodała serwer, nadal je posiada. Te serwery mogą korzystać wyłącznie z `scopes`. `grant_type` i `audience` można ustawić wyłącznie w `librechat.yaml`.

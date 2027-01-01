@@ -1,0 +1,295 @@
+---
+title: Intérprete de código
+seoTitle: Configura el Intérprete de Código de LibreChat
+icon: SquareTerminal
+description: >-
+  Despliega el servicio Code Interpreter, conecta LibreChat a él y activa las
+  funciones opcionales de código, como las sesiones que conservan su espacio de
+  trabajo.
+---
+
+Esta página está dirigida a los administradores de LibreChat que despliegan y conectan el servicio de [Intérprete de código](/docs/features/code_interpreter). El código se ejecuta en un servicio autoalojado independiente, [ClickHouse/code-interpreter](https://github.com/ClickHouse/code-interpreter) (de código abierto, Apache 2.0), mientras que LibreChat envía el código y los archivos y autentica cada solicitud. El entorno de ejecución aislado admite Python, Node.js (JavaScript y TypeScript), Go, C, C++, Java, PHP, Rust y Fortran (además de D para bloques de código independientes).
+
+Toda variable del lado de LibreChat mencionada aquí aparece listada en la [referencia de `.env`](/docs/configuration/dotenv#code-interpreter).
+
+## Desplegar el servicio [#deploy-the-service]
+
+Siga el README del repositorio para ejecutar el servicio con Docker Compose o Helm. Consta de una puerta de enlace de API, workers en entorno aislado (sandbox), un servidor de archivos y un Tool Call Server, que escalan de forma independiente de LibreChat.
+
+Los workers aíslan el código con NsJail o con una microVM de libkrun (una máquina virtual ligera). Los límites de memoria y CPU, el tamaño de carga, las cuotas de solicitudes y el acceso a la red para el código en sandbox se configuran en esa implementación, no en LibreChat.
+
+Nunca exponga el modo local sin autenticación del servicio (`LOCAL_MODE=true`) en una red pública o de producción.
+
+### Puertos y accesos de Docker Compose [#docker-compose-ports-and-logins]
+
+Esta sección se aplica a `docker-compose.yaml`, `docker-compose.scalable.yml` y `docker-compose.local-dev.yml` de [v1.29.6](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.6).
+
+Todos los puertos publicados están en `127.0.0.1`. Esto abarca el puerto de la API (`3112`, o `3112-3119` en el archivo escalable) a partir de [v1.29.16](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.16), además de Redis, MinIO, el servidor de archivos, la puerta de enlace de salida (egress gateway), el ejecutor del sandbox y el Tool Call Server, en los casos en que un archivo los exponga. Los servicios se comunican entre sí a través de la red de Compose.
+
+Los archivos de Compose inician la API en modo local, sin autenticación. Para que otra máquina pueda acceder a la API:
+
+1. Activa la autenticación: establece `LOCAL_MODE=false` y configura la [autenticación JWT](#self-hosted-jwt-authentication).
+2. Establezca `CODEAPI_API_BIND` en el archivo `.env` junto a los archivos de Compose con la dirección en la que se debe publicar, como `0.0.0.0` para todas las interfaces de host.
+3. Ejecuta `docker compose up -d` con las mismas opciones `-f` que usaste para iniciar el stack.
+
+Los servicios Redis y MinIO incluidos en el paquete utilizan credenciales de desarrollo por defecto. Configura tus propias credenciales en el archivo `.env` junto a los archivos de Compose antes de cualquier uso fuera de tu entorno local:
+
+| Variable | Default | Usado para |
+| --- | --- | --- |
+| `CODEAPI_REDIS_PASSWORD` | `localdev` | Contraseña de Redis |
+| `CODEAPI_MINIO_ROOT_USER` | `minioadmin` | Usuario de MinIO, al menos 3 caracteres |
+| `CODEAPI_MINIO_ROOT_PASSWORD` | `minioadmin` | Contraseña de MinIO, al menos 8 caracteres |
+
+Después de editar esos inicios de sesión:
+
+1. Pon cualquier valor que contenga `$` entre comillas simples.
+2. Usa los nombres de variable `CODEAPI_`; los archivos de Compose no leen `REDIS_PASSWORD` ni `MINIO_ACCESS_KEY`.
+3. Ejecuta `docker compose up -d` con las mismas opciones `-f` que usaste para iniciar el stack, de modo que los servicios compartidos se recreen juntos.
+
+<Callout type="warning" title="Actualización desde una versión anterior a v1.29.6">
+- Si otra máquina se conecta directamente a un puerto en `127.0.0.1`, utilice un proxy inverso en el host de Compose, un túnel SSH o un [archivo de override](#publish-a-port-on-another-address). Los workers remotos que usan el [file relay](https://github.com/LibreChat-AI/code-interpreter/tree/main/packages/code#readme) necesitan acceso HTTPS a la puerta de enlace de salida (egress gateway).
+- En Linux, un contenedor fuera de la pila ya no puede acceder a estos puertos a través de `host.docker.internal`. Conéctelo a la red de Compose y use el nombre del servicio, por ejemplo `http://egress_gateway:3190`.
+- En `docker-compose.yaml`, `CODEAPI_FILE_SERVER_PORT`, `CODEAPI_REDIS_PORT`, `CODEAPI_MINIO_PORT` y `CODEAPI_MINIO_CONSOLE_PORT` aceptan únicamente un número de puerto, sin una dirección.
+</Callout>
+
+<Callout type="warning" title="Actualizar desde una versión anterior a v1.29.16">
+Antes de la v1.29.16, el puerto de la API se publicaba en todas las interfaces del host. Tras la actualización, un LibreChat en otra máquina, o en otro proyecto de Compose en un host Linux que usaba `host.docker.internal`, recibe una conexión rechazada en el puerto `3112`. Sigue los pasos anteriores para configurar `CODEAPI_API_BIND`, o conecta el contenedor de LibreChat a la red de Compose y establece `LIBRECHAT_CODE_BASEURL` con el servicio de la API, por ejemplo `http://api:3112/v1`. LibreChat ejecutándose en el mismo host fuera de Docker sigue usando `localhost:3112`.
+</Callout>
+
+#### Publicar un puerto en otra dirección [#publish-a-port-on-another-address]
+
+Para el puerto de la API, configure `CODEAPI_API_BIND` en lugar de usar un archivo de sobrescritura.
+
+Reemplaza la lista de puertos del servicio en un archivo de sobrescritura. La etiqueta `!override` requiere Docker Compose 2.24.4 o posterior.
+
+Este ejemplo publica el egress gateway en una única dirección de host privada:
+
+```yaml filename="docker-compose.override.yml"
+services:
+  egress_gateway:
+    ports: !override
+      - 10.0.0.5:3190:3190
+```
+
+### Límites y verificaciones de inicio [#limits-and-startup-checks]
+
+Configure estas variables en Code Interpreter, no en LibreChat. Un Code Interpreter más antiguo las ignora.
+
+| Variable | Valor por defecto | Desde | Qué hace |
+| --- | --- | --- | --- |
+| `CODEAPI_EXEC_MAX_ACTIVE_PER_USER` | `100` | [v1.29.20](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.20) | Número de ejecuciones que un usuario puede tener en espera o en curso a la vez en los sandboxes compartidos. Otra ejecución recibe HTTP `429` con `Retry-After: 5`. Las ejecuciones en el equipo conectado del propio usuario no cuentan, y el límite se desactiva con `LOCAL_MODE=true`. |
+| `CODEAPI_EXEC_MAX_CODE_BYTES` | `25165824` (24 MiB) | v1.29.20 | Tamaño máximo del `code` de una ejecución, en bytes. Un código más grande recibe HTTP `413`. |
+| `CODEAPI_UPLOAD_MAX_FILES` | `200` | v1.29.20 | Número de archivos en una solicitud de carga. |
+| `CODEAPI_REFUSE_PUBLIC_SECRETS` | `false` | [v1.29.21](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.21) | Con `true`, un servicio no se inicia mientras una contraseña, token o clave conserve un valor por defecto del repositorio. En caso contrario, registra una única advertencia que indica las variables afectadas. |
+| `CODEAPI_REDIS_TLS_VERIFY` | `false` | v1.29.21 | Con `true` y `REDIS_TLS=true`, verifica el certificado del servidor Redis. |
+| `CODEAPI_METRICS_TOKEN` | sin definir | v1.29.21 | Cuando se define, `/metrics` en el puerto de la API solo responde a las solicitudes con `Authorization: Bearer <token>`. |
+| `CODEAPI_BRIDGE_RESULT_MAX_BYTES` | `16777216` (16 MiB) | [v1.29.23](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.23) | Tamaño máximo del resultado de una ejecución en un equipo conectado, en bytes. Una ejecución con un resultado más grande falla. |
+
+`0` desactiva cualquiera de los cuatro límites numéricos.
+
+Define tus propias contraseñas, tokens y claves antes de activar `CODEAPI_REFUSE_PUBLIC_SECRETS`. La advertencia de inicio indica que una versión posterior rechazará los valores predeterminados a menos que `LOCAL_MODE=true`.
+
+**Con Docker Compose:** Los archivos de Compose solo pasan las variables que enumeran, y estas no están entre ellas. Añada cada una en un archivo de override, a cada servicio que deba usarla. `CODEAPI_REFUSE_PUBLIC_SECRETS` y `CODEAPI_REDIS_TLS_VERIFY` se aplican a cada servicio por separado; los límites y el token de métricas corresponden al servicio `api`:
+
+```yaml filename="docker-compose.override.yml"
+services:
+  api:
+    environment:
+      - CODEAPI_EXEC_MAX_ACTIVE_PER_USER=50
+      - CODEAPI_METRICS_TOKEN=${CODEAPI_METRICS_TOKEN}
+```
+
+**Con Helm:** Usa `api.extraEnv` para la API y `workerSandbox.extraEnv` para el worker. El chart no tiene ese campo para sus otros servicios. Estos valores del chart son nuevos:
+
+| Valor del chart | Por defecto | Desde | Qué hace |
+| --- | --- | --- | --- |
+| `global.automountServiceAccountToken` | `false` | v1.29.21 | Los pods de la API, del Tool Call Server y del egress gateway ya no montan un token de cuenta de servicio de Kubernetes. Configure `true` para volver a montarlo. |
+| `metrics.apiAuthorization` | `{}` | v1.29.21 | Autorización que envía el PodMonitor de la API. Indique el Secret que contiene `CODEAPI_METRICS_TOKEN` en `credentials.name` y `credentials.key`. |
+
+### Verificar los runtimes descargados [#check-downloaded-runtimes]
+
+Desde [v1.29.22](https://github.com/LibreChat-AI/code-interpreter/releases/tag/v1.29.22), el instalador de paquetes (`docker/package-init.sh`) verifica los archivos comprimidos de Python, Node.js y Bun que descarga comparando su SHA-256 antes de descomprimirlos. Las versiones predeterminadas no requieren ninguna configuración. Si un archivo no coincide, no se descomprime y la instalación falla.
+
+Si defines sus propias variables `PYTHON_VERSION`, `NODE_VERSION` o `BUN_VERSION`, el instalador no tiene un SHA-256 para esa versión y solo muestra una advertencia. Proporcione el SHA-256 del archivo comprimido correspondiente a su tipo de CPU:
+
+| Variable del instalador | Valor del chart en `workerSandbox.packages.initJob.checksums` | Valor por defecto | Qué hace |
+| --- | --- | --- | --- |
+| `PYTHON_SHA256` | `python` | sin definir | SHA-256 del archivo comprimido de Python |
+| `NODE_SHA256` | `node` | sin definir | SHA-256 del archivo comprimido de Node.js |
+| `BUN_SHA256` | `bun` | sin definir | SHA-256 del archivo comprimido de Bun |
+| `REQUIRE_RUNTIME_CHECKSUMS` | `required` | `false` | Con `true`, rechaza un archivo comprimido sin un SHA-256 conocido en lugar de registrar una advertencia |
+
+## Conectar LibreChat [#connect-librechat]
+
+1. Establece `LIBRECHAT_CODE_BASEURL` en el archivo `.env` de LibreChat con la URL de tu despliegue de Code Interpreter.
+2. Configurar la autenticación. El servicio de código abierto actual espera [autenticación JWT](#self-hosted-jwt-authentication) fuera del modo local. Las implementaciones que aceptan claves de API usan `LIBRECHAT_CODE_API_KEY` en su lugar, una única clave compartida por todos los usuarios y enviada en el encabezado `X-API-Key`.
+3. Confirma que `execute_code` está en [`endpoints.agents.capabilities`](/docs/configuration/librechat_yaml/object_structure/agents#capabilities) (incluido por defecto).
+4. Confirme que los usuarios tienen el permiso de ejecución de código. [`interface.runCode`](/docs/configuration/librechat_yaml/object_structure/interface#runcode) lo asigna por defecto al rol `USER` y controla tanto el botón **Run code** en los bloques de código como la herramienta **Run code** en Agent Builder.
+5. Reinicia LibreChat y luego ejecuta un breve fragmento desde un agente o bloque de código para confirmar que la ejecución funciona.
+
+## Autenticación JWT autohospedada [#self-hosted-jwt-authentication]
+
+Con la autenticación JWT, LibreChat firma un token de corta duración para el usuario autenticado en cada solicitud de Code Interpreter. El servicio lo verifica con la clave pública correspondiente y aísla los archivos y las sesiones por usuario y tenant. La clave privada permanece en LibreChat.
+
+En el lado de LibreChat:
+
+```bash filename=".env"
+CODEAPI_AUTH_PROVIDER=librechat-jwt
+CODEAPI_JWT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+CODEAPI_JWT_ALGORITHM=EdDSA
+CODEAPI_JWT_KID=lc-codeapi-2026-05
+CODEAPI_JWT_ISSUER=librechat
+CODEAPI_JWT_AUDIENCE=codeapi
+CODEAPI_JWT_TTL_SECONDS=300
+CODEAPI_JWT_MINT_CACHE_SECONDS=30
+CODEAPI_JWT_SINGLE_TENANT_ID=legacy
+```
+
+Puede almacenar la clave privada en `CODEAPI_JWT_PRIVATE_KEY_BASE64` (PEM en base64) o `CODEAPI_JWT_PRIVATE_JWK_JSON` (JWK privada) en su lugar. La firma usa `EdDSA` con una clave Ed25519 o Ed448 (valor predeterminado), o `RS256` con una clave RSA.
+
+Consulte la [sección JWT de la referencia de `.env`](/docs/configuration/dotenv#code-interpreter-jwt-authentication) para ver todos los valores predeterminados y límites.
+
+En el lado del Code Interpreter, configura el verificador correspondiente:
+
+```bash filename="code-interpreter .env"
+LOCAL_MODE=false
+CODEAPI_AUTH_PROVIDER=librechat-jwt
+CODEAPI_JWT_ISSUER=librechat
+CODEAPI_JWT_AUDIENCE=codeapi
+CODEAPI_JWT_ALLOWED_ALGS=EdDSA
+CODEAPI_JWT_JWKS_JSON={"keys":[{"kty":"OKP","crv":"Ed25519","x":"...","kid":"lc-codeapi-2026-05","alg":"EdDSA"}]}
+CODEAPI_JWT_SINGLE_TENANT_ID=legacy
+```
+
+Reglas de coincidencia y rotación:
+
+- Issuer, audiencia, ID de clave, algoritmo, clave pública e ID de inquilino único deben coincidir en ambos servicios.
+- El servicio también puede cargar las claves de verificación desde `CODEAPI_JWT_PUBLIC_KEY` (con `CODEAPI_JWT_KID`) o `CODEAPI_JWT_PUBLIC_KEYS_DIR`. Un JWKS en línea facilita al máximo la rotación de claves.
+- Mantén `CODEAPI_JWT_TTL_SECONDS` de LibreChat en un valor igual o inferior a `CODEAPI_JWT_MAX_TTL_SECONDS` del servicio (`300` como máximo).
+
+Para una copia local, el repositorio de Code Interpreter incluye un asistente que genera claves Ed25519 coincidentes y escribe ambos archivos `.env`:
+
+```bash
+node scripts/setup-local-auth-env.js --librechat /path/to/LibreChat
+```
+
+Los despliegues multi-tenant deben proporcionar un contexto de tenant autenticado y establecer `TENANT_ISOLATION_STRICT=true` en LibreChat y `CODEAPI_TENANT_ISOLATION_STRICT=true` en el servicio. El modo estricto rechaza las solicitudes sin tenant en lugar de recurrir al ID de tenant único.
+
+Integrar otra aplicación directamente con el servicio implica generar tokens compatibles por tu cuenta y enviarlos como `Authorization: Bearer <token>`.
+
+## Permite que las personas conecten sus computadoras [#let-people-connect-their-computers]
+
+Las personas pueden conectar su propio equipo con `@librechat/code` para que los agentes trabajen con los archivos que allí se encuentran. Esto requiere LibreChat v0.8.9 o posterior y Code Interpreter v1.10.6 o posterior, y tanto LibreChat como los equipos conectados deben poder acceder a Code Interpreter mediante HTTPS (los nombres de los menús de la guía corresponden a v0.9.0 y posteriores). Desde la v0.9.0, un solo comando verifica los requisitos y escribe el bloque correspondiente en `librechat.yaml`.
+
+Ejecútalo en la carpeta de LibreChat:
+
+```bash
+npm run setup-code -- --check   # only looks
+npm run setup-code              # asks, shows the change, writes after a yes
+```
+
+Con Docker, ejecútalo en tu carpeta de Compose:
+
+```bash
+docker compose exec api npm --prefix /app run setup-code -- --check
+docker compose exec api npm --prefix /app run setup-code
+```
+
+Lo que pregunta y verifica el comando:
+
+- **Preguntas:** Solicita la dirección de Code Interpreter, la aprobación del navegador, la dirección pública de LibreChat (si la aprobación del navegador está activada) y el nivel de acceso más alto permitido. La aprobación del navegador está activada de forma predeterminada.
+- **Verificaciones:** Verifica las [solicitudes firmadas](#self-hosted-jwt-authentication), [`CODE_BRIDGE_ADMIN_TOKEN`](/docs/configuration/dotenv#code-interpreter) y las capacidades del agente. También comprueba si Code Interpreter responde, si acepta ese secreto y los equipos personales, y si confía en LibreChat.
+- **Salida y seguridad:** Enumera cada elemento faltante junto con lo que hay que configurar en LibreChat o en Code Interpreter. Nunca edita ninguno de los dos archivos `.env` ni muestra un secreto.
+
+| Opción | Qué hace |
+| --- | --- |
+| `--check` | Solo verifica la configuración. No cambia nada y sale con 1 si falta algo. |
+| `--code-api <address>` | Dirección de Code Interpreter, como `https://code.example.com/v1`. |
+| `--instance <address>` | Dirección pública donde las personas abren LibreChat. Activa la aprobación desde el navegador, salvo que `--browser` indique lo contrario. |
+| `--browser <on\|off>` | Controla si las personas pueden aprobar un equipo desde el navegador. |
+| `--limit <level>` | Máximo acceso que puede conceder un equipo: `look` (leer archivos), `edit` (también modificar archivos) o `run` (también ejecutar comandos, incluido acceso completo). |
+| `--yes` | No hace preguntas y escribe el cambio. |
+| `-h`, `--help` | Muestra la ayuda del comando. |
+
+Con `--yes` o sin una terminal, el comando no hace preguntas. Pasa `--code-api` a menos que `librechat.yaml` ya contenga la dirección; sin una terminal, solo escribe cuando se establece `--yes`.
+
+La configuración se niega a cambiar una dirección existente de la API de código en `librechat.yaml`. Para cambiar a una dirección diferente del intérprete de código, actualice la dirección y configure un nuevo secreto de emparejamiento en `librechat.yaml` antes de ejecutar la configuración.
+
+El comando solo cambia estos ajustes en `endpoints.agents` manteniendo tus comentarios:
+
+- [`statefulCodeSessions`](/docs/configuration/librechat_yaml/object_structure/agents#statefulcodesessions): Habilita las computadoras personales (`principalWorkers`), establece la aprobación en el navegador y añade o actualiza un entorno adjunto llamado **Personal computers** con `pairing.allowPrincipalWorkers: true`. `--limit` establece `configSchema.permissions`; un nuevo bloque permite los tres ámbitos de espacio de trabajo, y los agentes que ya ejecutan código siguen ejecutándolo donde lo hacían.
+- [`capabilities`](/docs/configuration/librechat_yaml/object_structure/agents#capabilities): Agrega `stateful_code_sessions` (experimental) y `execute_code` si faltan. Un archivo sin lista recibe las capacidades predeterminadas más estas.
+
+### Configuración manual [#manual-configuration]
+
+Para configurar las computadoras personales manualmente, añade este bloque a `librechat.yaml` (usando las capacidades predeterminadas de v0.9.0 más `stateful_code_sessions` experimental) y reinicia LibreChat:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    capabilities: ['deferred_tools', 'execute_code', 'file_search', 'web_search', 'artifacts', 'subagents', 'actions', 'context', 'skills', 'memory', 'ask_user_question', 'tools', 'ocr', 'secrets', 'stateful_code_sessions']
+    statefulCodeSessions:
+      allowedEnvironments: ['user', 'agent-user', 'conversation']
+      principalWorkers:
+        browserSetup: # before v0.9.0: off without this block
+          enabled: true
+          instance: https://chat.example.com
+      environments:
+        - id: personal-computers
+          name: Personal computers
+          type: attached
+          baseURL: https://code.example.com/v1
+          pairing:
+            allowPrincipalWorkers: true
+            tokenEnv: CODE_BRIDGE_ADMIN_TOKEN
+```
+
+- Configure `CODE_BRIDGE_ADMIN_TOKEN` en LibreChat y `CODEAPI_BRIDGE_TOKEN` en Code Interpreter con el mismo secreto (por ejemplo, generado con `openssl rand -hex 32`).
+- En Code Interpreter, configure `CODEAPI_BRIDGE_AUTH_MODE=paired` y `CODEAPI_BRIDGE_DYNAMIC_WORKERS=true` (su archivo de Docker Compose ya lo hace), y establezca `CODEAPI_BRIDGE_RECOVERY_SERVER_ID` en su origen HTTPS público (por ejemplo, `https://code.example.com`), lo cual es necesario para la aprobación desde el navegador y permite que los equipos se reconecten después de estar sin conexión.
+- Desde la v0.9.0, la aprobación desde el navegador está activada por defecto, por lo que puedes omitir `browserSetup`; LibreChat usa `DOMAIN_CLIENT` (debe comenzar con `https://`). **Configuración** muestra el comando de configuración solo mientras Code Interpreter está listo para la aprobación desde el navegador (mostrando códigos de emparejamiento hasta entonces). Establece `browserSetup.enabled: false` para mantener únicamente los códigos de emparejamiento.
+- Configure [solicitudes firmadas](#self-hosted-jwt-authentication) en ambos servicios. Con `LOCAL_MODE=true`, se rechaza cada comando en un equipo conectado.
+
+Después de ejecutar el comando o guardar manualmente:
+
+1. Revisa la copia de seguridad guardada junto a `librechat.yaml`. Si la escritura segura falla (por ejemplo, con un archivo de solo lectura o una `CONFIG_PATH` en forma de URL), copia manualmente el bloque YAML impreso en tu archivo.
+2. Reinicia LibreChat para que la nueva configuración surta efecto.
+
+Si cambias la dirección del Code Interpreter más adelante, las personas deben desconectar los equipos conectados a través de la dirección anterior y volver a conectarlos. Consulta [Conectar tu propio equipo](/docs/user_guides/connect_your_computer#connect-your-own-computer) para ver los pasos para los usuarios.
+
+## Cargas de archivos y vistas previas [#file-uploads-and-previews]
+
+Cómo LibreChat gestiona las cargas en Code Interpreter:
+
+- **Enrutamiento automático de hojas de cálculo:** Cuando **Run code** está habilitado y autorizado (en un agente o activado en un chat), las hojas de cálculo y los archivos tabulares (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.parquet`) subidos mediante el flujo estándar de adjuntar omiten, por defecto, la extracción de texto durante la carga y se encolan en `/mnt/data/<filename>` para el sandbox. Los agentes guardados que tengan tanto **Run code** como **File search** priorizan **Run code** para las hojas de cálculo. Una regla coincidente de [`defaultLLMDeliveryPath`](/docs/configuration/librechat_yaml/object_structure/file_config#defaultllmdeliverypath), `legacyFileUploadUX: true` o una opción de carga explícita tienen prioridad.
+- **Límites de frecuencia (`429`):** LibreChat sube los archivos de la conversación antes de una ejecución y reintenta las respuestas HTTP `429`, respetando `Retry-After` dentro de un tiempo de espera acotado.
+- **Archivos demasiado grandes (`413`):** Cuando el servicio rechaza un archivo con HTTP `413`, LibreChat omite ese archivo y añade un aviso a la salida de la herramienta. El turno continúa y LibreChat almacena en caché el rechazo por ruta, de modo que los turnos posteriores no vuelvan a subir el archivo.
+- **Ajuste:** Configure la recuperación de reintentos y la caché de `413` con [`codeApiUploadConcurrency`, `codeApiMaxRetryWaitMs`, `codeApiTooLargeCacheTtlMs` y `codeApiTooLargeCacheMaxEntries`](/docs/configuration/librechat_yaml/object_structure/agents#code-api-upload-recovery).
+
+Cómo LibreChat gestiona las vistas previas generadas y las imágenes de sandbox:
+
+- **Archivos generados:** Vista previa en línea hasta `FILE_PREVIEW_MAX_EXTRACT_BYTES` (`2 MiB` por defecto; consulta [Vistas previas de archivos en línea](/docs/configuration/dotenv#inline-file-previews)). Los archivos generados siguen [`defaultLLMDeliveryPath`](/docs/configuration/librechat_yaml/object_structure/file_config#defaultllmdeliverypath), y el marcado de la vista previa HTML queda fuera del contexto de texto del modelo. Para OpenAI Chat Completions, LibreChat envía los documentos de texto generados como texto y adjunta solo los PDF como partes `file` binarias (omitiendo otros binarios generados, como imágenes PNG y archivos ZIP; la API de Responses no cambia).
+- **Imágenes del sandbox:** Las imágenes que el agente lee del sandbox se muestran en línea hasta `1 MiB`. Haga coincidir `LIBRECHAT_CODE_SANDBOX_OUTPUT_MAX_SIZE` con `SANDBOX_OUTPUT_MAX_SIZE` del worker para minimizar las solicitudes. `LIBRECHAT_CODE_IMAGE_CHUNK_BYTES` solo fija la ventana de transferencia y no aumenta el límite de `1 MiB`.
+- **Empaquetador:** Las vistas previas se muestran en el panel de Artefactos a través del empaquetador estático Sandpack. Para alojarlo tú mismo, consulta [Configuración de Artefactos](/docs/configuration/artifacts#self-hosting-the-sandpack-bundler).
+
+<Callout type="warning" title="Actualización con salidas de código antiguo">
+  Los despliegues que regeneraron el mismo nombre de archivo de Code Interpreter antes de que existiera el índice único de archivos de salida pueden tener registros duplicados en MongoDB que impidan la creación del índice. Previsualiza la reparación con `npm run migrate:code-file-duplicates:dry-run` y, a continuación, aplícala con `npm run migrate:code-file-duplicates`.
+</Callout>
+
+## Funciones opcionales [#optional-features]
+
+Cada función permanece desactivada hasta que la habilites:
+
+- **Llamada Programática a Herramientas:** Añade `programmatic_tools` junto a `execute_code` en [capacidades de agentes](/docs/configuration/librechat_yaml/object_structure/agents#capabilities). Requiere el Servidor de Llamadas a Herramientas del servicio.
+- **Ejecución en segundo plano:** Agrega `run_in_background` a las capacidades de los agentes. Configura la entrega de resultados y la cancelación en [`backgroundTasks`](/docs/configuration/librechat_yaml/object_structure/agents#backgroundtasks).
+- **Sesiones de código con estado:** Agregue `stateful_code_sessions` a las capacidades de los agentes y configure [`LIBRECHAT_CODE_BASEURL_STATEFUL`](/docs/configuration/dotenv#stateful-code-interpreter-endpoint) (un despliegue que anuncie el perfil `stateful`) o entornos con nombre. Los agentes sin estado siguen usando `LIBRECHAT_CODE_BASEURL`; las solicitudes con estado nunca recurren a él. Esta función es experimental y puede cambiar.
+- **Entornos de código:** Configura las máquinas conectadas, los workers personales, el emparejamiento, la elección de máquina por chat y la política de aprobación en [`statefulCodeSessions`](/docs/configuration/librechat_yaml/object_structure/agents#statefulcodesessions). Limita las copias de archivos adjuntos del chat en los espacios de trabajo conectados con `endpoints.agents.workspaceAttachments`: `timeoutMs` (valor predeterminado `10000`, rango de `1000` a `120000`) y `concurrency` (valor predeterminado `3`, rango de `1` a `16`).
+
+## Solución de problemas [#troubleshooting]
+
+Si un archivo con una copia de Code Interpreter permanece en la Papelera o bloquea la eliminación de la cuenta, verifica [si la limpieza de archivos está activada](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup).
+
+### Un archivo no se puede eliminar después de una carga interrumpida [#a-file-cant-be-deleted-after-an-interrupted-upload]
+
+Si una carga de Code Interpreter se interrumpe y se desconoce su resultado (`File provisioning outcome is unknown; manual recovery is required`), el archivo no puede eliminarse ni moverse a la papelera.
+
+Reiniciar LibreChat no lo borra. Un administrador puede previsualizar y liberar los archivos atascados con el [script `recover-code-uploads`](/docs/configuration/authentication#recover-code-uploads-script).

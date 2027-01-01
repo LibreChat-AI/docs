@@ -1,97 +1,815 @@
 ---
 title: Estrutura de Configuração
+seoTitle: 'Referência do librechat.yaml: Todas as Configurações de Nível Superior'
+description: >-
+  Referência de cada configuração de nível superior em librechat.yaml: version,
+  cache, armazenamento de arquivos, limites de taxa, registro, memória,
+  interface, endpoints e mais.
 icon: Settings
 ---
 
-**Nota:** Campos não mencionados especificamente como obrigatórios são opcionais.
+**Observação:** Os campos que não estiverem marcados como obrigatórios são opcionais.
 
 ## version
 
-- **obrigatório**
+Define a versão do esquema do `librechat.yaml`. Obrigatório em todos os arquivos de configuração.
 
 <OptionTable
   options={[
-    ['version', 'String', 'Especifica a versão do arquivo de configuração.', 'version: 1.3.13'],
+    [
+      'version',
+      'String',
+      'Versão do esquema do arquivo de configuração obrigatória.',
+      'version: 1.3.20',
+    ],
   ]}
 />
 
+## server
+
+Controla as verificações de prontidão na inicialização em `/readyz` e os limites de recuperação de streams do processo da API. Lê de `librechat.yaml` somente na inicialização; a prontidão do Redis fica ativada por padrão (`true`), enquanto a prontidão do OpenID Connect fica desativada (`false`).
+
+<OptionTable
+  options={[
+    [
+      'readiness.checks.redis',
+      'Boolean',
+      'Mantém /readyz em 503 até que todos os clientes Redis se conectem quando o Redis está habilitado, incluindo cada nó primário em um cluster. Nas versões posteriores à v0.9.0, também enquanto um Redis conectado não responder. Padrão: true.',
+      'true',
+    ],
+    [
+      'readiness.checks.oidc',
+      'Boolean',
+      'Mantém /readyz em 503 até que a descoberta do OpenID Connect e o registro da estratégia sejam concluídos. Padrão: false.',
+      'false',
+    ],
+    [
+      'readiness.checks.database',
+      'Boolean',
+      'Em versões posteriores à v0.9.0, retorna 503 em /readyz enquanto o banco de dados não responde. Padrão: false.',
+      'false',
+    ],
+    [
+      'readiness.silentMs',
+      'Integer',
+      'Em versões posteriores à v0.9.0, por quanto tempo o Redis ou o banco de dados pode deixar o /readyz sem resposta antes de retornar 503, em ms (3000 a 300000). Padrão: 5000.',
+      '5000',
+    ],
+    [
+      'streams.maxRuntimeReconcileAttempts',
+      'Integer',
+      'Máximo de leituras de confirmação durante a recuperação em tempo de execução do stream quando um job de geração muda (1 a 32). Padrão: 8.',
+      '8',
+    ],
+  ]}
+/>
+
+- Defina `readiness.checks.redis` como `false` para deixar de condicionar o `/readyz` ao Redis.
+- `readiness.checks.oidc` é ignorado com um aviso quando o login via OpenID está desabilitado ou não configurado.
+- Ative `readiness.checks.database` somente se você quiser que os servidores saiam do tráfego enquanto o banco de dados estiver fora do ar. Servidores que compartilham um único banco de dados saem todos ao mesmo tempo, e assim as pessoas veem a página de erro do seu load balancer em vez dos erros do próprio LibreChat. Consulte [Health checks](/docs/configuration/redis#health-checks) para ver o tempo de cada etapa.
+- Aumente `readiness.silentMs` se pausas curtas do Redis ou do banco de dados tirarem os servidores do tráfego. Um Redis que perdeu a conexão ainda retorna 503 imediatamente.
+- Aumente `streams.maxRuntimeReconcileAttempts` somente se a substituição rápida de jobs causar abortos prematuros.
+
+```yaml filename="server"
+server:
+  readiness:
+    checks:
+      redis: true
+      oidc: false
+  streams:
+    maxRuntimeReconcileAttempts: 8
+```
+
+## protectedSearch
+
+Substitui a pesquisa de mensagens legada baseada no Meilisearch por um índice PostgreSQL por usuário, que verifica primeiro os filtros de conteúdo ativos. Desativado por padrão (`enabled: false`) e lido somente a partir do `librechat.yaml`.
+
+- Apenas as mensagens do usuário são indexadas. As respostas do assistente são omitidas, e a pesquisa de conversas na barra lateral permanece inalterada.
+- Requer [isolamento de tenant](/docs/configuration/dotenv#trusted-tenant-header). Requisições sem um ID de tenant retornam HTTP `503`.
+- Requer uma política `filters.messages.pii` com aplicação ativa (`block` ou `redact`) abrangendo `text`. Políticas somente de `audit` e retenção temporária forçada não são indexadas.
+
+### Preparação (obrigatória antes de habilitar) [#preparation-required-before-enabling]
+
+Ainda não há um comando de configuração nem migração automática, e o servidor de API não executa alterações de esquema de banco de dados (DDL). Prepare o banco de dados primeiro, caso contrário a pesquisa de mensagens deixa de funcionar quando você define `enabled: true`.
+
+1. **Criar o banco de dados e o login de runtime** no PostgreSQL 16 (testado no CI do LibreChat; nenhuma extensão adicional é necessária). Crie um role de login chamado `librechat_search_runtime` com `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEROLE`, `NOCREATEDB` e `NOREPLICATION`. Não conceda nenhuma associação de roles, nenhum privilégio `CREATE` sobre o banco de dados ou sobre o schema `librechat_protected_search`, nem propriedade de tabelas.
+2. **Aplique os dois arquivos SQL na ordem** como um proprietário de provisionamento separado (não `librechat_search_runtime`) no banco de dados de destino:
+   1. `packages/data-schemas/src/postgres/search.sql` cria o schema `librechat_protected_search`, a tabela `documents`, os índices e a segurança em nível de linha (row-level security) forçada.
+   2. O arquivo `packages/data-schemas/src/postgres/searchOwners.sql` cria a tabela `owners` e concede ao esquema `librechat_search_runtime` o privilégio `USAGE`, os privilégios `SELECT`/`INSERT`/`DELETE` na tabela `documents` e os privilégios `SELECT`/`INSERT`/`UPDATE` na tabela `owners`.
+
+   Não conceda privilégios extras de tabela, como `UPDATE` em `documents` ou `DELETE` em `owners`. A verificação de inicialização rejeita o armazenamento se houver privilégios extras.
+3. **Defina [`PROTECTED_SEARCH_POSTGRES_URL`](/docs/configuration/dotenv#protected-search-postgresql)** no servidor da API para conectar como `librechat_search_runtime`, por exemplo:
+
+```bash filename=".env"
+PROTECTED_SEARCH_POSTGRES_URL=postgresql://librechat_search_runtime:<password>@<host>:5432/<database>
+```
+
+### Comportamento em tempo de execução e reversão [#runtime-behavior-and-rollback]
+
+- **Configuração de banco de dados ausente ou inválida:** Com `enabled: true`, o LibreChat nunca recorre ao Meilisearch. `/api/search/enable` retorna `false`, ocultando a pesquisa de mensagens na interface, e as requisições diretas de pesquisa retornam HTTP `503`. Enquanto `PROTECTED_SEARCH_POSTGRES_URL` estiver definida, a inicialização na inicialização tenta novamente com recuo exponencial, limitado por `startupRetryMaxMs`.
+- **Indexação inicial e mensagens antigas:** As mensagens antigas não são indexadas automaticamente na inicialização. Cada usuário é registrado na primeira busca de mensagens, que inicialmente não retorna resultados. Varreduras em segundo plano são executadas a cada `intervalMs` (até `batchSize` usuários por varredura) para indexar as mensagens anteriores elegíveis do usuário armazenadas no MongoDB.
+- **Voltando ao Meilisearch:** Defina `protectedSearch.enabled: false` (ou remova `protectedSearch`) e reinicie os servidores da API. A pesquisa volta a usar o Meilisearch imediatamente quando `SEARCH=true`, `MEILI_HOST` e `MEILI_MASTER_KEY` estiverem configurados. Mantenha `PROTECTED_SEARCH_POSTGRES_URL` definido por um breve período enquanto estiver desativado, para que a varredura esvazie os termos indexados do PostgreSQL; em seguida, remova-o e também o schema.
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Direciona a pesquisa de mensagens de chat e as verificações de disponibilidade por meio da pesquisa protegida, em vez do Meilisearch legado. Ative somente após a preparação do banco de dados. Padrão: false.',
+      'false',
+    ],
+    [
+      'intervalMs',
+      'Integer',
+      'Milissegundos entre as varreduras de reconstrução do índice em segundo plano por réplica (1000 a 3600000). Padrão: 15000.',
+      '15000',
+    ],
+    [
+      'batchSize',
+      'Integer',
+      'Número máximo de usuários reivindicados para reconstrução de índice em uma única varredura (1 a 100). Padrão: 8.',
+      '8',
+    ],
+    [
+      'startupRetryMaxMs',
+      'Integer',
+      'Atraso máximo de backoff em milissegundos ao tentar novamente a inicialização do PostgreSQL após uma falha na inicialização (1000 a 3600000). Padrão: 60000.',
+      '60000',
+    ],
+    [
+      'pool.max',
+      'Integer',
+      'Número máximo de conexões PostgreSQL abertas no pool de pesquisa protegido (1 a 100). Padrão: 6.',
+      '6',
+    ],
+    [
+      'pool.maxWaiting',
+      'Integer',
+      'Número máximo de chamadores aguardando uma conexão do pool antes que as requisições falhem (1 a 1000). Padrão: 24.',
+      '24',
+    ],
+    [
+      'pool.acquireTimeoutMs',
+      'Integer',
+      'Milissegundos para aguardar uma conexão do pool (1 a 2147483647). Padrão: 2000.',
+      '2000',
+    ],
+    [
+      'pool.queryTimeoutMs',
+      'Integer',
+      'Milissegundos antes de uma consulta de pesquisa expirar (de 1 a 2147483647). Padrão: 10000.',
+      '10000',
+    ],
+    [
+      'pool.idleTimeoutMs',
+      'Integer',
+      'Milissegundos que uma conexão ociosa permanece aberta no pool antes de ser fechada (1 a 2147483647). Padrão: 5000.',
+      '5000',
+    ],
+  ]}
+/>
+
+```yaml filename="protectedSearch"
+protectedSearch:
+  enabled: false # switch to true only after provisioning PostgreSQL and PROTECTED_SEARCH_POSTGRES_URL
+  intervalMs: 15000
+  batchSize: 8
+  startupRetryMaxMs: 60000
+  pool:
+    max: 6
+    maxWaiting: 24
+    acquireTimeoutMs: 2000
+    queryTimeoutMs: 10000
+    idleTimeoutMs: 5000
+```
+
 ## cache
+
+Sinalizador de cache de nível superior legado, mantido para compatibilidade de schema. O valor padrão é `true`, mas as versões atuais não o leem mais.
 
 <OptionTable
   options={[
     [
       'cache',
       'Boolean',
-      'Ativa ou desativa o cache. Defina como `true` para habilitar o cache (padrão).',
+      'Flag de cache legada aceita pelo esquema, mas não mais lida em tempo de execução. Padrão: true.',
       'cache: true',
     ],
   ]}
 />
 
+## configCache
+
+Limita a retenção local de `APP_CONFIG` serializado por processo de API. Sempre ativo com seus valores padrão quando omitido, e lido somente a partir de `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      'Orçamento local serializado de chave/valor (1 a 9007199254740991). Medido de forma conservadora como dois bytes por caractere UTF-16. Padrão: 16777216.',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      'Número máximo de entradas de configuração em cache local (1 a 9007199254740991). Padrão: 1000.',
+      '1000',
+    ],
+  ]}
+/>
+
+- Altera apenas os hits de cache. A configuração resolvida, as permissões e os caches separados do Redis ou dos provedores não são afetados.
+- As entradas expiradas são removidas proativamente, e as entradas menos recentemente usadas são descartadas ao atingir qualquer um dos limites. Valores grandes demais são resolvidos sem serem retidos.
+- `0` é inválido e não desativa o cache. O limite de bytes não é um limite total de memória do processo.
+- `APP_CONFIG` permanece em memória por padrão, mesmo com Redis (`FORCED_IN_MEMORY_CACHE_NAMESPACES=CONFIG_STORE,APP_CONFIG`). Armazenamentos baseados em Redis ou personalizados mantêm seu próprio comportamento de retenção.
+
+```yaml filename="configCache"
+configCache:
+  maxBytes: 16777216
+  maxEntries: 1000
+```
+
+## authorOrderCache
+
+Limita o cache em memória local ao processo (`AGENT_AUTHOR_ORDER`) usado para listas paginadas de agentes ordenadas por autor. Fica sempre ativo com seus valores padrão quando omitido, e é lido somente a partir do `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxBytes',
+      'Integer',
+      'Orçamento local serializado de chave/valor (1 a 9007199254740991). Padrão: 16777216.',
+      '16777216',
+    ],
+    [
+      'maxEntries',
+      'Integer',
+      'Máximo de entradas locais em cache de ordem de autores (1 a 9007199254740991). Padrão: 1000.',
+      '1000',
+    ],
+  ]}
+/>
+
+Este cache permanece por processo mesmo quando o Redis está habilitado; falhas de cache recorrem ao MongoDB. Ajuste-o apenas para limitar o uso de memória ou reduzir as remoções durante a paginação concorrente ordenada por autor.
+
+## projects
+
+Define limites por projeto e por usuário para Chat Projects. Todos os campos são opcionais; omitir o bloco mantém os padrões integrados.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'projects',
+      'Object',
+      'Limites que um único Projeto de Chat ou usuário pode atingir. Padrão: limites integrados abaixo.',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    [
+      'maxFiles',
+      'Integer',
+      'Máximo de arquivos de referência anexados a um projeto (0 a 500). Zero desativa os arquivos de projeto. Padrão: 50.',
+      '50',
+    ],
+    [
+      'maxInstructionsLength',
+      'Integer',
+      'Número máximo de caracteres das instruções de projeto armazenadas e enviadas aos modelos (0 a 200000). Zero desativa as instruções de projeto. Padrão: 16000.',
+      '16000',
+    ],
+    [
+      'maxDescriptionLength',
+      'Integer',
+      'Número máximo de caracteres da descrição do projeto exibida no workspace e na barra lateral (0 a 10000). Zero desativa as descrições de projeto. Padrão: 1000.',
+      '1000',
+    ],
+    [
+      'maxProjectsPerUser',
+      'Integer',
+      'Número máximo de projetos que um usuário pode possuir por tenant (1 a 10000). Padrão: não definido (sem limite).',
+      'unset',
+    ],
+    [
+      'maxSharedProjects',
+      'Integer',
+      'Número máximo de projetos de outros usuários exibidos na lista e nos menus de projetos de um usuário, por nome (de 1 a 1000). Padrão: 100.',
+      '100',
+    ],
+    [
+      'files',
+      'Object',
+      'Controles de arquivo de referência do projeto aplicados sobre o fileConfig. Campos não definidos não adicionam nenhum limite específico do projeto. Padrão: não definido.',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves de `files`:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Ativa ou desativa os arquivos de referência do projeto. Definir como false tem o mesmo efeito que definir maxFiles como 0. Padrão: true.',
+      'true',
+    ],
+    [
+      'fileSizeLimit',
+      'Number',
+      'Maior arquivo, em MB, que pode ser anexado a um projeto (número positivo). Padrão: não definido.',
+      'unset',
+    ],
+    [
+      'totalSizeLimit',
+      'Number',
+      'Maior tamanho combinado, em MB, dos arquivos anexados de um projeto (número positivo). Padrão: não definido.',
+      'unset',
+    ],
+    [
+      'supportedMimeTypes',
+      'Array',
+      'Expressões regulares de tipo MIME (mesma sintaxe de fileConfig) que os arquivos do projeto devem corresponder. Padrão: não definido.',
+      'unset',
+    ],
+  ]}
+/>
+
+- Definir `maxInstructionsLength: 0` impede que novas instruções sejam salvas e evita que as instruções armazenadas cheguem aos modelos.
+- Definir `maxDescriptionLength: 0` impede que novas descrições sejam salvas e oculta as já armazenadas.
+- Definir `files.enabled: false` ou `maxFiles: 0` recusa anexos, oculta o painel de arquivos e impede que anexos anteriores cheguem aos chats.
+- Reduzir `maxProjectsPerUser` nunca remove projetos existentes. Os projetos anteriores continuam contando para o limite, e ultrapassá-lo retorna HTTP `409` com uma explicação.
+- A página de Projetos ainda encontra projetos compartilhados além de `maxSharedProjects`. Chaves desconhecidas dentro de `projects` falham na validação. Veja [Projetos](/docs/features/projects).
+
+```yaml filename="projects"
+projects:
+  maxFiles: 50
+  maxInstructionsLength: 16000
+  maxDescriptionLength: 1000
+  maxProjectsPerUser: 20
+  maxSharedProjects: 100
+  files:
+    enabled: true
+    fileSizeLimit: 10
+    totalSizeLimit: 50
+    supportedMimeTypes:
+      - "^application/pdf$"
+      - "^text/.*$"
+```
+
+## permissions
+
+Controla o tempo de tentativas (retry) e de concessão (lease) para gravações simultâneas em listas de controle de acesso (ACL) e renomeações de funções. Sempre ativo com seus valores padrão quando omitido, e lido somente a partir de `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'maxWriteAttempts',
+      'Integer',
+      'Número máximo de tentativas de comparação e troca (verificadas por versão) por documento de ACL, incluindo a gravação inicial (de 1 a 100). Somente conflitos de gravação são repetidos. Padrão: 3.',
+      '3',
+    ],
+    [
+      'leaseTtlMs',
+      'Integer',
+      'Milissegundos que um detentor mantém a concessão de permissão por recurso sem renová-la (1000 a 600000). Padrão: 30000.',
+      '30000',
+    ],
+    [
+      'leaseWaitMs',
+      'Integer',
+      'Milissegundos que uma atualização de permissão aguarda por um lease disputado antes de retornar HTTP 409 (0 a 60000). Padrão: 3000.',
+      '3000',
+    ],
+    [
+      'roleRenameLeaseTtlMs',
+      'Integer',
+      'Milissegundos que uma reserva de renomeação de função dura entre renovações (1000 a 600000). Padrão: 60000.',
+      '60000',
+    ],
+    [
+      'leasePollMs',
+      'Integer',
+      'Atraso em milissegundos entre as tentativas de adquirir um lease disputado (de 1 a 60000). Padrão: 50.',
+      '50',
+    ],
+    [
+      'leaseIndexBuildWaitMs',
+      'Integer',
+      'Milissegundos para aguardar até que o índice de bloqueio esteja pronto (1 a 60000), limitado pelo tempo restante de espera da concessão. Padrão: 2000.',
+      '2000',
+    ],
+  ]}
+/>
+
+```yaml filename="permissions"
+permissions:
+  maxWriteAttempts: 3
+  leaseTtlMs: 30000
+  roleRenameLeaseTtlMs: 60000
+  leaseWaitMs: 3000
+  leasePollMs: 50
+  leaseIndexBuildWaitMs: 2000
+```
+
+## langfuse
+
+Configura o rastreamento com Langfuse, os cabeçalhos do gateway, o escopo de rastreamento e a privacidade do conteúdo. O rastreamento permanece desativado até que uma conexão no aplicativo ou credenciais de ambiente sejam definidas.
+
+<OptionTable
+  options={[
+    [
+      'langfuse',
+      'Object',
+      'Configura a conexão criptografada com o Langfuse e as políticas de rastreamento controladas pela implantação. Padrão: não definido (desativado).',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Ativa ou desativa o rastreamento do Langfuse para este escopo base do tenant. Padrão: não definido.', ''],
+    ['publicKey', 'String', 'Chave pública do projeto Langfuse. Padrão: não definida.', ''],
+    ['secretKey', 'String', 'Chave secreta do projeto Langfuse criptografada, armazenada por gravações autorizadas. Padrão: não definida.', ''],
+    ['projectId', 'String', 'Identidade verificada do projeto Langfuse derivada ao salvar as credenciais. Padrão: não definido.', ''],
+    ['secretKeyPreview', 'String', 'Prévia mascarada da chave secreta armazenada, gerada pelo servidor. Padrão: não definido.', ''],
+    ['destination', 'String', 'Seleciona uma chave de destino do Langfuse aprovada para implantação. Padrão: não definido.', ''],
+    [
+      'headers',
+      'Object/Map of Strings',
+      'Cabeçalhos de autenticação de proxy ou gateway controlados pela implantação, enviados a uma única origem do Langfuse. Suporta referências ${ENV_VAR}. Padrão: não definido.',
+      '',
+    ],
+    [
+      'trace.scope',
+      'String',
+      'Seleciona os chats rastreados: all para todos os chats elegíveis, ou agents para chats com um agente principal salvo (incluindo execuções de memória). Padrão: all.',
+      'agents',
+    ],
+    [
+      'trace.userIdField',
+      'String',
+      'Campo do usuário exportado como userId do trace (id, email, username, name ou um campo de ID do provedor). Usa o ID interno como fallback quando ausente. Padrão: ID interno do usuário.',
+      'email',
+    ],
+    [
+      'trace.userMetadataFields',
+      'Array of Strings',
+      'Campos de identidade, função ou provedor de usuário na lista de permissões exportados em librechat.user.<field>. Padrão: não definido (nenhum exportado).',
+      '[email, username, role]',
+    ],
+    [
+      'trace.conversationMetadataFields',
+      'Array of Strings',
+      'Campos de requisição permitidos (conversationId, endpoint, endpointType, provider, model, modelLabel, spec) exportados como atributos de rastreamento librechat.*. Padrão: não definido.',
+      '[conversationId, endpoint, model]',
+    ],
+    [
+      'trace.temporaryChats',
+      'Boolean',
+      'Se chats temporários (incluindo retentionMode: "ephemeral") exportam traces e pontuações de feedback. Padrão: false.',
+      'false',
+    ],
+    [
+      'privacy',
+      'Object',
+      'Política de privacidade controlada pela implantação para rastros exportados e pontuações de feedback. mode é full (padrão) ou metricsOnly; redactionText define o marcador. Padrão: full.',
+      '',
+    ],
+    [
+      'protectedTraces',
+      'Object',
+      'Política de propriedade da implantação para chats protegidos contra PII. mode é masked (padrão), tenant ou off; maxCharacters tem como padrão 65536 (máximo 262144); maxSpanCharacters tem como padrão 1048576 (máximo 16777216).',
+      '',
+    ],
+    [
+      'promptSync',
+      'Object',
+      'Configurações de sincronização do catálogo de prompts (enabled, lockLeaseMs, maxPages). Consulte Sincronização de Prompts do Langfuse abaixo.',
+      '',
+    ],
+  ]}
+/>
+
+- **Escopo:** `langfuse` é uma seção de configuração base do tenant. Substituições por função, grupo e usuário não podem substituí-la nem removê-la.
+- **Campos de conexão:** Gerencie as credenciais em **Configurações > Integrações > Langfuse** ou por meio de um cliente de configuração de administrador autorizado, que verifica o `projectId` e criptografa o `secretKey`. Valores de `secretKey` em texto simples no `librechat.yaml` não são aceitos. Os campos legados `displaySecretKey` e `fanout.enabled` foram removidos.
+- **Cabeçalhos do gateway (`headers`):** Definidos apenas no `librechat.yaml`; gravações administrativas rejeitam tanto o mapa completo quanto caminhos individuais, para que as credenciais fiquem fora do MongoDB. Use referências `${ENV_VAR}`, nunca placeholders `{{...}}` por usuário; entradas inválidas ou não resolvidas são descartadas com um aviso.
+- **Entrega de cabeçalhos:** Enviados somente quando uma única origem do Langfuse é resolvida; múltiplas origens registram um aviso e não enviam cabeçalhos personalizados. O coletor de fanout encaminha apenas o `Authorization` para o upstream.
+
+```yaml filename="langfuse / headers"
+langfuse:
+  headers:
+    CF-Access-Client-Id: '${CF_ACCESS_CLIENT_ID}'
+    CF-Access-Client-Secret: '${CF_ACCESS_CLIENT_SECRET}'
+```
+
+- **Privacidade de conteúdo (`privacy`):** Definida somente em `librechat.yaml`; substituições não podem alterá-la e gravações de administrador não a armazenam. `mode: metricsOnly` mascara o texto de mensagens, ferramentas, metadados e feedback com `redactionText` (de 1 a 128 caracteres, padrão `[CONTENT REDACTED]`) e desativa o upload de mídia.
+- **Privacidade fail-closed:** Se o runtime instalado não puder aplicar `metricsOnly`, o LibreChat desativa a exportação de traces em vez de enviar conteúdo sem mascaramento.
+
+```yaml filename="langfuse / privacy"
+langfuse:
+  privacy:
+    mode: metricsOnly
+    redactionText: '[CONTENT REDACTED]'
+```
+
+Consulte [Configuração do Langfuse](/docs/configuration/langfuse) para a configuração da conexão, cabeçalhos de proxy, metadados de usuário e de requisição, campos de privacidade, [rastros de chat protegidos](/docs/configuration/langfuse#protected-chat-traces) e fanout, [Escopo de Rastreamento](/docs/configuration/langfuse#trace-scope) para as regras de escopo, e [Sincronização de Prompts do Langfuse](#langfuse-prompt-synchronization) para `promptSync`.
+
 ## skillSync
+
+Espelha Skills externas de repositórios do GitHub para o LibreChat. Desativado por padrão (`github.enabled: false`).
 
 <OptionTable
   options={[
     [
       'skillSync',
       'Object',
-      'Configura o espelhamento de Skill externo. Na v1.3.13, o GitHub Skill Sync é suportado.',
+      'Configura o espelhamento externo de Skills. A sincronização de Skills com GitHub é suportada desde a v1.3.13. Padrão: não definido (desativado).',
       '',
     ],
   ]}
 />
 
-veja: [Estrutura do Objeto Skill Sync](/docs/configuration/librechat_yaml/object_structure/skill_sync)
+Consulte [Estrutura do objeto de sincronização de Skills](/docs/configuration/librechat_yaml/object_structure/skill_sync).
+
+## marketplace
+
+Habilita e configura o Marketplace v2 para publicar, revisar e instalar Prompts, Skills, servidores MCP e Agents. Desativado por padrão (`enabled: false`).
+
+<OptionTable
+  options={[
+    [
+      'marketplace',
+      'Object',
+      'Habilita e configura o Marketplace v2 para Prompts, Skills, servidores MCP e Agents. Padrão: não definido (enabled: false).',
+      '',
+    ],
+  ]}
+/>
+
+`marketplace` é uma seção de configuração base do tenant: perfis de role, grupo e usuário não podem sobrescrevê-la nem removê-la. `marketplace.enabled` só pode ser definido em `librechat.yaml`, e chaves desconhecidas falham na validação durante a inicialização. Consulte [Marketplace Object Structure](/docs/configuration/librechat_yaml/object_structure/marketplace).
+
+## integrations
+
+Permite que os usuários façam login em provedores externos compatíveis com suas próprias contas nas Configurações. Desativado quando omitido, e lido somente a partir do `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'integrations',
+      'Object',
+      'Configura o login do GitHub por usuário por meio de um GitHub OAuth App ou GitHub App. Padrão: não definido (desativado).',
+      '',
+    ],
+  ]}
+/>
+
+As chaves desconhecidas falham na validação durante a inicialização. Atualmente, apenas `github` é atendido; `linear`, `gitlab` e `bitbucket` são aceitos pelo schema, mas ainda não têm nenhum efeito. Consulte [Estrutura do Objeto Integrations](/docs/configuration/librechat_yaml/object_structure/integrations) e [Configuração da Integração com GitHub](/docs/configuration/github_integration).
+
+## filters
+
+Configura proteção de conteúdo com reconhecimento de origem em mensagens, prompts, instruções de Agents, arquivos, Skills, memórias, ferramentas e metadados de Actions. Desativada quando omitida e lida somente a partir do `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'filters',
+      'Object',
+      'Proteção de conteúdo com reconhecimento de origem para mensagens, prompts, agentes, iniciadores, títulos, feedback, skills, memórias, arquivos, ferramentas, parâmetros e metadados de Action. Padrão: não definido (desativado).',
+      '',
+    ],
+  ]}
+/>
+
+`filters` é uma política exclusiva da configuração base. Overrides de função, grupo, usuário e banco de dados não podem adicioná-la, substituí-la ou removê-la. Em uma implantação com múltiplas réplicas, coordene a implantação ou a reinicialização para que todas as réplicas carreguem a mesma política. Consulte [Estrutura do Objeto de Filtro de Conteúdo](/docs/configuration/librechat_yaml/object_structure/message_filter#source-aware-filters).
 
 ## messageFilter
+
+Configura o filtro legado de PII (informações de identificação pessoal) apenas para mensagens. Desativado quando omitido; mantenha-o enquanto migra para `filters.messages`.
 
 <OptionTable
   options={[
     [
       'messageFilter',
       'Object',
-      'Configura filtros de mensagem no lado do servidor. Na v1.3.13, `messageFilter.pii` pode rejeitar textos enviados com formato de credenciais antes das chamadas de modelo e persistência.',
+      'Política legada de bloqueio de PII apenas em mensagens. Quando configurada junto com filters.messages, ambas as políticas são aplicadas. Padrão: não definida (desativada).',
       '',
     ],
   ]}
 />
 
-veja: [Estrutura do Objeto de Filtro de Mensagens](/docs/configuration/librechat_yaml/object_structure/message_filter)
+Veja [messageFilter legado](/docs/configuration/librechat_yaml/object_structure/message_filter#legacy-messagefilter).
+
+## outputProtection
+
+Filtro experimental que inspeciona a prosa do modelo ou a saída da calculadora em um tipo específico de chat interativo. Desativado quando omitido e lido somente a partir do `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'outputProtection',
+      'Object',
+      'Filtro de saída experimental. Verifica um tipo específico de conversa e recusa toda conversa que não consegue verificar. Padrão: não definido (desativado).',
+      '',
+    ],
+  ]}
+/>
+
+Enquanto estiver habilitado, o LibreChat recusa todo chat que não consegue verificar. Consulte [Proteção de Saída](/docs/configuration/librechat_yaml/object_structure/message_filter#output-protection).
+
+## fileListLimit
+
+Limita o número de linhas retornadas por requisições de listagem de arquivos paginadas e explicitamente limitadas. O padrão é `100`.
+
+<OptionTable
+  options={[
+    [
+      'fileListLimit',
+      'Integer',
+      'Número máximo de linhas retornadas por GET /files (quando paginado ou explicitamente limitado) e GET /files/trash. Inteiro positivo. Padrão: 100.',
+      'fileListLimit: 100',
+    ],
+  ]}
+/>
+
+- Requisições `GET /files` sem paginação e sem o parâmetro de consulta `limit` continuam sem limite. Requisições `GET /files` paginadas e `GET /files/trash` limitam o valor de `limit` e usam `fileListLimit` como padrão quando ele é omitido.
+- A lista de arquivos recentes do compositor ([`interface.composerRecentFiles`](/docs/configuration/librechat_yaml/object_structure/interface)) é limitada a `100` para nunca solicitar mais linhas do que uma implantação padrão retorna.
+
+## fileSearchMaxLength
+
+Limita o tamanho das consultas de busca aceitas pelos endpoints da biblioteca de arquivos e da lixeira. O valor padrão é `500` caracteres.
+
+<OptionTable
+  options={[
+    [
+      'fileSearchMaxLength',
+      'Integer',
+      'Maior consulta de pesquisa, em caracteres, aceita por GET /files e GET /files/trash. Número inteiro positivo. Padrão: 500.',
+      'fileSearchMaxLength: 500',
+    ],
+  ]}
+/>
+
+Consultas de pesquisa mais longas são rejeitadas com HTTP `400`.
+
+## fileTrashRetentionDays
+
+Define quantos dias um arquivo excluído permanece restaurável na Lixeira antes de expirar. O padrão é `30` dias.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashRetentionDays',
+      'Integer',
+      'Dias em que um arquivo excluído permanece restaurável (1 a 3650). Um prazo anterior de retenção de staging ou de arquivos tem precedência. Padrão: 30.',
+      'fileTrashRetentionDays: 30',
+    ],
+  ]}
+/>
+
+- Os arquivos são movidos para a Lixeira quando excluídos na biblioteca de arquivos, quando um agente é excluído e nenhum outro item utiliza os arquivos enviados para ele, ou (em versões posteriores à v0.9.0) quando são [removidos de um agente](/docs/user_guides/agents#remove-a-file-from-an-agent) e nenhum outro item os utiliza.
+- No prazo, o arquivo desaparece da Lixeira e não pode mais ser restaurado. Arquivos cuja exclusão permanente ainda está em andamento ou falhou permanecem listados na Lixeira após o prazo até que a remoção seja concluída.
+
+  Uma exclusão que falhou e não foi alterada mantém seu prazo e continua restaurável.
+
+  Para outras exclusões que falharam, **Restaurar** permanece desabilitado na v0.9.0. Nas versões posteriores à v0.9.0, ele é oferecido quando o arquivo foi usado novamente em um servidor mais antigo (conforme descrito em [`fileTrashPurgeIntervalHours`](#filetrashpurgeintervalhours)) e sua cópia armazenada está completa, ou quando o armazenamento não responde a tempo; **Restaurar** então verifica novamente. Consulte [Biblioteca de Arquivos](/docs/features/my_files).
+- Enquanto um arquivo estiver na Lixeira, o LibreChat bloqueia o acesso por meio de suas próprias rotas e ferramentas. URLs de armazenamento emitidas anteriormente mantêm a vida útil definida pelo provedor, e vector stores externos mantêm a associação existente e podem continuar retornando o conteúdo do arquivo.
+- Nas versões posteriores à v0.9.0, ao restaurar um upload de chat que possui data de término, ele é mantido por pelo menos mais um dia; depois disso, passa a valer a data de término mais recente entre os chats que ainda o utilizam (um chat permanente mantém o upload, e um upload em preparação não utilizado mantém a data de expiração original do upload).
+- Nas versões posteriores à v0.9.0, esta configuração (limitada a 30 dias) também define por quanto tempo os arquivos do File Search e do Code Interpreter que foram recusados anteriormente e que estão vencidos aguardam antes que a [limpeza agendada](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup) os exclua.
+
+## fileTrashPurgeIntervalHours
+
+Define com que frequência a varredura de limpeza em segundo plano remove arquivos expirados da lixeira dos provedores de armazenamento. O padrão é `24` horas e entra em vigor na inicialização.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeIntervalHours',
+      'Integer',
+      'Horas inteiras entre as varreduras que removem arquivos excluídos expirados dos provedores de armazenamento (de 1 a 24). Somente na inicialização. Padrão: 24.',
+      'fileTrashPurgeIntervalHours: 24',
+    ],
+  ]}
+/>
+
+O próximo ciclo de limpeza normalmente remove as cópias armazenadas em até um intervalo de limpeza (24 horas por padrão) após o prazo do arquivo. Remoções que falharam são tentadas novamente em execuções posteriores.
+
+Nas versões posteriores à v0.9.0, a varredura inclui, por padrão, os arquivos que possuem uma cópia no Code Interpreter. Os arquivos permanecem na Lixeira se a limpeza de suas cópias estiver desativada ou se os [requisitos do File Search](/docs/configuration/librechat_yaml/object_structure/file_config#file-search-requirements) não forem atendidos.
+
+Nas versões posteriores à v0.9.0, um arquivo na Lixeira permanece lá. A limpeza agendada só o devolve à biblioteca quando ele foi claramente usado novamente em um servidor mais antigo: uma mensagem salva após a movimentação para a Lixeira contém o arquivo, ou seus usos registrados aumentaram. A cópia armazenada também precisa estar completa.
+
+Quando o uso não está claro, porque alguém continuou uma conversa em um chat que tem o arquivo em um servidor mais antigo, o arquivo permanece na Lixeira por mais um período de `fileTrashRetentionDays`, contado a partir da mensagem mais recente desse tipo. Uma data de expiração anterior do arquivo continua valendo. Até lá, ele pode ser restaurado manualmente.
+
+Usar o chat em um servidor mais novo (continuando, editando, regenerando, copiando ou compartilhando) não restaura o arquivo, e o mesmo vale para um agente, um projeto, um agendamento ou um link compartilhado que tenha apenas esse arquivo anexado. **Excluir permanentemente** ainda remove o arquivo.
+
+Pare todos os servidores v0.8.9 e v0.9.0 antes de iniciar uma versão mais recente, inclusive durante atualizações graduais (rolling updates); veja [Releases após v0.9.0](/docs/configuration/upgrade#releases-after-v090).
+
+## fileTrashPurgeLeaseHours
+
+Define por quanto tempo uma reivindicação de purga abandonada sobre um arquivo na lixeira aguarda antes que outra varredura a recupere e tente novamente. O padrão é `24` horas.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashPurgeLeaseHours',
+      'Integer',
+      'Horas inteiras antes de uma reivindicação de purga abandonada em um arquivo na lixeira ser recuperada e tentada novamente (1 a 24). Padrão: 24.',
+      'fileTrashPurgeLeaseHours: 24',
+    ],
+  ]}
+/>
+
+As exclusões de arquivos interrompidas podem ser retomadas sob estas regras:
+
+- **Exclusões interrompidas após a atualização:** Cerca de 15 minutos depois que uma exclusão interrompida deixa de informar o progresso (por exemplo, após uma falha do servidor), o Trash muda a linha de **Sendo excluído** para o aviso de falha que permite nova tentativa, e outra tentativa de exclusão pode assumir o processo e concluir a remoção do arquivo.
+
+  **Restaurar** permanece indisponível, com a mesma exceção para exclusões com falha descrita em [`fileTrashRetentionDays`](#filetrashretentiondays).
+- **Exclusões já travadas antes da atualização:** Um arquivo deixado no meio de uma exclusão por uma versão anterior torna-se elegível para ser assumido 24 horas após a primeira nova tentativa de exclusão que o observe. Qualquer caminho de exclusão conta para iniciar ou concluir essa espera, incluindo o **Excluir permanentemente** do usuário, a varredura agendada de purga da Lixeira, a varredura de arquivos expirados, a exclusão de conta e a exclusão direta de arquivos.
+
+  Até lá, a Lixeira recorre a `fileTrashPurgeLeaseHours` (exibindo **Being deleted** enquanto uma reivindicação de exclusão permanece dentro da janela de concessão, e o aviso de falha após ultrapassá-la ou quando marcada como reprocessável).
+- **Após a remoção das cópias armazenadas:** Se o servidor parar depois de remover as cópias armazenadas, mas antes de excluir o registro do Lixo no banco de dados, `fileTrashPurgeLeaseHours` ainda determina quando uma varredura posterior ou uma nova tentativa pode remover o registro restante.
+- **Saídas antigas do Code Interpreter:** Saídas antigas do Code Interpreter sem um registro de data e hora de provisionamento do upload permanecem bloqueadas para assumir o controle e não podem ser retomadas automaticamente.
+
+## fileTrashWriteConcurrency
+
+Limita as gravações simultâneas no banco de dados durante uma única solicitação de lixeira ou restauração. O padrão é `4`.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashWriteConcurrency',
+      'Integer',
+      'Número máximo de gravações simultâneas no banco de dados para uma solicitação de lixeira ou restauração (1 a 1000). Padrão: 4.',
+      'fileTrashWriteConcurrency: 4',
+    ],
+  ]}
+/>
+
+## fileTrashBatchSize
+
+Limita quantos arquivos uma única solicitação de lixeira ou restauração pode incluir de uma só vez. O padrão é `100`.
+
+<OptionTable
+  options={[
+    [
+      'fileTrashBatchSize',
+      'Integer',
+      'Número máximo de arquivos que uma solicitação de envio para a lixeira ou de restauração pode incluir (1 a 1000). Padrão: 100.',
+      'fileTrashBatchSize: 100',
+    ],
+  ]}
+/>
+
+```yaml filename="librechat.yaml"
+fileTrashRetentionDays: 30
+fileTrashPurgeIntervalHours: 24
+fileTrashPurgeLeaseHours: 24
+fileTrashWriteConcurrency: 4
+fileTrashBatchSize: 100
+```
 
 ## fileStrategy
 
-- **Opções**: "local" | "firebase" | "s3" | "azure_blob" | "cloudfront"
+Define um backend de armazenamento padrão para todos os arquivos enviados e gerados. O valor padrão é `"local"` quando omitido.
 
 <OptionTable
   options={[
     [
       'fileStrategy',
       'String',
-      'Determina onde salvar arquivos enviados/gerados pelo usuário. O padrão é `"local"` se omitido.',
+      'Backend de armazenamento para arquivos enviados e gerados. Opções: local, firebase, s3, azure_blob, cloudfront. Padrão: local.',
       'fileStrategy: "firebase"',
     ],
   ]}
 />
 
-- **Notas**:
-  - `"cloudfront"` armazena arquivos no S3 e retorna URLs do CloudFront para entrega estável de mídia, cookies assinados e downloads assinados.
-  - `"firebase"` serve arquivos através do Firebase Storage e locais de borda (edge locations) do Firebase Hosting.
-  - O S3 serve arquivos via **presigned URLs** (tokens assinados temporários) que expiram. Uma vez expirados, qualquer imagem ou avatar que referencie essa URL aparecerá como quebrado na interface. Isso torna o S3 inadequado como estratégia principal para ativos visuais. Veja a [discussão relacionada](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903) para mais detalhes.
-  - Para obter o melhor desempenho de imagens e avatares, use `"cloudfront"` ou `"firebase"`, ou configure `fileStrategies` para rotear `avatar` e `image` para uma estratégia baseada em CDN.
-  - Consulte a [documentação de File Storage & CDN](/docs/configuration/cdn) para detalhes de configuração
+- `"cloudfront"` armazena arquivos no S3 e retorna URLs do CloudFront para entrega estável de mídia, cookies assinados e downloads assinados.
+- `"firebase"` serve arquivos pelo Firebase Storage e pelos pontos de borda do Firebase Hosting. Suas regras de storage deixam os arquivos do LibreChat abertos para todos, então leia [o que as regras liberam](/docs/configuration/cdn/firebase#update-storage-rules) antes de escolhê-lo.
+- `"s3"` serve arquivos por meio de URLs pré-assinadas temporárias que expiram, deixando imagens e avatares quebrados na interface. Evite o S3 como estratégia principal para recursos visuais; veja a [discussão relacionada](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903).
+- Para imagens e avatares, use `"cloudfront"` ou `"firebase"`, ou direcione-os com [`fileStrategies`](#filestrategies). Consulte [File Storage & CDN](/docs/configuration/cdn) para a configuração do provedor.
 
 ## fileStrategies
 
-Permite controle granular sobre estratégias de armazenamento de arquivos para diferentes tipos de arquivo.
-
-- **Estratégias Disponíveis**: "local" | "firebase" | "s3" | "azure_blob" | "cloudfront"
+Atribui backends de armazenamento separados por tipo de arquivo, substituindo a configuração única `fileStrategy`. Opcional; os tipos omitidos herdam de `default`, depois de `fileStrategy` e, por fim, de `"local"`.
 
 <OptionTable
   options={[
     [
       'fileStrategies',
       'Object',
-      'Configura diferentes estratégias de armazenamento para diferentes tipos de arquivo. Mais flexível que a opção única fileStrategy.',
+      'Mapa de estratégia de armazenamento por tipo. Opções para cada subchave: local, firebase, s3, azure_blob, cloudfront. Padrão: não definido.',
       '',
     ],
   ]}
@@ -104,32 +822,39 @@ Permite controle granular sobre estratégias de armazenamento de arquivos para d
     [
       'default',
       'String',
-      'Estratégia de armazenamento de fallback quando um tipo específico não está definido. O padrão é "local".',
+      'Estratégia de armazenamento de fallback quando um tipo de arquivo específico não está definido. Padrão: fileStrategy ou local.',
       '',
     ],
     [
       'avatar',
       'String',
-      'Estratégia de armazenamento para imagens de avatar de usuários e agentes. É recomendado usar uma estratégia com suporte de CDN (`"cloudfront"` ou `"firebase"`) para obter o melhor desempenho.',
+      'Estratégia de armazenamento para imagens de avatar de usuários e agentes. Prefira uma estratégia com CDN (cloudfront ou firebase). Padrão: não definido.',
       '',
     ],
     [
       'image',
       'String',
-      'Estratégia de armazenamento para imagens enviadas em chats. Recomendado usar uma estratégia com suporte a CDN (`"cloudfront"` ou `"firebase"`) para melhor desempenho.',
+      'Estratégia de armazenamento para imagens de chat. Prefira uma estratégia com CDN (cloudfront ou firebase). Padrão: não definido.',
       '',
     ],
-    ['document', 'String', 'Estratégia de armazenamento para uploads de documentos (PDFs, arquivos de texto, etc.).', ''],
-    ['skills', 'String', 'Estratégia de armazenamento para arquivos agrupados com Skills.', ''],
+    [
+      'document',
+      'String',
+      'Estratégia de armazenamento para uploads de documentos, como PDFs e arquivos de texto. Padrão: não definido.',
+      '',
+    ],
+    [
+      'skills',
+      'String',
+      'Estratégia de armazenamento para arquivos incluídos com Skills. Recorre a imagem ou documento antes do padrão. Padrão: não definido.',
+      '',
+    ],
   ]}
 />
 
-- **Notas**:
-  - Esta configuração tem precedência sobre a opção única `fileStrategy`
-  - Se um tipo de arquivo específico não estiver configurado, ele recorre a `default`, depois a `fileStrategy` e, finalmente, a `"local"`.
-  - Imagens e avatares precisam de URLs persistentes e estáveis para serem renderizados corretamente em toda a UI. URLs pré-assinadas do S3 expiram (limite da AWS: 7 dias para usuários IAM, horas para credenciais baseadas em STS/funções), causando imagens quebradas no seletor de modelos e na UI de chat. Veja a [discussão relacionada](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903) para o contexto completo. Use `"cloudfront"` ou `"firebase"` para `avatar` e `image` para evitar isso.
-  - O S3 e o Azure Blob Storage são adequados para armazenamento de `document`, onde URLs de download pré-assinadas de curta duração são apropriadas.
-  - Consulte a [documentação de File Storage & CDN](/docs/configuration/cdn) para detalhes de configuração de cada provedor de armazenamento.
+- Tem precedência sobre `fileStrategy`. A ordem de fallback é o tipo específico, depois `default`, depois `fileStrategy` e, por fim, `"local"`.
+- URLs pré-assinadas do S3 expiram (a AWS limita usuários IAM a 7 dias e credenciais temporárias STS/de função a algumas horas), causando imagens e avatares quebrados. Use `"cloudfront"` ou `"firebase"` para `avatar` e `image`; veja a [discussão relacionada](https://github.com/LibreChat-AI/LibreChat/discussions/10280#discussioncomment-14803903).
+- `"s3"` e `"azure_blob"` são adequados para armazenamento de `document`, onde URLs de download pré-assinadas de curta duração são apropriadas. Consulte [Armazenamento de Arquivos e CDN](/docs/configuration/cdn).
 
 **Exemplos:**
 
@@ -156,10 +881,19 @@ fileStrategies:
 
 ## cloudfront
 
+Configura a entrega do Amazon CloudFront para arquivos armazenados no S3. Obrigatório quando `fileStrategy` ou qualquer entrada de `fileStrategies` usa `"cloudfront"`, e é lido somente do `librechat.yaml`.
+
 **Chave:**
 
 <OptionTable
-  options={[['cloudfront', 'Object', 'Configura a entrega via CloudFront para arquivos armazenados no S3.', '']]}
+  options={[
+    [
+      'cloudfront',
+      'Object',
+      'Configura a entrega via CloudFront para arquivos armazenados no S3. Padrão: não definido.',
+      '',
+    ],
+  ]}
 />
 
 **Subchaves:**
@@ -169,13 +903,13 @@ fileStrategies:
     [
       'domain',
       'String',
-      'Domínio da distribuição CloudFront ou CNAME. Obrigatório quando qualquer estratégia de arquivo utiliza `"cloudfront"`.',
+      'Domínio da distribuição CloudFront ou domínio personalizado (CNAME). Obrigatório quando qualquer estratégia de arquivo usar cloudfront.',
       'domain: "https://cdn.example.com"',
     ],
     [
       'distributionId',
       'String',
-      'ID da distribuição CloudFront. Obrigatório quando `invalidateOnDelete` for true.',
+      'ID da distribuição do CloudFront. Obrigatório quando invalidateOnDelete for true. Padrão: não definido.',
       'distributionId: "E1234ABCD"',
     ],
     [
@@ -187,31 +921,31 @@ fileStrategies:
     [
       'imageSigning',
       'String',
-      'Controla o acesso a imagens/avatares inline. Opções: `"none"` ou `"cookies"`. `"url"` é reservado e não implementado para imagens.',
+      'Controla o acesso a imagens inline e avatares. Opções: none ou cookies (url está reservado e não implementado). Padrão: none.',
       'imageSigning: "cookies"',
     ],
     [
       'cookieDomain',
       'String',
-      'Domínio de cookie pai compartilhado necessário para cookies assinados. Deve começar com um ponto.',
+      'Domínio de cookie pai compartilhado obrigatório quando imageSigning é cookies. Deve começar com um ponto. Padrão: não definido.',
       'cookieDomain: ".example.com"',
     ],
     [
       'cookieExpiry',
       'Number',
-      'Tempo de vida do cookie assinado em segundos. Padrão: 1800, máximo: 604800.',
+      'Tempo de vida do cookie assinado em segundos (número positivo, máximo 604800). Padrão: 1800.',
       'cookieExpiry: 1800',
     ],
     [
       'urlExpiry',
       'Number',
-      'Tempo de vida da URL de download assinada do CloudFront em segundos. Padrão: 3600.',
+      'Tempo de vida, em segundos, da URL de download assinada do CloudFront (número positivo). Padrão: 3600.',
       'urlExpiry: 3600',
     ],
     [
       'storageRegion',
       'String',
-      'Rótulo de região opcional usado em chaves de objeto geradas quando caminhos de região estão habilitados.',
+      'Rótulo de região opcional usado nas chaves de objeto geradas quando includeRegionInPath é true. Padrão: não definido.',
       'storageRegion: "us-east-2"',
     ],
     [
@@ -223,95 +957,102 @@ fileStrategies:
     [
       'requireSignedAccess',
       'Boolean',
-      'Recusa a inicialização quando o acesso por cookie assinado do CloudFront não pode ser inicializado. Padrão: false.',
+      'Recusa a inicialização quando o acesso do CloudFront com cookies assinados não pode ser inicializado. Requer que imageSigning esteja definido como cookies. Padrão: false.',
       'requireSignedAccess: true',
     ],
   ]}
 />
 
-veja: [Estrutura de Objeto do CloudFront](/docs/configuration/librechat_yaml/object_structure/cloudfront) e [CloudFront com S3](/docs/configuration/cdn/cloudfront)
+Consulte [Estrutura de Objeto do CloudFront](/docs/configuration/librechat_yaml/object_structure/cloudfront) e [CloudFront com S3](/docs/configuration/cdn/cloudfront) para as regras de validação e as variáveis de ambiente obrigatórias.
 
 ## filteredTools
+
+Remove ferramentas integradas específicas da lista de ferramentas de inicialização disponível para Agents. Opcional; lido somente do `librechat.yaml`.
 
 <OptionTable
   options={[
     [
       'filteredTools',
       'Array of Strings',
-      'Filtra ferramentas específicas dos endpoints de Plugins e OpenAI Assistants.',
-      'filteredTools: ["scholarai", "calculator"]',
+      'Nomes de pluginKey de ferramentas integradas excluídos das ferramentas carregadas na inicialização para Agents. Padrão: não definido (todas carregadas).',
+      'filteredTools: ["wolfram", "calculator"]',
     ],
   ]}
 />
 
-- **Notas**:
-  - Se `includedTools` e `filteredTools` forem ambos especificados, apenas `includedTools` será reconhecido.
-  - Afeta ambos os endpoints `gptPlugins` e `assistants`
-  - Você pode encontrar os nomes das ferramentas para filtrar em [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json)
-    - Use o valor de `pluginKey`
-  - Além disso, qualquer um listado no diretório ".well-known" `api/app/clients/tools/.well-known`
-    - Use o valor de `name_for_model`
+- Se `includedTools` também estiver definido e não estiver vazio, `includedTools` prevalece e `filteredTools` é ignorado.
+- Aplica-se às ferramentas integradas carregadas na inicialização para os Agentes e à ferramenta Perguntar ao Usuário (`ask_user_question`). As ferramentas MCP são configuradas separadamente.
+- Encontre os valores de `pluginKey` das ferramentas em [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json).
 
 ## includedTools
+
+Restringe as ferramentas integradas de inicialização para Agents a uma lista de permissões explícita. Opcional; lido apenas de `librechat.yaml`.
 
 <OptionTable
   options={[
     [
       'includedTools',
       'Array of Strings',
-      'Inclui ferramentas específicas dos endpoints de Plugins e OpenAI Assistants.',
+      'Lista de permissões dos nomes de pluginKey de ferramentas integradas carregadas na inicialização para Agentes. Substitui filteredTools quando não estiver vazia. Padrão: não definido.',
       'includedTools: ["calculator"]',
     ],
   ]}
 />
 
-- **Notas**:
-  - Se `includedTools` e `filteredTools` forem ambos especificados, apenas `includedTools` será reconhecido.
-  - Afeta ambos os endpoints `gptPlugins` e `assistants`
-  - Você pode encontrar os nomes das ferramentas para filtrar em [`api/app/clients/tools/manifest.json`](https://github.com/LibreChat-AI/LibreChat/blob/main/api/app/clients/tools/manifest.json)
-    - Use o valor de `pluginKey`
-  - Além disso, qualquer um listado no diretório ".well-known" `api/app/clients/tools/.well-known`
-    - Use o valor de `name_for_model`
+Usa o mesmo escopo de inicialização (`ask_user_question` incluído, ferramentas MCP excluídas) e os mesmos nomes de `pluginKey` que [`filteredTools`](#filteredtools).
 
 ## secureImageLinks
+
+Requer autenticação e autorização antes de servir links de imagens hospedadas localmente. Habilitado por padrão (`true`) quando omitido.
 
 <OptionTable
   options={[
     [
       'secureImageLinks',
       'Boolean',
-      'Define se o acesso a links de imagem hospedados localmente pelo aplicativo deve ou não ser protegido. Padrão: false.',
+      'Requer autorização para links de imagem hospedados localmente pelo aplicativo. Padrão: true.',
       'secureImageLinks: true',
     ],
   ]}
 />
 
+- As imagens de conversas privadas exigem uma sessão ativa e acesso de proprietário.
+- Os avatares de usuário armazenados exigem um visualizador autenticado no mesmo tenant.
+- Os avatares dos agentes seguem a ACL de `VIEW` do Agente (incluindo a visibilidade pública) ou a capacidade de gerenciamento do Agente dentro do mesmo tenant.
+- Requisições em `/images/` que não correspondem a `/images/<userId>/<filename>` (como arquivos de `iconURL` de endpoints personalizados em `/images/custom/...`) retornam `401` ou `403`. Hospede os ícones personalizados em uma URL externa ou em `/assets/`.
+- Falhas na autorização e na busca de configuração resultam em bloqueio por padrão (fail closed). As substituições de função e de usuário são resolvidas a partir da configuração efetiva do proprietário da imagem.
+- Defina `secureImageLinks: false` apenas para expor intencionalmente URLs de imagens locais sem autenticação. Imagens privadas do Azure Blob ainda exigem autorização, e imagens na lixeira continuam retornando `404`.
+
 ## imageOutputType
 
-- **Nota**: Diferencia maiúsculas de minúsculas. O endpoint Google suporta apenas os tipos de saída "jpeg" e "png".
-- **Opções**: "png" | "webp" | "jpeg"
+Define o formato de armazenamento das imagens para as respostas de imagens processadas e geradas. O padrão é `"png"` quando omitido.
 
 <OptionTable
   options={[
     [
       'imageOutputType',
       'String',
-      'O tipo de saída de imagem para respostas de imagem. O padrão é "png" se omitido.',
+      'Formato de saída de imagem para respostas com imagens (diferencia maiúsculas de minúsculas). Opções: png, webp, jpeg. Padrão: png.',
       'imageOutputType: "webp"',
     ],
   ]}
 />
 
-## ocr
+- Sensível a maiúsculas e minúsculas. O endpoint do Google suporta apenas os tipos de saída `"jpeg"` e `"png"`.
+- As imagens baixadas usam a extensão do formato armazenado (por exemplo, `chart.png` armazenado como WebP é salvo como `chart.webp`). O nome de exibição do chat permanece inalterado.
+
+## imageEdit
+
+Controla como a ferramenta de imagem de um agente recebe uma área selecionada de uma imagem. Disponível desde a v0.9.0; o padrão é `area: "auto"`.
 
 **Chave:**
 
 <OptionTable
   options={[
     [
-      'ocr',
+      'imageEdit',
       'Object',
-      'Configura as definições de Reconhecimento Óptico de Caracteres (OCR) para extrair texto de imagens.',
+      'Controla a edição de imagens baseada em área para agentes. Objeto estrito: area é sua única chave; qualquer outra chave falha na validação. Padrão: não definido.',
       '',
     ],
   ]}
@@ -321,21 +1062,118 @@ veja: [Estrutura de Objeto do CloudFront](/docs/configuration/librechat_yaml/obj
 
 <OptionTable
   options={[
-    ['apiKey', 'String', 'A chave de API para o serviço de OCR.', ''],
-    ['baseURL', 'String', 'A URL base para a API do serviço de OCR.', ''],
     [
-      'strategy',
+      'area',
       'String',
-      'A estratégia de OCR a ser utilizada. As opções são "mistral_ocr", "azure_mistral_ocr", "vertexai_mistral_ocr", "document_parser" ou "custom_ocr".',
-      '',
+      'Como uma área selecionada é enviada para as ferramentas de imagem compatíveis. Opções: auto, marked ou off. Padrão: auto.',
+      'auto',
     ],
-    ['mistralModel', 'String', 'O modelo Mistral a ser usado para processamento de OCR.', ''],
   ]}
 />
 
-veja: [Estrutura do Objeto de Configuração de OCR](/docs/configuration/librechat_yaml/object_structure/ocr)
+- `auto` (padrão): [`image_edit_oai`](/docs/configuration/tools/openai_image_gen) envia a imagem de origem com uma máscara PNG.
+- `marked`: `image_edit_oai` envia a imagem de origem com uma cópia com tonalidade vermelha e uma nota no prompt, sem máscara. Use isto para servidores de imagem compatíveis com OpenAI que rejeitam ou ignoram máscaras.
+- `off`: oculta a **área de edição** no chat e recusa qualquer mensagem que selecione uma área.
+- Somente agentes com `image_edit_oai` (através de `image_gen_oai`) oferecem suporte à edição de área; [`gemini_image_gen`](/docs/configuration/tools/gemini_image_gen) ainda não. O Azure OpenAI usa o mesmo caminho, mas não foi testado.
+- A seleção de área é recusada quando `area` está `off`, quando dois modelos respondem lado a lado ou durante uma resposta em andamento.
+- Também é recusado quando o agente não possui `image_edit_oai` (por exemplo, excluído por `includedTools` ou `filteredTools`, ou quando a capacidade `tools` está desativada).
+- A recusa também ocorre quando a imagem está indisponível, não é suportada ou excede os limites, ou quando a marcação não cobre nenhum pixel. Consulte [Editar uma área selecionada](/docs/user_guides/files#edit-a-selected-area).
+
+```yaml filename="imageEdit"
+imageEdit:
+  area: auto
+```
+
+## conversationList
+
+Define os limites de validação para o filtro de endpoint na lista de conversas. Sempre ativo com seus valores padrão quando omitido, e lido somente a partir de `librechat.yaml`.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'conversationList',
+      'Object',
+      'Limites de validação para filtros de endpoint na lista de conversas. Solicitações além desses limites são rejeitadas. Padrão: limites integrados.',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    [
+      'maxEndpointFilters',
+      'Integer',
+      'Número máximo de nomes de endpoint que um filtro de requisição pode incluir (1 a 1000). Padrão: 50.',
+      '50',
+    ],
+    [
+      'maxEndpointNameLength',
+      'Integer',
+      'Comprimento máximo de caracteres de um nome de endpoint em uma requisição de filtro (de 1 a 1024). Padrão: 128.',
+      '128',
+    ],
+  ]}
+/>
+
+- Valores fora destes intervalos falham na validação de configuração durante a inicialização. Substituições feitas pelo Painel de Administração não podem alterar `conversationList`.
+- Se o `librechat.yaml` contiver valores inválidos enquanto a validação estiver ignorada (`CONFIG_BYPASS_VALIDATION=true`), o LibreChat registra um aviso e aplica os valores padrão.
+- Consulte [Navegação](/docs/features/navigation) para os filtros da lista de conversas.
+
+```yaml filename="conversationList"
+conversationList:
+  maxEndpointFilters: 50
+  maxEndpointNameLength: 128
+```
+
+## ocr
+
+Configura o Reconhecimento Óptico de Caracteres (OCR) para extrair texto de imagens e documentos. Desativado quando omitido; o analisador de documentos local integrado continua sendo executado automaticamente para documentos baseados em texto.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'ocr',
+      'Object',
+      'Configura as definições de Reconhecimento Óptico de Caracteres (OCR) para extrair texto de imagens e documentos. Padrão: não definido (desativado).',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    ['apiKey', 'String', 'Chave de API para o serviço de OCR. Padrão: ${OCR_API_KEY}.', ''],
+    ['baseURL', 'String', 'URL base da API do serviço de OCR. Padrão: ${OCR_BASEURL}.', ''],
+    [
+      'strategy',
+      'String',
+      'Estratégia de OCR: mistral_ocr, azure_mistral_ocr, vertexai_mistral_ocr, document_parser ou custom_ocr. Padrão: mistral_ocr.',
+      '',
+    ],
+    ['mistralModel', 'String', 'Modelo Mistral usado para processamento de OCR. Padrão: mistral-ocr-latest quando vazio.', ''],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Exceções confiáveis de host:porta privados para verificações SSRF em tempo de conexão do OCR. Destinos públicos continuam disponíveis. Somente YAML. Padrão: não definido.',
+      '',
+    ],
+  ]}
+/>
+
+`allowedAddresses` é lido somente de `librechat.yaml` e isenta endpoints privados confiáveis das verificações de SSRF (server-side request forgery, ou falsificação de requisição do lado do servidor) em tempo de conexão. Consulte [Estrutura do Objeto de Configuração do OCR](/docs/configuration/librechat_yaml/object_structure/ocr) para detalhes sobre a estratégia e sobre `uploadResponseMaxBytes`.
 
 ## webSearch
+
+Configura provedores de pesquisa na web, scrapers de páginas, rerankers de resultados e exceções de endereços privados. Opcional; omita as credenciais para permitir que os usuários insiram as chaves suportadas na interface.
 
 **Chave:**
 
@@ -344,7 +1182,7 @@ veja: [Estrutura do Objeto de Configuração de OCR](/docs/configuration/librech
     [
       'webSearch',
       'Object',
-      'Configura a funcionalidade de pesquisa na web, incluindo provedores de pesquisa, scrapers de conteúdo e rerankers de resultados.',
+      'Configura provedores de pesquisa na web, extratores de conteúdo e reordenadores de resultados. Padrão: não definido.',
       '',
     ],
   ]}
@@ -357,100 +1195,130 @@ veja: [Estrutura do Objeto de Configuração de OCR](/docs/configuration/librech
     [
       'serperApiKey',
       'String',
-      'Nome da variável de ambiente para a chave de API do Serper. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a chave de API do Serper. Se não definida no .env, os usuários são solicitados na interface. Padrão: ${SERPER_API_KEY}.',
       '',
     ],
     [
       'searxngInstanceUrl',
       'String',
-      'Nome da variável de ambiente para a URL da instância do SearXNG. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a URL da instância SearXNG. Não definida no .env, solicita que os usuários a informem na interface. Padrão: ${SEARXNG_INSTANCE_URL}.',
       '',
     ],
     [
       'searxngApiKey',
       'String',
-      'Nome da variável de ambiente para a chave de API do SearXNG. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a chave de API opcional do SearXNG. Não definida no .env, solicita a chave aos usuários na interface. Padrão: ${SEARXNG_API_KEY}.',
       '',
     ],
     [
       'tavilyApiKey',
       'String',
-      'Nome da variável de ambiente para a chave de API do Tavily. Usada tanto para pesquisa quanto para scraper. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a chave de API do Tavily (pesquisa e scraper). Se não estiver definida no .env, os usuários são solicitados a informá-la na interface. Padrão: ${TAVILY_API_KEY}.',
       '',
     ],
     [
       'tavilySearchUrl',
       'String',
-      'Nome da variável de ambiente para uma URL personalizada da API Tavily Search. Opcional; o padrão é a busca hospedada pelo Tavily quando não definida.',
+      'Referência de variável de ambiente para uma URL personalizada da API do Tavily Search. Usa a pesquisa hospedada pelo Tavily quando não definida. Padrão: ${TAVILY_SEARCH_URL}.',
       '',
     ],
     [
       'tavilyExtractUrl',
       'String',
-      'Nome da variável de ambiente para uma URL personalizada da API Tavily Extract. Opcional; o padrão é o extract hospedado pela Tavily quando não definido.',
+      'Referência de variável de ambiente para uma URL personalizada da API Tavily Extract. Usa a extração hospedada pela Tavily por padrão quando não definida. Padrão: ${TAVILY_EXTRACT_URL}.',
       '',
     ],
     [
       'firecrawlApiKey',
       'String',
-      'Nome da variável de ambiente para a chave de API do Firecrawl. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a chave de API do Firecrawl. Não definida no .env, solicita que os usuários a informem na interface. Padrão: ${FIRECRAWL_API_KEY}.',
       '',
     ],
     [
       'firecrawlApiUrl',
       'String',
-      'Nome da variável de ambiente para a URL da API do Firecrawl. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a URL da API do Firecrawl. Não definida no .env, solicita aos usuários na interface. Padrão: ${FIRECRAWL_API_URL}.',
       '',
     ],
     [
       'jinaApiKey',
       'String',
-      'Nome da variável de ambiente para a chave de API da Jina. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a chave de API do Jina. Não definida no .env solicita que os usuários a informem na interface. Padrão: ${JINA_API_KEY}.',
       '',
     ],
     [
       'cohereApiKey',
       'String',
-      'Nome da variável de ambiente para a chave de API da Cohere. Se não for definida no .env, os usuários serão solicitados a fornecê-la via interface.',
+      'Referência de variável de ambiente para a chave de API da Cohere. Se não estiver definida no .env, os usuários serão solicitados na interface. Padrão: ${COHERE_API_KEY}.',
       '',
     ],
     [
       'searchProvider',
       'String',
-      'Especifica qual provedor de busca utilizar. Opções: "serper", "searxng", "tavily".',
+      'Provedor de pesquisa a ser usado. Opções: serper, searxng, tavily, keenable. Padrão: não definido (detectado automaticamente).',
       '',
     ],
     [
       'scraperProvider',
       'String',
-      'Especifica qual serviço de scraper utilizar. Opções: "firecrawl", "serper", "tavily".',
+      'Serviço de scraper a ser utilizado. Opções: firecrawl, serper, tavily, keenable. Padrão: não definido (detectado automaticamente).',
       '',
     ],
-    ['firecrawlVersion', 'String', 'Especifica a versão da API do Firecrawl (v0 ou v1).', ''],
+    [
+      'firecrawlVersion',
+      'String',
+      'Segmento de caminho da versão da API do Firecrawl. Padrão: ${FIRECRAWL_VERSION} (v2 em tempo de execução quando não definido).',
+      '',
+    ],
     [
       'rerankerType',
       'String',
-      'Especifica qual serviço de reranker usar. Defina como "none" para pular o reranking. Opções: "jina", "cohere", "none".',
+      'Serviço de reranking a ser usado, ou none para ignorar o reranking. Opções: jina, cohere, none. Padrão: não definido (detectado automaticamente).',
       '',
     ],
     [
       'scraperTimeout',
       'Integer',
-      'Tempo limite em milissegundos para solicitações do scraper. Deve ser um número inteiro não negativo.',
+      'Tempo limite em milissegundos para as requisições do scraper (número inteiro não negativo). Padrão: 7500.',
       '',
     ],
     [
       'safeSearch',
       'Number',
-      'Nível de filtragem de pesquisa segura. 0 = DESATIVADO, 1 = MODERADO (padrão), 2 = ESTRITO.',
+      'Nível de filtragem de pesquisa segura: 0 (OFF), 1 (MODERATE) ou 2 (STRICT). Padrão: 1.',
+      '',
+    ],
+    [
+      'allowedAddresses',
+      'Array of Strings',
+      'Exceções de host:porta privados confiáveis para verificações SSRF no momento da conexão de busca na web, scraping e reranqueamento. Destinos públicos continuam disponíveis. Somente YAML. Padrão: não definido.',
       '',
     ],
   ]}
 />
 
-veja: [Estrutura do Objeto de Pesquisa na Web](/docs/configuration/librechat_yaml/object_structure/web_search)
+`allowedAddresses` é lido somente a partir de `librechat.yaml`. Consulte [Estrutura do Objeto Web Search](/docs/configuration/librechat_yaml/object_structure/web_search) para ver as opções de provedor, os formatos de URL e as regras de propriedade de credenciais.
+
+## conversationImports
+
+Limita as importações de conversas, incluindo tamanhos de ZIP, tipos de anexos permitidos, tempos de vida das pré-visualizações e tarefas em segundo plano simultâneas. Opcional; se omitido, são aplicados os padrões internos, e ele é lido somente a partir de `librechat.yaml`.
+
+<OptionTable
+  options={[
+    [
+      'conversationImports',
+      'Object',
+      'Limita importações de conversas, incluindo tamanhos de ZIP, tipos de anexos, tempo de pré-visualização e tarefas simultâneas. Padrão: limites integrados.',
+      'Optional',
+    ],
+  ]}
+/>
+
+Consulte [Estrutura do Objeto de Importação de Conversas](/docs/configuration/librechat_yaml/object_structure/conversation_imports) para ver cada subchave, padrão e exemplo.
 
 ## fileConfig
+
+Configura os limites de tamanho de upload de arquivos, os tipos MIME permitidos, o processamento de imagens e as regras de envio de prompts. Opcional; campos omitidos usam os padrões integrados.
 
 **Chave:**
 
@@ -459,7 +1327,7 @@ veja: [Estrutura do Objeto de Pesquisa na Web](/docs/configuration/librechat_yam
     [
       'fileConfig',
       'Object',
-      'Configura as definições de manipulação de arquivos para a aplicação, incluindo limites de tamanho e restrições de tipo MIME.',
+      'Configura as definições de manipulação de arquivos, incluindo limites de tamanho, listas de permissão de tipos MIME e processamento de arquivos. Padrão: limites integrados.',
       '',
     ],
   ]}
@@ -472,35 +1340,55 @@ veja: [Estrutura do Objeto de Pesquisa na Web](/docs/configuration/librechat_yam
     [
       'endpoints',
       'Record/Object',
-      'Especifica as configurações de manipulação de arquivos para endpoints individuais, permitindo a personalização por endpoint.',
+      'Limites de arquivo por endpoint, listas de permissão de tipos MIME e substituições de entrega. Padrão: valores padrão de endpoint integrados.',
       '',
     ],
     [
       'serverFileSizeLimit',
       'Number',
-      'O tamanho máximo de arquivo (em MB) que o servidor aceitará. Aplica-se globalmente a todos os endpoint, a menos que seja substituído por configurações específicas de endpoint.',
+      'Tamanho máximo global de upload em MB para todos os endpoints, a menos que seja substituído por endpoint. Padrão: 512.',
       '',
     ],
-    ['avatarSizeLimit', 'Number', 'Tamanho máximo (em MB) para imagens de avatar do usuário.', ''],
+    ['avatarSizeLimit', 'Number', 'Tamanho máximo em MB para uploads de avatar do usuário. Padrão: 2.', ''],
     [
       'clientImageResize',
       'Object',
-      'Configura o redimensionamento de imagens no lado do cliente para otimizar uploads de arquivos e evitar erros de upload devido a tamanhos de imagem grandes.',
+      'Configurações de redução de imagens no navegador para evitar erros de upload de arquivos muito grandes. Padrão: controlado pelo usuário (ativado).',
       '',
     ],
-    ['ocr', 'Object', 'Configurações para processamento de arquivos com Reconhecimento Óptico de Caracteres (OCR).', ''],
-    ['text', 'Object', 'Configurações para análise direta de arquivos de texto.', ''],
-    ['stt', 'Object', 'Configurações para processamento de arquivos de áudio de Speech-to-Text (STT).', ''],
+    ['ocr', 'Object', 'Tipos MIME permitidos para processamento de arquivos com Reconhecimento Óptico de Caracteres (OCR). Padrão: lista integrada.', ''],
+    ['text', 'Object', 'Tipos MIME permitidos e fallback de codificação para análise direta de texto. Padrão: lista integrada.', ''],
+    ['stt', 'Object', 'Tipos MIME de áudio permitidos para o processamento de arquivos de Speech-to-Text (STT). Padrão: lista de áudio integrada.', ''],
+    [
+      'skills',
+      'Object',
+      'Limites para importações de Skill (uploads de .md, .zip e .skill) e concorrência de limpeza. Padrão: 50 MB.',
+      '',
+    ],
     [
       'fileTokenLimit',
       'Number',
-      'Número máximo de tokens de arquivos de texto a serem incluídos nos prompts antes do truncamento.',
+      'Número máximo de tokens por arquivo de texto incluído nos prompts antes do truncamento. Padrão: 100000.',
       'fileTokenLimit: 100000',
     ],
+    ['imageGeneration', 'Object', 'Dimensionamento de saída, preservação do original, marca d\'água e Credenciais de Conteúdo para imagens geradas. Padrão: alta resolução.', ''],
+    [
+      'defaultLLMDeliveryPath',
+      'Object',
+      'Controla como os uploads sem um destino escolhido entram no contexto do modelo (provider, text ou none). Padrão: regras integradas.',
+      '',
+    ],
+    ['legacyFileUploadUX', 'Boolean', 'Restaura o seletor de destino anterior e o comportamento de upload antecipado. Padrão: false.', ''],
+    ['fileContextSizeLimit', 'Number', 'Tamanho total máximo, em MB, dos anexos enviados ao modelo em um único turno do Agent. Padrão: 128.', ''],
+    ['fileContextCharLimit', 'Number', 'Máximo de caracteres de texto extraído agregados em um turno do Agente. Padrão: 1000000.', ''],
   ]}
 />
 
+Consulte [Estrutura do Objeto File Config](/docs/configuration/librechat_yaml/object_structure/file_config) para a referência completa, incluindo `textFallbackWithoutTools`, `codeEnvLivenessSafeWindowMs`, `legacySearchProbeTimeoutMs`, `vectorUploadSettleHours`, `pptxMetafile`, `pdfPageCount`, `remoteDocumentOrigins` e `deletionRetryLimit`.
+
 ## clientImageResize
+
+Configura a redução de imagens no navegador em `fileConfig.clientImageResize` (não é uma chave de nível superior) para evitar erros de upload de arquivos muito grandes. Quando `enabled` é omitido, cada usuário controla essa opção em **Configurações > Chat** (ativada por padrão).
 
 **Chave:**
 
@@ -509,7 +1397,7 @@ veja: [Estrutura do Objeto de Pesquisa na Web](/docs/configuration/librechat_yam
     [
       'clientImageResize',
       'Object',
-      'Configura o redimensionamento de imagens no lado do cliente para otimizar uploads de arquivos e evitar erros de upload devido a tamanhos de imagem grandes.',
+      'Aninhado em fileConfig. Configura a redução de escala de imagens no navegador antes do upload. Padrão: controlado pelo usuário (ativado).',
       '',
     ],
   ]}
@@ -522,71 +1410,52 @@ veja: [Estrutura do Objeto de Pesquisa na Web](/docs/configuration/librechat_yam
     [
       'enabled',
       'Boolean',
-      'Ativa ou desativa a funcionalidade de redimensionamento de imagem no lado do cliente. Padrão: false.',
+      'Força o redimensionamento do navegador como ativado ou desativado para todos os usuários e bloqueia a opção de alternância nas Configurações. Omita para que os usuários escolham nas Configurações (padrão: ativado). Padrão: não definido.',
       'enabled: true',
     ],
     [
       'maxWidth',
       'Number',
-      'Largura máxima em pixels para imagens redimensionadas. Imagens mais largas que isso serão redimensionadas. Padrão: 1920.',
-      'maxWidth: 1024',
+      'Largura máxima em pixels para imagens redimensionadas (mínimo 1). Padrão: 1900.',
+      'maxWidth: 1900',
     ],
     [
       'maxHeight',
       'Number',
-      'Altura máxima em pixels para imagens redimensionadas. Imagens mais altas que isso serão redimensionadas. Padrão: 1080.',
-      'maxHeight: 768',
+      'Altura máxima em pixels para imagens redimensionadas (mínimo 1). Padrão: 1900.',
+      'maxHeight: 1900',
     ],
     [
       'quality',
       'Number',
-      'Qualidade de compressão JPEG (0.1 a 1.0). Valores mais altos significam melhor qualidade, porém arquivos maiores. Padrão: 0.8.',
-      'quality: 0.9',
-    ],
-    [
-      'compressFormat',
-      'String',
-      'Formato de saída para imagens compactadas. Opções: "jpeg", "webp". Padrão: "jpeg".',
-      'compressFormat: "webp"',
+      'Qualidade do codificador do navegador de 0 a 1. Valores mais altos preservam mais detalhes e geram arquivos maiores. Padrão: 0.92.',
+      'quality: 0.92',
     ],
   ]}
 />
 
-**Descrição:**
-
-A configuração `clientImageResize` permite o redimensionamento automático de imagens no lado do cliente antes do upload. Este recurso ajuda a:
-
-- **Evite falhas de upload** devido a arquivos de imagem grandes que excedem os limites do servidor
-- **Reduza o uso de largura de banda** comprimindo imagens antes da transmissão
-- **Melhore o desempenho de upload** com tamanhos de arquivo menores
-- **Mantenha a qualidade da imagem** enquanto otimiza o tamanho do arquivo
-
-Quando ativado, imagens que excedem as dimensões `maxWidth` ou `maxHeight` especificadas são redimensionadas automaticamente no lado do cliente antes de serem enviadas para o servidor. O redimensionamento mantém a proporção original, garantindo que a imagem se ajuste aos limites especificados.
+- O redimensionamento preserva a proporção de aspecto, nunca amplia imagens menores e mantém o original caso a recodificação não resulte em um arquivo menor.
+- Quando `enabled` for omitido, cada usuário alterna **Redimensionar imagens antes do upload** em **Configurações > Chat** (armazenado nesse navegador, ativado por padrão). Definir `enabled: true` ou `false` sobrescreve a configuração de todos os usuários e bloqueia a opção.
+- Suporta JPEG, PNG e WebP em navegadores com as APIs Canvas necessárias. Arquivos PNG e WebP animados são enviados sem alterações, para que a animação seja preservada.
+- O formato de saída é mantido em relação ao original (não existe a opção `compressFormat`), e os navegadores podem ignorar `quality` para formatos sem perda, como PNG.
+- Falhas de redimensionamento recorrem ao arquivo original; os limites normais de upload do servidor continuam sendo aplicados.
 
 **Exemplo:**
 
 ```yaml filename="clientImageResize"
 fileConfig:
   clientImageResize:
-    enabled: true
-    maxWidth: 1920
-    maxHeight: 1080
-    quality: 0.8
-    compressFormat: 'jpeg'
+    # Omit enabled so each user can choose under Settings > Chat.
+    maxWidth: 1900
+    maxHeight: 1900
+    quality: 0.92
 ```
 
-**Notas:**
-
-- Aplica-se apenas a arquivos de imagem (JPEG, PNG, WebP, etc.)
-- O redimensionamento ocorre automaticamente quando as imagens excedem as dimensões especificadas
-- A proporção original é preservada durante o redimensionamento
-- O recurso funciona com todos os endpoints de upload de imagem suportados
-- A configuração de qualidade aplica-se apenas aos formatos JPEG e WebP
-- Definir a qualidade muito baixa (< 0.5) pode resultar em uma degradação perceptível da imagem
-
-veja: [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/librechat_yaml/object_structure/file_config)
+Adicione `enabled: true` ou `enabled: false` para aplicar uma configuração em toda a implantação. Consulte [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/librechat_yaml/object_structure/file_config#clientimageresize).
 
 ## rateLimits
+
+Define limites de taxa de requisições para uploads, importações, fala, execuções da API de Agentes, MCP Apps, gerenciamento de autenticação em dois fatores, alterações de e-mail e logins de um mesmo intervalo IPv6. Todos os limites estão ativos por padrão, exceto `ipv6Range.accountFactor`, e as substituições no Painel de Administração não podem alterá-los. Os valores do YAML substituem as variáveis `.env` correspondentes, enquanto `twoFactorManagement` e `mcpApps` são configurados somente no YAML.
 
 **Chave:**
 
@@ -595,7 +1464,7 @@ veja: [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/lib
     [
       'rateLimits',
       'Object',
-      'Define políticas de limite de taxa para evitar abusos, limitando o número de solicitações.',
+      'Políticas de limitação de taxa para uploads, importações, fala, execuções da API de Agents, MCP Apps, gerenciamento de autenticação em dois fatores e alterações de e-mail. Padrão: limites integrados abaixo.',
       '',
     ],
   ]}
@@ -606,34 +1475,176 @@ veja: [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/lib
 <OptionTable
   options={[
     [
+      'ipv6Range',
+      'Object or false',
+      'Conta solicitações de login e de criação de conta por faixa de IPv6, ao lado do limite de um endereço. false ou 0 desativa essa opção. Padrão: faixas de /56 com 10 vezes o limite de login de um único endereço.',
+      '',
+    ],
+    [
+      'twoFactorManagement',
+      'Object',
+      'Orçamento compartilhado de conta para solicitações autenticadas de gerenciamento de dois fatores. Sempre ativo. Padrão: 7 solicitações a cada 5 minutos.',
+      '7 requests per 5 minutes',
+    ],
+    [
       'fileUploads',
       'Object',
-      'Configura limites de taxa especificamente para operações de upload de arquivos.',
+      'Limites de taxa para operações de upload de arquivos. Padrão: 100 por IP e 50 por usuário a cada 15 minutos.',
       '',
     ],
     [
       'conversationsImport',
       'Object',
-      'Configura limites de taxa especificamente para operações de importação de conversas.',
+      'Limites de taxa para operações de importação de conversas. Padrão: 100 por IP e 50 por usuário a cada 15 minutos.',
       '',
     ],
-    ['stt', 'Object', 'Configura limites de taxa especificamente para solicitações de conversão de fala em texto (stt)', ''],
-    ['tts', 'Object', 'Configura limites de taxa especificamente para solicitações de conversão de texto em fala (tts)', ''],
+    [
+      'agentEvents',
+      'Object',
+      'Limite de admissão principal por chave de API para solicitações de eventos de Agent autenticadas. Padrão: 40 por minuto.',
+      '',
+    ],
+    [
+      'agentRuns',
+      'Object',
+      'Limita as execuções iniciadas pela API de Agentes por usuário, por chave de API e simultaneamente em andamento. Padrão: 40 por minuto, 10 simultâneas.',
+      '',
+    ],
+    [
+      'promptResolve',
+      'Object',
+      'Limite por usuário para a resolução de grupos de prompts. Padrão: 60 por minuto.',
+      '',
+    ],
+    [
+      'stt',
+      'Object',
+      'Limites de taxa para solicitações de speech-to-text (STT). Padrão: 100 por IP e 50 por usuário por minuto.',
+      '',
+    ],
+    [
+      'tts',
+      'Object',
+      'Limites de taxa para solicitações de texto para fala (TTS). Padrão: 100 por IP e 50 por usuário por minuto.',
+      '',
+    ],
+    [
+      'mcpApps',
+      'Object',
+      'Limites por usuário para rotas do navegador do MCP App em uma janela fixa de um minuto. Padrão: 120 recursos, 60 chamadas de ferramenta.',
+      '',
+    ],
+    [
+      'emailChange',
+      'Object',
+      'Limita as solicitações para alterar o endereço de e-mail cadastrado por usuário autenticado. Padrão: 3 por 2 minutos.',
+      '',
+    ],
+    [
+      'emailChangeConfirm',
+      'Object',
+      'Limita as aberturas de links de verificação de troca de e-mail por IP e por conta. Padrão: 20 por IP e 2 por conta a cada 2 minutos.',
+      '',
+    ],
   ]}
 />
+
+**Precedência na inicialização:**
+
+- Valores em `librechat.yaml` substituem as variáveis correspondentes do `.env`. Chaves omitidas mantêm o valor do `.env` ou o padrão integrado.
+- Oito blocos mapeiam para prefixos de variáveis de ambiente: `fileUploads` (`FILE_UPLOAD`), `conversationsImport` (`IMPORT`), `tts` (`TTS`), `stt` (`STT`), `agentEvents` (`AGENT_EVENT`), `promptResolve` (`PROMPT_RESOLVE`), `emailChange` (`EMAIL_CHANGE`) e `emailChangeConfirm` (`EMAIL_CHANGE_CONFIRM`). Cada um adiciona `_IP_MAX`, `_IP_WINDOW`, `_USER_MAX` ou `_USER_WINDOW`.
+- `agentRuns` grava em `AGENT_RUN_USER_MAX`, `AGENT_RUN_USER_WINDOW`, `AGENT_RUN_KEY_MAX`, `AGENT_RUN_KEY_WINDOW`, `AGENT_RUN_CONCURRENT_MAX` e `AGENT_RUN_CONCURRENT_LEASE`.
+- `ipv6Range` grava em `IPV6_RANGE_PREFIX`, `IPV6_RANGE_SIGN_IN_FACTOR` e `IPV6_RANGE_ACCOUNT_FACTOR`.
+- `twoFactorManagement` e `mcpApps` não possuem equivalentes em variáveis de ambiente.
+
+**Subchaves de ipv6Range:**
+
+O login e os limites de conta contam cada endereço de rede. Com IPv6, uma casa ou escritório geralmente possui uma faixa inteira de endereços, por isso, desde a v0.9.0, o LibreChat também pode contar a faixa. Uma faixa recebe um múltiplo do limite de um único endereço.
+
+<OptionTable
+  options={[
+    [
+      'prefix',
+      'Integer',
+      'Comprimento do prefixo de um intervalo, de 48 a 64. Um número menor indica um intervalo maior. Padrão: 56.',
+      '56',
+    ],
+    [
+      'signInFactor',
+      'Number or false',
+      'Quantas vezes o limite de um endereço por intervalo é aplicado para tentativas de login com senha incorreta, códigos de dois fatores e configuração de dois fatores antes do login. 0 ou false desativa, caso contrário, 1 ou mais. Padrão: 10.',
+      '10',
+    ],
+    [
+      'accountFactor',
+      'Number or false',
+      'O mesmo para cada registro, redefinição de senha, verificação de e-mail e confirmação de alteração de e-mail, incluindo os bem-sucedidos. 0 ou false é desativado; caso contrário, 1 ou mais. Padrão: 0.',
+      '0',
+    ],
+  ]}
+/>
+
+- Com os valores padrão, um intervalo compartilha 70 tentativas de login com senha incorreta, 70 códigos de dois fatores errados e 200 etapas de configuração de dois fatores com falha a cada 5 minutos: dez vezes `LOGIN_MAX`, `TWO_FACTOR_TEMP_MAX` e `TWO_FACTOR_SETUP_MAX`. Logins bem-sucedidos não são contabilizados.
+- Quando um intervalo estiver cheio, novas tentativas a partir dele recebem HTTP `429` com `Retry-After` até o fim da janela. Isso não contribui para um banimento. Cada servidor registra um aviso por intervalo e janela, com o intervalo e o nome do limite.
+- Um login só é contabilizado depois que sua senha tiver sido verificada. Se mais pessoas do que o limite fizerem login ao mesmo tempo a partir de um mesmo intervalo de endereços, algumas são solicitadas a tentar novamente. Ser recusado dessa forma não conta como uma tentativa de login malsucedida.
+- Endereços IPv4 não têm intervalo, mesmo quando chegam como `::ffff:0:0/96`, `64:ff9b::/96` ou `64:ff9b:1::/48`. Se a sua rede traduz IPv4 para IPv6 com um prefixo próprio, defina `ipv6Range: false`; caso contrário, todos esses visitantes compartilham um único intervalo.
+- Logins com passkey, OAuth, OpenID e SAML não têm limite de alcance.
+- Atrás de um proxy reverso, defina [`TRUST_PROXY`](/docs/configuration/dotenv#trust-proxy) para que o LibreChat consiga identificar os endereços das pessoas.
+- Uma chave desconhecida ou um valor fora dos limites torna o `librechat.yaml` inválido, e o servidor não inicia.
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range:
+    prefix: 56
+    signInFactor: 10
+    accountFactor: 0
+```
+
+Para desligá-lo:
+
+```yaml filename="rateLimits / ipv6Range"
+rateLimits:
+  ipv6Range: false
+```
+
+**Subchaves twoFactorManagement:**
+
+<OptionTable
+  options={[
+    [
+      'requestsPerFiveMinutes',
+      'Integer',
+      'Número máximo de requisições autenticadas de gerenciamento de 2FA por tenant e conta em uma janela fixa de cinco minutos. Mínimo: 3. Padrão: 7.',
+      '7',
+    ],
+  ]}
+/>
+
+- Sempre ativo, mesmo quando omitido. Conta solicitações **bem-sucedidas e malsucedidas** em ações de ativar, verificar, confirmar, desativar e regenerar códigos de backup.
+- O mínimo `3` permite a sequência de habilitar, verificar e confirmar a configuração; `0` não desabilita o limitador. Todas as operações e sessões de login compartilham o mesmo orçamento.
+- Um orçamento esgotado retorna HTTP `429`, `Retry-After` e o código `TWO_FACTOR_RATE_LIMITED` antes da verificação do fator ou de qualquer modificação.
+- Leia apenas do `librechat.yaml` no nível de implantação; substituições por função, grupo e usuário não se aplicam.
+- Com o Redis habilitado, as réplicas compartilham o orçamento da conta; caso contrário, cada processo usa seu próprio bucket de memória. Use o Redis compartilhado para implantações com múltiplos processos.
+- O limitador separado de login com 2FA por token temporário permanece inalterado. Consulte [Autenticação de dois fatores](/docs/configuration/authentication#two-factor-authentication).
+
+```yaml filename="rateLimits / twoFactorManagement"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+```
 
 **Subchaves de fileUploads:**
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Número máximo de uploads permitidos por endereço IP por janela.', ''],
-    ['ipWindowInMinutes', 'Number', 'Janela de tempo em minutos para o limite de upload baseado em IP.', ''],
-    ['userMax', 'Number', 'Número máximo de uploads permitidos por usuário por janela.', ''],
+    ['ipMax', 'Number', 'Máximo de uploads permitidos por endereço IP por janela de tempo. Padrão: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Tamanho da janela, em minutos, para o limite de upload por IP. Padrão: 15.', '15'],
+    ['userMax', 'Number', 'Máximo de uploads permitidos por usuário em cada janela de tempo. Padrão: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Janela de tempo em minutos para o limite de upload baseado no usuário.',
-      '',
+      'Tamanho da janela, em minutos, para o limite de upload por usuário. Padrão: 15.',
+      '15',
     ],
   ]}
 />
@@ -642,30 +1653,52 @@ veja: [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/lib
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Número máximo de importações permitidas por endereço IP por janela.', ''],
-    ['ipWindowInMinutes', 'Number', 'Janela de tempo em minutos para o limite de importações baseado em IP.', ''],
-    ['userMax', 'Number', 'Número máximo de importações por usuário por janela.', ''],
+    ['ipMax', 'Number', 'Número máximo de importações de conversas permitidas por endereço IP por janela de tempo. Padrão: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Tamanho da janela em minutos para o limite de importação por IP. Padrão: 15.', '15'],
+    ['userMax', 'Number', 'Número máximo de importações de conversas permitidas por usuário em cada janela. Padrão: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Janela de tempo em minutos para o limite de importações baseado no usuário.',
-      '',
+      'Duração da janela, em minutos, para o limite de importação por usuário. Padrão: 15.',
+      '15',
     ],
   ]}
 />
+
+**Subchaves de agentEvents:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Número máximo de admissões de eventos de Agent autenticados por principal de chave de API da Remote Agents Api por janela. Inteiro positivo. Padrão: 40.',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Duração da janela em minutos para admissões de eventos autenticados do Agent. Número positivo. Padrão: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+- Separado dos limites normais de execução de mensagens. O worker durável usa o bucket normal de mensagens do usuário no momento da entrega, evitando uma cobrança dupla na admissão.
+- `AGENT_EVENT_USER_MAX` e `AGENT_EVENT_USER_WINDOW` continuam como valores de fallback quando omitidos; valores explícitos no YAML têm precedência.
 
 **Subchaves tts:**
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Número máximo de solicitações permitidas por endereço IP por janela.', ''],
-    ['ipWindowInMinutes', 'Number', 'Janela de tempo em minutos para o limite de requisições baseado em IP.', ''],
-    ['userMax', 'Number', 'Número máximo de solicitações por usuário por janela.', ''],
+    ['ipMax', 'Number', 'Número máximo de requisições de texto para fala permitidas por endereço IP por janela de tempo. Padrão: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Duração da janela em minutos para o limite de TTS por IP. Padrão: 1.', '1'],
+    ['userMax', 'Number', 'Número máximo de solicitações de texto para fala permitidas por usuário em cada janela. Padrão: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Janela de tempo em minutos para o limite de solicitações baseado no usuário.',
-      '',
+      'Tamanho da janela em minutos para o limite de TTS por usuário. Padrão: 1.',
+      '1',
     ],
   ]}
 />
@@ -674,50 +1707,198 @@ veja: [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/lib
 
 <OptionTable
   options={[
-    ['ipMax', 'Number', 'Número máximo de solicitações permitidas por endereço IP por janela.', ''],
-    ['ipWindowInMinutes', 'Number', 'Janela de tempo em minutos para o limite de requisições baseado em IP.', ''],
-    ['userMax', 'Number', 'Número máximo de solicitações por usuário por janela.', ''],
+    ['ipMax', 'Number', 'Número máximo de solicitações de conversão de fala em texto permitidas por endereço IP por janela de tempo. Padrão: 100.', '100'],
+    ['ipWindowInMinutes', 'Number', 'Tamanho da janela em minutos para o limite de STT por IP. Padrão: 1.', '1'],
+    ['userMax', 'Number', 'Número máximo de solicitações de conversão de fala em texto permitidas por usuário por janela de tempo. Padrão: 50.', '50'],
     [
       'userWindowInMinutes',
       'Number',
-      'Janela de tempo em minutos para o limite de solicitações baseado no usuário.',
-      '',
+      'Comprimento da janela em minutos para o limite de STT por usuário. Padrão: 1.',
+      '1',
     ],
   ]}
 />
 
-    - **Exemplo**:
-    ```yaml filename="rateLimits"
-    rateLimits:
-      fileUploads:
-        ipMax: 100
-        ipWindowInMinutes: 60
-        userMax: 50
-        userWindowInMinutes: 60
-      conversationsImport:
-        ipMax: 100
-        ipWindowInMinutes: 60
-        userMax: 50
-        userWindowInMinutes: 60
-      stt:
-        ipMax: 100
-        ipWindowInMinutes: 1
-        userMax: 50
-        userWindowInMinutes: 1
-      tts:
-        ipMax: 100
-        ipWindowInMinutes: 1
-        userMax: 50
-        userWindowInMinutes: 1
-    ```
+**Subchaves mcpApps:**
+
+<OptionTable
+  options={[
+    [
+      'resourcesPerMinute',
+      'Integer',
+      'Número de solicitações de recursos de MCP App permitidas por usuário por minuto. Inteiro positivo. Padrão: 120.',
+      '120',
+    ],
+    [
+      'toolCallsPerMinute',
+      'Integer',
+      'Chamadas de ferramentas do MCP App permitidas por usuário por minuto. Número inteiro positivo. Padrão: 60.',
+      '60',
+    ],
+  ]}
+/>
+
+**Subchaves emailChange:**
+
+<OptionTable
+  options={[
+    ['userMax', 'Number', 'Número de solicitações de alteração de e-mail permitidas por usuário por janela. Usa EMAIL_CHANGE_USER_MAX como alternativa. Padrão: 3.', '3'],
+    ['userWindowInMinutes', 'Number', 'Comprimento da janela em minutos para o limite por usuário. Usa como alternativa EMAIL_CHANGE_USER_WINDOW. Padrão: 2.', '2'],
+  ]}
+/>
+
+Um limite de `0` ou menor recusa todas as requisições com HTTP `429`; ele não remove o limite. Deixe a chave de fora para usar o padrão. Para desativar as alterações de e-mail, defina `emailChange.enabled: false`.
+
+**Subchaves de emailChangeConfirm:**
+
+<OptionTable
+  options={[
+    ['ipMax', 'Number', 'Aberturas de link de verificação permitidas por endereço IP por janela. Padrão: 20.', '20'],
+    ['ipWindowInMinutes', 'Number', 'Tamanho da janela em minutos para o limite de IP. Padrão: 2.', '2'],
+    [
+      'userMax',
+      'Number',
+      'Aberturas de link de verificação permitidas por IP e conta por janela. Recorre a EMAIL_CHANGE_CONFIRM_USER_MAX e, em seguida, a VERIFY_EMAIL_MAX. Padrão: 2.',
+      '2',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Duração da janela em minutos para o limite por conta. Usa EMAIL_CHANGE_CONFIRM_USER_WINDOW como alternativa e, em seguida, VERIFY_EMAIL_WINDOW. Padrão: 2.',
+      '2',
+    ],
+  ]}
+/>
+
+O endpoint de confirmação não exige autenticação, por isso é limitado tanto pelo IP de origem quanto pela conta nomeada. Assim como em `emailChange`, um `ipMax` ou `userMax` igual a `0` ou menor recusa todos os links de verificação com HTTP `429`, em vez de remover o limite; cada bloco se aplica apenas à sua própria rota. Consulte [Alteração de Endereço de E-mail](/docs/configuration/authentication/email#email-address-change).
+
+**Subchaves de agentRuns:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Número máximo de execuções da API de agentes que um usuário pode iniciar por janela de tempo, em todas as chaves de API. Número inteiro positivo. Usa AGENT_RUN_USER_MAX como alternativa. Padrão: 40.',
+      '40',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Duração da janela em minutos para userMax. Número positivo (frações são aceitas). Usa AGENT_RUN_USER_WINDOW como alternativa. Padrão: 1.',
+      '1',
+    ],
+    [
+      'keyMax',
+      'Integer',
+      'Número máximo de execuções da API de Agents que uma chave de API pode iniciar por janela. Inteiro positivo. Usa AGENT_RUN_KEY_MAX como alternativa. Padrão: 40.',
+      '40',
+    ],
+    [
+      'keyWindowInMinutes',
+      'Number',
+      'Comprimento da janela em minutos para keyMax. Número positivo (frações são aceitas). Recorre a AGENT_RUN_KEY_WINDOW. Padrão: 1.',
+      '1',
+    ],
+    [
+      'concurrentMax',
+      'Integer',
+      'Número máximo de execuções da API de Agentes que um usuário pode ter em andamento ao mesmo tempo entre réplicas. Inteiro positivo. Usa AGENT_RUN_CONCURRENT_MAX como alternativa. Padrão: 10.',
+      '10',
+    ],
+    [
+      'concurrentLeaseInSeconds',
+      'Integer',
+      'Segundos que um slot de concorrência em andamento permanece reservado sem renovação, limitando a retenção por réplicas travadas. Mínimo de 30. Usa AGENT_RUN_CONCURRENT_LEASE como alternativa. Padrão: 300.',
+      '300',
+    ],
+  ]}
+/>
+
+Aplica-se a `/api/agents/v1/chat/completions` e `/api/agents/v1/responses`.
+
+**Subchaves de promptResolve:**
+
+<OptionTable
+  options={[
+    [
+      'userMax',
+      'Integer',
+      'Número máximo de solicitações de resolução de grupos de prompts por usuário em cada janela de tempo. Inteiro positivo. Usa PROMPT_RESOLVE_USER_MAX como alternativa. Padrão: 60.',
+      '60',
+    ],
+    [
+      'userWindowInMinutes',
+      'Number',
+      'Tamanho da janela em minutos para userMax. Número positivo (frações são aceitas). Recorre a PROMPT_RESOLVE_USER_WINDOW. Padrão: 1.',
+      '1',
+    ],
+  ]}
+/>
+
+Aplica-se a `GET /prompts/groups/:groupId/resolve`.
+
+**Exemplo:**
+
+```yaml filename="rateLimits"
+rateLimits:
+  twoFactorManagement:
+    requestsPerFiveMinutes: 7
+  agentEvents:
+    userMax: 40
+    userWindowInMinutes: 1
+  agentRuns:
+    userMax: 40
+    userWindowInMinutes: 1
+    keyMax: 40
+    keyWindowInMinutes: 1
+    concurrentMax: 10
+    concurrentLeaseInSeconds: 300
+  promptResolve:
+    userMax: 60
+    userWindowInMinutes: 1
+  fileUploads:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  conversationsImport:
+    ipMax: 100
+    ipWindowInMinutes: 60
+    userMax: 50
+    userWindowInMinutes: 60
+  stt:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  tts:
+    ipMax: 100
+    ipWindowInMinutes: 1
+    userMax: 50
+    userWindowInMinutes: 1
+  mcpApps:
+    resourcesPerMinute: 120
+    toolCallsPerMinute: 60
+  emailChange:
+    userMax: 3
+    userWindowInMinutes: 2
+  emailChangeConfirm:
+    ipMax: 20
+    ipWindowInMinutes: 2
+    userMax: 2
+    userWindowInMinutes: 2
+```
 
 ## registration
+
+Controla a ordem de exibição do login social, os domínios de registro permitidos, os tempos limite de callback de login, as novas tentativas de descoberta do OpenID, os limites de estado do SAML e as concessões (leases) de inicialização do primeiro administrador. Opcional; chaves omitidas usam os padrões internos.
 
 **Chave:**
 
 <OptionTable
   options={[
-    ['registration', 'Object', 'Configura as definições relacionadas ao registro para a aplicação.', ''],
+    ['registration', 'Object', 'Configurações de registro, login social, descoberta OpenID, estado SAML e bootstrap do primeiro administrador. Padrão: valores padrão integrados abaixo.', ''],
   ]}
 />
 
@@ -725,18 +1906,381 @@ veja: [Estrutura do Objeto de Configuração de Arquivo](/docs/configuration/lib
 
 <OptionTable
   options={[
-    ['socialLogins', '', 'Configurações de login social.', ''],
-    ['allowedDomains', '', 'Especifica os domínios permitidos para registro.', ''],
+    [
+      'socialLogins',
+      'Array of Strings',
+      'Provedores de login social e sua ordem de exibição nas páginas de login. Padrão: google, facebook, openid, github, discord, saml na v0.9.0; versões posteriores à v0.9.0 também incluem apple.',
+      '',
+    ],
+    [
+      'allowedDomains',
+      'Array of Strings',
+      'Domínios de e-mail permitidos para cadastro e login. Padrão: não definido (qualquer domínio é permitido).',
+      '',
+    ],
+    [
+      'oauthStateTtlMs',
+      'Integer',
+      'Milissegundos que um login social iniciado pode levar até chegar ao seu callback (60000 a 3600000). Apenas YAML de inicialização. Padrão: 600000.',
+      '600000',
+    ],
+    [
+      'openidDiscovery',
+      'Object',
+      'Tentativas de redescoberta do OpenID: startupAttempts (0 a 100, padrão 1) e retryDelayMs (100 a 3600000, padrão 5000). Somente YAML de inicialização.',
+      '',
+    ],
+    [
+      'samlPendingRequests',
+      'Integer',
+      'Logins SAML pendentes mantidos por processo quando o Redis está desabilitado (1 a 100000). Somente YAML de inicialização. Padrão: 10000.',
+      '10000',
+    ],
+    [
+      'bootstrap',
+      'Object',
+      'Limites de espera do lease do banco de dados ao provisionar o primeiro administrador: waitMs (1000 a 60000, padrão 12000) e indexBuildWaitMs (1000 a 30000, padrão 8000). Somente YAML.',
+      '',
+    ],
   ]}
 />
 
-veja também:
+- `openidDiscovery` substitui `OPENID_DISCOVERY_RETRY_ATTEMPTS` e `OPENID_DISCOVERY_RETRY_DELAY_MS` quando definidos.
+- Com o Redis habilitado, os logins SAML (Security Assertion Markup Language) pendentes são compartilhados entre as réplicas, em vez de serem limitados a cada processo.
+- `bootstrap` aplica-se a registros locais ou LDAP simultâneos iniciais. Eles obtêm um lease compartilhado no banco de dados, para que apenas uma conta receba a função de administrador.
+- `oauthStateTtlMs`, `openidDiscovery`, `samlPendingRequests` e `bootstrap` são lidos apenas do `librechat.yaml`; substituições de configuração não podem alterá-los.
+- Consulte [socialLogins](/docs/configuration/librechat_yaml/object_structure/registration#sociallogins), [allowedDomains](/docs/configuration/librechat_yaml/object_structure/registration#alloweddomains) e [Registration Object Structure](/docs/configuration/librechat_yaml/object_structure/registration) (incluindo `entraGroupIds`).
 
-- [socialLogins](/docs/configuration/librechat_yaml/object_structure/registration#sociallogins),
-- [alloweddomains](/docs/configuration/librechat_yaml/object_structure/registration#alloweddomains),
-- [Estrutura do Objeto de Registro](/docs/configuration/librechat_yaml/object_structure/registration)
+## nameChange
+
+Controla se os usuários podem editar seu nome de exibição em **Configurações > Conta**. Habilitado por padrão (`true`) em todos os provedores de login.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'nameChange',
+      'Object',
+      'Controla se os usuários podem editar o nome de exibição em Configurações > Conta. Padrão: habilitado (true).',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Permite que os usuários editem seu nome de exibição com qualquer provedor de login. Defina como false para desativar a edição. Padrão: true.',
+      'true',
+    ],
+  ]}
+/>
+
+Um nome de exibição salvo sobrevive a logins posteriores e permanece mesmo que a edição seja desativada posteriormente. Nomes não editados continuam sendo sincronizados a partir de OpenID, LDAP e SAML, enquanto os provedores sociais mantêm os nomes existentes.
+
+```yaml filename="nameChange"
+nameChange:
+  enabled: false
+```
+
+## emailChange
+
+Controla se os usuários com conta local podem alterar o endereço de e-mail cadastrado em **Configurações > Conta**, e por quanto tempo os links de verificação permanecem válidos. Habilitado por padrão (`true`) quando a entrega de e-mails está configurada.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'emailChange',
+      'Object',
+      'Controla as alterações de endereço de e-mail de contas locais e a validade do link de verificação. Padrão: habilitado (true), 900 segundos.',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Permite alterações de endereço de e-mail. Usa ALLOW_EMAIL_CHANGE como alternativa e, na falta dela, true. Padrão: true.',
+      'true',
+    ],
+    [
+      'tokenTTLSeconds',
+      'Integer',
+      'Tempo de vida de um link de verificação, em segundos (60 a 86400). Padrão: 900.',
+      '900',
+    ],
+  ]}
+/>
+
+`emailChange.enabled` tem precedência sobre `ALLOW_EMAIL_CHANGE`. O envio de e-mails deve estar configurado para que a opção apareça. Consulte [Alteração de Endereço de E-mail](/docs/configuration/authentication/email#email-address-change).
+
+```yaml filename="emailChange"
+emailChange:
+  enabled: true
+  tokenTTLSeconds: 900
+```
+
+## backgroundSignIn
+
+Permite que usuários OpenID armazenem um login separado para que execuções sem supervisão possam enviar o próprio token de acesso. Desativado por padrão (`enabled: false`) e lido somente do `librechat.yaml` base.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'backgroundSignIn',
+      'Object',
+      'Permite que usuários do OpenID armazenem um login separado para execuções que atuam enquanto eles estão ausentes. Padrão: não definido (enabled: false).',
+      '',
+    ],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    [
+      'enabled',
+      'Boolean',
+      'Ativa os logins em segundo plano armazenados. As execuções listadas são recusadas para usuários OpenID que não possuem nenhum, a menos que require seja whenNeeded. Padrão: false.',
+      'false',
+    ],
+    [
+      'maxAgeDays',
+      'Integer',
+      'Dias após os quais o usuário deve fazer login novamente, independentemente do uso (1 a 365). Padrão: 30.',
+      '30',
+    ],
+    [
+      'idleDays',
+      'Integer',
+      'Dias sem uso antes de o usuário precisar fazer login novamente (de 1 a 365). Padrão: 14.',
+      '14',
+    ],
+    [
+      'runs',
+      'Array',
+      'Tipos de execução que usam um login armazenado: channels, automations e apiKeys. Padrão: channels e automations.',
+      '["channels", "automations"]',
+    ],
+    [
+      'require',
+      'String',
+      'sempre recusa essas execuções sem um login armazenado. whenNeeded recusa apenas quando um servidor MCP ou um cabeçalho nele precisa do token do usuário. Padrão: always.',
+      'always',
+    ],
+    [
+      'requireEmailMatch',
+      'Boolean',
+      'Requer que o e-mail confirmado do remetente na plataforma de chat corresponda ao e-mail da conta vinculada antes de prosseguir com o login armazenado. Padrão: false.',
+      'false',
+    ],
+  ]}
+/>
+
+- Defina `require: whenNeeded` somente depois que todos os servidores executarem uma versão que reconheça essa opção. Um servidor mais antigo a ignora, recusa essas execuções e desativa as agendas cujo proprietário não fez login.
+- Mantenha `idleDays` maior que o intervalo entre execuções; um agendamento mensal precisa de mais que `31`.
+- Adicionar `apiKeys` a `runs` interrompe todas as chaves de API de Agentes de um usuário OpenID que não armazenou um login em segundo plano.
+- Com `requireEmailMatch: true`, o Slack exige os escopos de bot `users:read` e `users:read.email`. O Discord não envia e-mail, portanto as execuções do Discord nunca carregam o login armazenado enquanto essa opção estiver ativada.
+- Limite quem pode criar canais. Atualize o gateway de canais antes de ativar `backgroundSignIn`. Veja [Background Sign-in](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in).
+
+```yaml filename="backgroundSignIn"
+backgroundSignIn:
+  enabled: true
+  maxAgeDays: 30
+  idleDays: 14
+  runs: ["channels", "automations"]
+```
+
+## twoFactor
+
+Define por quanto tempo as credenciais temporárias da autenticação de dois fatores (2FA) permanecem válidas, em segundos, e se os logins feitos por meio de um provedor externo solicitam o código. Fica sempre ativo com seus valores padrão quando omitido e é lido apenas do `librechat.yaml` base.
+
+<OptionTable
+  options={[
+    ['setupTtlSeconds', 'Integer', 'Tempo de vida de uma credencial de configuração de autenticação de dois fatores, em segundos. Número inteiro positivo. Padrão: 600.', '600'],
+    ['acknowledgementTtlSeconds', 'Integer', 'Tempo de vida de uma credencial de confirmação em segundos. Número inteiro positivo. Padrão: 300.', '300'],
+    ['finalizationTtlSeconds', 'Integer', 'Tempo de vida de uma credencial de finalização, em segundos. Número inteiro positivo. Padrão: 300.', '300'],
+    ['loginChallengeTtlSeconds', 'Integer', 'Tempo de vida de uma credencial de desafio de login, em segundos. Número inteiro positivo. Padrão: 300.', '300'],
+    ['externalSignIn', 'Boolean', 'Em versões posteriores à v0.9.0. Contas com 2FA ativado inserem o código após fazer login por meio do Google, OpenID, SAML ou outro provedor externo. false deixa a segunda etapa a cargo do provedor. Padrão: true.', 'true'],
+  ]}
+/>
+
+```yaml filename="twoFactor"
+twoFactor:
+  setupTtlSeconds: 600
+  acknowledgementTtlSeconds: 300
+  finalizationTtlSeconds: 300
+  loginChallengeTtlSeconds: 300
+  externalSignIn: true
+```
+
+## audit
+
+Controla se as alterações auditadas falham quando o registro de auditoria não pode ser gravado, e se as decisões de aprovação de chamadas de ferramentas são registradas. Lê apenas do `librechat.yaml` base; `toolDecisions` vem desativado por padrão (`false`).
+
+<OptionTable
+  options={[
+    [
+      'failClosed',
+      'Boolean',
+      'Substitui AUDIT_LOG_FAIL_CLOSED para as rotas auditadas. Omita para manter o padrão de cada rota. Padrão: não definido.',
+      '',
+    ],
+    [
+      'toolDecisions',
+      'Boolean',
+      'Registra quem aprovou, rejeitou, editou ou respondeu a uma chamada de ferramenta aguardando aprovação. Padrão: false.',
+      'false',
+    ],
+  ]}
+/>
+
+- Entradas de decisão de ferramenta registram a pessoa, o nome da ferramenta e os IDs. Elas nunca armazenam argumentos, resultados ou textos escritos.
+- Se uma decisão sobre ferramenta não puder ser registrada, a decisão permanece válida e a falha é registrada em log. Com `failClosed: true` definido aqui, a decisão é recusada e a aprovação permanece aberta.
+- Consulte [`AUDIT_LOG_FAIL_CLOSED`](/docs/configuration/dotenv) para saber quais rotas falham de forma segura (fail closed) por padrão.
+
+```yaml filename="audit"
+audit:
+  failClosed: true
+  toolDecisions: true
+```
+
+## roleCache
+
+Armazena em cache os documentos de funções do MongoDB por região, com invalidação opcional por change stream. Desativado por padrão (`enabled: false`) e lido apenas uma vez, na inicialização, a partir do `librechat.yaml` base.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Ativa o cache de funções regionais. Padrão: false.', 'false'],
+    [
+      'changeStreamsEnabled',
+      'Boolean',
+      'Monitora a coleção roles com change streams para invalidar entradas em cache. Padrão: true.',
+      'true',
+    ],
+    ['ttlMs', 'Integer', 'Milissegundos que uma entrada em cache permanece válida (de 1000 a 300000). Padrão: 60000.', '60000'],
+    ['retryDelayMs', 'Integer', 'Milissegundos antes de um observador de change stream com falha tentar reconectar (100 a 60000). Padrão: 1000.', '1000'],
+    ['maxAwaitTimeMs', 'Integer', 'O maior tempo, em milissegundos, que uma leitura do change stream aguarda por um evento (de 100 a 5000). Padrão: 1000.', '1000'],
+  ]}
+/>
+
+- Habilite change streams na coleção `roles` antes de iniciar os watchers. As leituras de funções sem cache e os watchers usam o banco de dados primário, e as entradas expiram mesmo que eventos sejam perdidos.
+- Defina `changeStreamsEnabled: false` para manter apenas o cache com tempo limitado durante uma implantação gradual (staged rollout) ou uma indisponibilidade da fonte.
+- **Ativando entre réplicas:** atualize primeiro todas as réplicas e, em seguida, reinicie todas juntas com a mesma configuração. Configurações misturadas usam chaves de cache diferentes.
+- **Desabilitando novamente:** Pare todas as réplicas, limpe o namespace `ROLES` em cada armazenamento Redis de suporte e, em seguida, reinicie com `roleCache.enabled: false`.
+
+```yaml filename="roleCache"
+roleCache:
+  enabled: true
+  changeStreamsEnabled: true
+  ttlMs: 60000
+  retryDelayMs: 1000
+  maxAwaitTimeMs: 1000
+```
+
+## agentPlugins
+
+Desde a v0.9.0, configura os limites de symlink e as regras de proteção contra falhas para os [Plugins de Agente](/docs/configuration/agent_plugins) instalados em `DEPLOYMENT_PLUGINS_DIR`. Ativo com os valores padrão quando os plugins são carregados, e lido apenas do `librechat.yaml` base na inicialização.
+
+<OptionTable
+  options={[
+    [
+      'maxLinkedFiles',
+      'Integer',
+      'Número máximo de arquivos e pastas que as Skills de um plugin podem ler por meio de links simbólicos dentro do pacote (0 a 1000000). Padrão: 10000.',
+      '10000',
+    ],
+    [
+      'onGuardFailure',
+      'String',
+      'Ação quando um guard de plugin PreToolUse ou UserPromptSubmit falha, não retorna uma resposta utilizável ou excede o tempo limite: ask, deny ou allow. Padrão: ask.',
+      'ask',
+    ],
+    [
+      'requireGuards',
+      'Boolean',
+      'Quando verdadeiro, recusa a inicialização se um guard de plugin declarado não for executado e recusa execuções do Agent Host enquanto plugins, hooks, onGuardFailure ou hookTimeoutMs forem diferentes entre processos. Padrão: false.',
+      'false',
+    ],
+    [
+      'hookTimeoutMs',
+      'Integer',
+      'Tempo máximo de execução, em milissegundos, para um hook de um arquivo hooks.json portátil do Agent Plugins 1.1.0 (100 a 600000). Padrão: 60000.',
+      '60000',
+    ],
+  ]}
+/>
+
+- **Links simbólicos:** Qualquer link simbólico além de `maxLinkedFiles` é ignorado com um aviso. Chaves desconhecidas em `agentPlugins` falham na validação.
+- **Falha de guarda (`onGuardFailure`):** `ask` solicita a confirmação do usuário antes de uma ferramenta ser executada ou oferece **Tentar novamente** e **Enviar mesmo assim** (ou **Salvar mesmo assim** em edições salvas) para uma mensagem. Quando não há como consultar ninguém (sem aprovação de ferramenta, ou em execuções via API, Slack, agendamento, evento e A2A), a chamada ou mensagem é recusada.
+- **Demanda de plugin e falhas de shell:** Um handler de plugin pode exigir uma regra mais restritiva com `"onFailure": "ask"` ou `"deny"`, nunca uma mais permissiva. Um guard cujo shell não consegue ser iniciado é recusado em todas as configurações.
+- **Guardas obrigatórias (`requireGuards`):** Quando `true`, o LibreChat não inicia se uma guarda declarada por um plugin não puder ser executada (por exemplo, quando `DEPLOYMENT_PLUGIN_HOOKS` está desativado, quando um arquivo de hooks contém um erro ou quando um matcher referencia uma ferramenta que o LibreChat não possui).
+
+  O erro de inicialização identifica cada arquivo afetado e quantas de suas proteções estão ausentes, e as linhas de log anteriores informam os motivos.
+- **Host de Agente Separado (`requireGuards`):** A cada transferência de execução, o [Host de Agente](/docs/configuration/agent_host) compara seus plugins, hooks, `agentPlugins.onGuardFailure` e `agentPlugins.hookTimeoutMs` com o processo web (os programas por trás dos hooks não são comparados).
+
+  Quando `requireGuards` é `false`, uma diferença é apenas registrada em log (no máximo uma vez a cada dez minutos por configuração). Quando `requireGuards` é `true` em qualquer um dos processos, execuções incompatíveis não são iniciadas: chamadas diretas à API recebem HTTP `503`, mensagens de chat são tentadas novamente por um breve período, e execuções agendadas, disparadas por eventos, em fila ou em segundo plano são tentadas novamente dentro de `startWithinMinutes`.
+- **Hooks portáteis (`hookTimeoutMs`):** O LibreChat executa o arquivo `hooks.json` da raiz dos pacotes Agent Plugins `1.1.0` quando `DEPLOYMENT_PLUGIN_HOOKS=true` (desativado por padrão), limitado a `hookTimeoutMs` (60 segundos por padrão) por hook e a oito rodadas de `Stop` por execução. Revise os pacotes `1.1.0` instalados antes de atualizar com os hooks habilitados.
+- Veja [Command Hooks](/docs/configuration/agent_plugins#command-hooks) para eventos portáteis de `hooks.json`, verificações de `UserPromptSubmit`, o que conta como resposta de guarda e detalhes de atualização.
+
+```yaml filename="agentPlugins"
+agentPlugins:
+  maxLinkedFiles: 10000
+  onGuardFailure: ask
+  requireGuards: false
+  hookTimeoutMs: 60000
+```
+
+## passkeys
+
+Limita quantas chaves de acesso WebAuthn (sem senha, baseadas no navegador) cada conta de usuário pode cadastrar. Opcional; o login com chave de acesso em si é habilitado com `ALLOW_PASSKEY_LOGIN` no `.env`.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    ['passkeys', 'Object', 'Limites de cadastro de passkeys WebAuthn. Padrão: 20 por usuário.', ''],
+  ]}
+/>
+
+**Subchaves:**
+
+<OptionTable
+  options={[
+    [
+      'perUserMax',
+      'Integer',
+      'Número máximo de passkeys que cada conta pode cadastrar (de 1 a 100). Usa MAX_PASSKEYS_PER_USER como alternativa e, na sua ausência, 20. Padrão: 20.',
+      '20',
+    ],
+  ]}
+/>
+
+Veja [Chaves de acesso](/docs/configuration/authentication/passkeys).
+
+```yaml filename="passkeys"
+passkeys:
+  perUserMax: 20
+```
 
 ## memory
+
+Habilita e limita a memória de conversa por usuário e a extração automática de memória. Desativada quando omitida; adicionar o bloco `memory` ativa a memória, a menos que `disabled: true` esteja definido.
 
 **Chave:**
 
@@ -745,7 +2289,7 @@ veja também:
     [
       'memory',
       'Object',
-      'Configura a memória de conversação e os recursos de personalização para a aplicação.',
+      'Configura os recursos de memória de conversa e personalização. Padrão: não definido (desativado).',
       '',
     ],
   ]}
@@ -755,40 +2299,47 @@ veja também:
 
 <OptionTable
   options={[
-    ['disabled', 'Boolean', 'Desativa a funcionalidade de memória quando definido como true.', ''],
-    ['validKeys', 'Array of Strings', 'Especifica quais chaves são válidas para o armazenamento de memória.', ''],
+    ['disabled', 'Boolean', 'Desativa a memória quando definido como true. Padrão: não definido (ativo quando o bloco de memória existe).', ''],
+    ['validKeys', 'Array of Strings', 'Lista de permissões das chaves de memória que podem ser armazenadas. Padrão: não definido (qualquer chave é permitida).', ''],
     [
       'tokenLimit',
       'Number',
-      'Define o número máximo de tokens para armazenamento e processamento de memória.',
+      'Máximo de tokens para armazenamento e processamento de memória. Padrão: não definido.',
       '',
     ],
     [
       'charLimit',
       'Number',
-      'Define o número máximo de caracteres para o armazenamento de memória. Padrão: 10000.',
-      '',
+      'Máximo de caracteres para armazenamento de memória. Padrão: 10000.',
+      '10000',
     ],
     [
       'maxInputTokens',
-      'Number',
-      'Limita os tokens de chat recente enviados ao agente de memória automática antes da extração. Padrão: 12000.',
-      '',
+      'Integer',
+      'Limita os tokens de conversas recentes enviados ao agente de memória automática antes da extração. Número inteiro positivo. Padrão: 12000.',
+      '12000',
     ],
-    ['personalize', 'Boolean', 'Ativa ou desativa recursos de personalização.', ''],
+    ['personalize', 'Boolean', 'Habilita ou desabilita os controles de personalização do usuário. Padrão: true.', 'true'],
     [
       'messageWindowSize',
       'Number',
-      'Especifica o número de mensagens recentes a serem incluídas no contexto da memória.',
+      'Número de mensagens recentes incluídas no contexto de memória. Padrão: 5.',
+      '5',
+    ],
+    [
+      'agent',
+      'Object | Union',
+      'Configuração opcional do agente de memória automática. Defina agent.enabled como true para executá-lo. Padrão: não definido.',
       '',
     ],
-    ['agent', 'Object | Union', 'Configura o agente responsável pelo processamento de memória.', ''],
   ]}
 />
 
-veja: [Estrutura do Objeto de Memória](/docs/configuration/librechat_yaml/object_structure/memory)
+Veja [Estrutura do Objeto de Memória](/docs/configuration/librechat_yaml/object_structure/memory).
 
 ## summarization
+
+A sumarização automática e a compactação manual estão ativadas por padrão. Defina `enabled: false` para desativar ambas. Em seguida, você pode ativar separadamente a poda de contexto baseada em posição. Este bloco substitui os campos antigos `summarize` e `summaryModel` por endpoint.
 
 **Chave:**
 
@@ -797,7 +2348,7 @@ veja: [Estrutura do Objeto de Memória](/docs/configuration/librechat_yaml/objec
     [
       'summarization',
       'Object',
-      'Configura o resumo de conversas e a poda de contexto. Substitui os campos `summarize` e `summaryModel` por endpoint.',
+      'Controla os resumos de conversas (ativados por padrão) e a poda de contexto baseada em posição (desativada por padrão).',
       '',
     ],
   ]}
@@ -807,52 +2358,61 @@ veja: [Estrutura do Objeto de Memória](/docs/configuration/librechat_yaml/objec
 
 <OptionTable
   options={[
+    ['enabled', 'Boolean', 'Habilita ou desabilita a sumarização e a compactação manual de contexto. Padrão: true.', 'true'],
     [
       'provider',
       'String',
-      "Provedor de LLM para chamadas de resumo. O padrão é o próprio provedor do agente.",
+      'Provedor de LLM para chamadas de sumarização. Padrão: o provedor do próprio agente.',
       '',
     ],
-    ['model', 'String', "Modelo para chamadas de resumo. O padrão é o próprio modelo do agente.", ''],
-    ['parameters', 'Object', 'Parâmetros adicionais de LLM para solicitações de resumo.', ''],
-    ['prompt', 'String', 'Prompt personalizado para sumarização inicial.', ''],
-    ['updatePrompt', 'String', 'Prompt personalizado para recompactação quando um resumo anterior existe.', ''],
+    ['model', 'String', 'Modelo para chamadas de sumarização. Padrão: o próprio modelo do agente.', ''],
+    ['parameters', 'Object', 'Parâmetros adicionais de LLM para solicitações de resumo. Padrão: não definido.', ''],
+    ['prompt', 'String', 'Prompt personalizado para a sumarização inicial. Padrão: prompt integrado.', ''],
+    ['updatePrompt', 'String', 'Prompt personalizado para recompactação quando já existe um resumo anterior. Padrão: prompt integrado.', ''],
     [
       'trigger',
       'Object',
-      'Define quando a sumarização é acionada (por proporção de tokens, tokens restantes ou contagem de mensagens).',
+      'Verificação opcional após a poda remover mensagens da requisição. Use token_ratio, remaining_tokens ou messages_to_refine.',
       '',
     ],
     [
       'maxSummaryTokens',
       'Number',
-      'Máximo de tokens de saída para a resposta do modelo de sumarização.',
+      'Número máximo de tokens de saída para a resposta do modelo de sumarização. Número positivo. Padrão: não definido.',
       '',
     ],
     [
       'reserveRatio',
       'Number',
-      'Fração do orçamento de tokens reservada como margem (0–1). Padrão: 0.05.',
-      '',
+      'Fração do orçamento de entrada reservada durante a poda. Padrão: 0.05. Tanto 0 quanto 1 não reservam nada.',
+      '0.05',
     ],
     [
       'contextPruning',
       'Object',
-      'Configura a degradação de resultados de ferramentas baseada em posição para mensagens mais antigas.',
+      'Apara ou limpa resultados de ferramentas mais antigos com base na posição quando a sumarização está desativada. Padrão: não definido.',
+      '',
+    ],
+    [
+      'retainRecent',
+      'Object',
+      'Preserva turnos completos recentes e/ou tokens fora do resumo gerado. Padrão: não definido.',
       '',
     ],
   ]}
 />
 
-veja: [Estrutura do Objeto de Resumo](/docs/configuration/librechat_yaml/object_structure/summarization)
+Consulte [Estrutura do Objeto de Resumo](/docs/configuration/librechat_yaml/object_structure/summarization) para ver todas as opções, incluindo `compaction`.
 
 ## actions
+
+Controla os domínios de saída, as exceções de endereços privados e os limites de tamanho de resposta para as ações OpenAPI dos Agentes. Opcional; por padrão, todos os domínios públicos são permitidos e os endereços privados são bloqueados.
 
 **Chave:**
 
 <OptionTable
   options={[
-    ['actions', 'Object', 'Configura as definições relacionadas a ações, usadas por Agents e Assistants', ''],
+    ['actions', 'Object', 'Regras de domínio de saída, endereços privados e tamanho de resposta para ações de Agentes. Padrão: limites integrados abaixo.', ''],
   ]}
 />
 
@@ -863,25 +2423,29 @@ veja: [Estrutura do Objeto de Resumo](/docs/configuration/librechat_yaml/object_
     [
       'allowedDomains',
       'Array of Strings',
-      'Lista de permissões estrita de domínios para ações. Quando definida, apenas os domínios listados podem ser acessados.',
+      'Lista de domínios permitidos para ações. Quando definida, cada destino deve corresponder a um domínio listado. Padrão: não definida (todos os domínios públicos).',
       '',
     ],
     [
       'allowedAddresses',
       'Array of Strings',
-      'Lista de exceção SSRF (apenas espaço de IP privado). Permite serviços host:porta privados específicos sem restringir destinos públicos quando `allowedDomains` não está configurado.',
+      'Lista de isenção de SSRF para host:porta privado. A única forma de permitir um serviço privado, com ou sem allowedDomains. Somente YAML. Padrão: não definido.',
       '',
+    ],
+    [
+      'maxResponseBytes',
+      'Integer',
+      'Tamanho máximo, em bytes, da resposta de ação decodificada aceita (máximo 67108864, ou 64 MiB). Padrão: 8388608 (8 MiB).',
+      '8388608',
     ],
   ]}
 />
 
-veja também:
-
-- [allowedDomains](/docs/configuration/librechat_yaml/object_structure/actions#alloweddomains),
-- [allowedAddresses](/docs/configuration/librechat_yaml/object_structure/actions#allowedaddresses),
-- [Estrutura do Objeto Actions](/docs/configuration/librechat_yaml/object_structure/actions)
+`allowedAddresses` é lido somente a partir de `librechat.yaml`. Consulte [allowedDomains](/docs/configuration/librechat_yaml/object_structure/actions#alloweddomains), [allowedAddresses](/docs/configuration/librechat_yaml/object_structure/actions#allowedaddresses) e [Actions Object Structure](/docs/configuration/librechat_yaml/object_structure/actions).
 
 ## interface
+
+Controla quais recursos, controles e permissões de função pré-definidas aparecem na interface do LibreChat. Opcional; subchaves omitidas mantêm os padrões integrados abaixo.
 
 **Chave:**
 
@@ -890,7 +2454,7 @@ veja também:
     [
       'interface',
       'Object',
-      'Configura elementos da interface do usuário dentro da aplicação, permitindo a personalização da visibilidade e do comportamento de vários componentes.',
+      'Personaliza a visibilidade, os padrões e as permissões iniciais de cada função para os recursos da interface. Padrão: os valores padrão integrados abaixo.',
       '',
     ],
   ]}
@@ -903,89 +2467,128 @@ veja também:
     [
       'privacyPolicy',
       'Object',
-      'Contém configurações relacionadas ao link da política de privacidade fornecido.',
+      'Configurações para o link da política de privacidade. Padrão: não definido.',
       '',
     ],
     [
       'termsOfService',
       'Object',
-      'Contém configurações relacionadas ao link dos termos de serviço fornecido.',
+      'Configurações para o link dos termos de serviço e a aceitação no modal. Padrão: não definido.',
       '',
     ],
-    ['modelSelect', 'Boolean', 'Determina se o recurso de seleção de modelo está disponível.', ''],
+    [
+      'modelSelect',
+      'Boolean',
+      'Exibe ou oculta o seletor de modelos. Padrão: true (false quando modelSpecs.list estiver definido sem addedEndpoints).',
+      'true',
+    ],
     [
       'parameters',
       'Boolean',
-      'Alterna a visibilidade das opções de configuração de parâmetros, também conhecidas como configurações de conversa.',
-      '',
+      'Mostra ou oculta as configurações de parâmetros da conversa. Padrão: true (false quando modelSpecs.list estiver definido).',
+      'true',
     ],
-    ['presets', 'Boolean', 'Ativa ou desativa o menu de predefinições', ''],
+    [
+      'presets',
+      'Boolean',
+      'Ativa ou desativa o menu de predefinições. Padrão: true (false quando modelSpecs.list estiver definido).',
+      'true',
+    ],
     [
       'prompts',
       'Boolean or Object',
-      'Ativa ou desativa todos os recursos relacionados a prompts para todos os usuários',
+      'Habilita recursos de prompt ou define as permissões de papel para prompts. Padrão: USER com uso e criação habilitados (true) e compartilhamento desabilitado (false); ADMIN com todas as permissões habilitadas (true).',
       '',
     ],
     [
       'bookmarks',
       'Boolean',
-      'Ativa ou desativa todos os recursos relacionados a favoritos para todos os usuários',
-      '',
+      'Habilita ou desabilita os recursos de marcadores para todos os usuários. Padrão: true.',
+      'true',
     ],
-    ['memories', 'Boolean', 'Ativa ou desativa o recurso de memórias para todos os usuários', ''],
+    [
+      'memories',
+      'Boolean',
+      'Ativa ou desativa a interface de memórias para todos os usuários. Padrão: true (false quando memory.disabled for true).',
+      'true',
+    ],
     [
       'multiConvo',
       'Boolean',
-      'Ativa ou desativa todos os recursos relacionados a "multi convo", também conhecidos como streaming de múltiplas respostas, para todos os usuários',
+      'Ativa ou desativa o streaming de múltiplas respostas lado a lado. Padrão: true.',
+      'true',
+    ],
+    [
+      'agents',
+      'Boolean or Object',
+      'Habilita recursos de agentes ou define as permissões de função de agente iniciais. Padrão: USER com uso e criação verdadeiros, compartilhamento falso; ADMIN com todos verdadeiros.',
       '',
     ],
-    ['agents', 'Boolean or Object', 'Ativa ou desativa todos os recursos de agentes para todos os usuários', ''],
-    ['temporaryChat', 'Boolean', 'Ativa ou desativa o recurso de chat temporário', ''],
+    ['temporaryChat', 'Boolean', 'Ativa ou desativa os chats temporários. Padrão: true.', 'true'],
     [
       'temporaryChatRetention',
       'Number',
-      'Configura o período de retenção para chats temporários em horas. Mín: 1, Máx: 8760. Padrão: 720 (30 dias).',
-      '',
+      'Período de retenção para chats temporários em horas (1 a 8760). Padrão: 720 (30 dias).',
+      '720',
     ],
     [
       'autoSubmitFromUrl',
       'Boolean',
-      'Controla se `/c/new?prompt=…&submit=true` envia automaticamente para o modelo. Quando `false`, o prompt é pré-preenchido, mas não enviado.',
-      '',
+      'Controla se /c/new?prompt=...&submit=true envia automaticamente. Quando false, o prompt é apenas pré-preenchido. Padrão: false.',
+      'false',
     ],
     [
       'mcpServers',
       'Object',
-      'Contém configurações relacionadas à seleção de servidor MCP e controle de acesso.',
+      'Seleção de UI do servidor MCP, intervalos de atualização e permissões de função iniciais. Padrão: USER uso true, criação e compartilhamento false; ADMIN todos true.',
       '',
     ],
-    ['customWelcome', 'String', 'Mensagem de boas-vindas personalizada exibida na interface de chat.', ''],
+    [
+      'customWelcome',
+      'String or Object',
+      'Mensagem de boas-vindas personalizada no chat, como uma única string ou por idioma. Padrão: não definido.',
+      '',
+    ],
     [
       'runCode',
       'Boolean',
-      'Ativa ou desativa o botão "Run Code" para blocos de código Markdown',
-      '',
+      'Ativa ou desativa o botão Executar código para blocos de código Markdown. Padrão: true.',
+      'true',
     ],
-    ['webSearch', 'Boolean', 'Habilita ou desabilita o botão de pesquisa na web na interface de chat', ''],
+    ['webSearch', 'Boolean', 'Ativa ou desativa a pesquisa na Web na paleta do compositor. Padrão: true.', 'true'],
     [
       'fileSearch',
       'Boolean',
-      'Ativa ou desativa o botão de pesquisa de arquivos na interface de chat',
-      '',
+      'Ativa ou desativa a pesquisa de arquivos na paleta do compositor. Padrão: true.',
+      'true',
     ],
-    ['fileCitations', 'Boolean', 'Habilita ou desabilita globalmente as citações de arquivos para todos os usuários', ''],
+    ['fileCitations', 'Boolean', 'Habilita ou desabilita globalmente as citações de arquivos. Padrão: true.', 'true'],
+    [
+      'feedback',
+      'Boolean',
+      'Exibe ou oculta os botões de feedback de polegar para cima e polegar para baixo nas respostas. Padrão: true.',
+      'true',
+    ],
     [
       'peoplePicker',
       'Object',
-      'Configura quais tipos de principal estão disponíveis como controles na interface de seleção de pessoas',
+      'Tipos principais exibidos no seletor de pessoas. Padrão: USER users, groups e roles como false; ADMIN todos como true.',
       '',
     ],
-    ['marketplace', 'Object', 'Habilita ou desabilita o acesso ao Agent Marketplace', ''],
+    [
+      'marketplace',
+      'Object',
+      'Permissões de função do Marketplace de Seeds (uso e publicação) e atrasos de nova tentativa do cliente. Padrão: USER uso e publicação como false; ADMIN ambos como true.',
+      '',
+    ],
   ]}
 />
-veja: [Estrutura do Objeto de Interface](/docs/configuration/librechat_yaml/object_structure/interface)
+
+Consulte [Estrutura do Objeto Interface](/docs/configuration/librechat_yaml/object_structure/interface) para a lista completa de subchaves, incluindo `theme`, `logo`, `playground`, `projects`, `skills`, `artifacts`, `insights` e `usageStats`.
 
 ## modelSpecs
+
+Define predefinições de modelos selecionadas para o seletor de modelos. Desativado quando omitido; adicionar specs pode ocultar a seleção de modelos de forma livre, a menos que `interface` a habilite.
 
 **Chave:**
 
@@ -994,7 +2597,7 @@ veja: [Estrutura do Objeto de Interface](/docs/configuration/librechat_yaml/obje
     [
       'modelSpecs',
       'Object',
-      'Configura as Model Specs, permitindo a configuração detalhada e a personalização de modelos de IA e seus comportamentos dentro da aplicação.',
+      'Especificações de modelos e predefinições selecionadas para o seletor de modelos. Padrão: não definido (desativado).',
       '',
     ],
   ]}
@@ -1007,32 +2610,34 @@ veja: [Estrutura do Objeto de Interface](/docs/configuration/librechat_yaml/obje
     [
       'enforce',
       'Boolean',
-      'Determina se as Model Specs devem substituir estritamente outras configurações.',
-      '',
+      'Substitui estritamente outras configurações de endpoint e interface pelas Model Specs. Padrão: false.',
+      'false',
     ],
     [
       'prioritize',
       'Boolean',
-      'Especifica se as Model Specs devem ter prioridade sobre a configuração padrão quando ambas forem aplicáveis.',
-      '',
+      'Dá prioridade às especificações de modelo (Model Specs) em relação à configuração padrão de endpoint quando ambas se aplicam. Padrão: true.',
+      'true',
     ],
     [
       'list',
       'Array of Objects',
-      'Contém uma lista de especificações de modelos individuais detalhando várias configurações e comportamentos.',
+      'Entradas individuais de especificação de modelo com predefinições, rótulos e opções de ferramentas. Padrão: array vazio.',
       '',
     ],
   ]}
 />
 
-veja: [Estrutura do Objeto Model Specs](/docs/configuration/librechat_yaml/object_structure/model_specs)
+Consulte [Estrutura do Objeto Model Specs](/docs/configuration/librechat_yaml/object_structure/model_specs) para ver todas as opções, incluindo `addedEndpoints`.
 
 ## endpoints
+
+Configura provedores de IA integrados, endpoints personalizados compatíveis com OpenAI, padrões compartilhados de endpoints e exceções de endereços privados. Opcional; os provedores integrados também são ativados por meio de suas variáveis de ambiente.
 
 **Chave:**
 
 <OptionTable
-  options={[['endpoints', 'Object', 'Define endpoints de API personalizados para a aplicação.', '']]}
+  options={[['endpoints', 'Object', 'Configurações de endpoint de IA específicas do provedor, personalizadas e compartilhadas. Padrão: não definido.', '']]}
 />
 
 **Subchaves:**
@@ -1042,33 +2647,44 @@ veja: [Estrutura do Objeto Model Specs](/docs/configuration/librechat_yaml/objec
     [
       'custom',
       'Array of Objects',
-      'Cada objeto no array representa uma configuração de endpoint única.',
+      'Configurações de endpoint personalizado compatível com OpenAI. Padrão: não definido.',
       '',
     ],
-    ['azureOpenAI', 'Object', 'Configuração específica do endpoint Azure OpenAI', ''],
-    ['assistants', 'Object', 'Configuração específica do endpoint Assistants.', ''],
-    ['azureAssistants', 'Object', 'Configuração específica do endpoint Azure Assistants.', ''],
-    ['agents', 'Object', 'Configuração específica do endpoint de Agents.', ''],
+    ['openAI', 'Object', 'Configuração do endpoint OpenAI. Padrão: não definido.', ''],
+    ['google', 'Object', 'Configuração do endpoint do Google. Padrão: não definido.', ''],
+    ['anthropic', 'Object', 'Configuração do endpoint Anthropic. Padrão: não definido.', ''],
+    ['bedrock', 'Object', 'Configuração do endpoint AWS Bedrock. Padrão: não definido.', ''],
+    ['azureOpenAI', 'Object', 'Configuração do endpoint Azure OpenAI. Padrão: não definido.', ''],
+    ['assistants', 'Object', 'Chave de endpoint aposentada. Removida e ignorada no carregamento da configuração. Padrão: não definido.', ''],
+    ['azureAssistants', 'Object', 'Chave de endpoint aposentada. Removida e ignorada no carregamento da configuração. Padrão: não definido.', ''],
+    ['agents', 'Object', 'Configuração do endpoint Agents. Padrão: não definido.', ''],
     [
       'all',
       'Object',
-      'Configurações globais de endpoint que se aplicam a todos os endpoints. Consulte Shared Endpoint Settings.',
+      'Padrões compartilhados aplicados a todos os endpoints. Ignora baseURL. Padrão: não definido.',
       '',
     ],
     [
       'allowedAddresses',
       'Array of Strings',
-      'Lista de exceção SSRF (apenas espaço de IP privado). Permite que baseURLs fornecidas pelo usuário apontem para serviços específicos de host:porta privados (por exemplo, Ollama auto-hospedado) sem desativar a proteção SSRF para todo o resto.',
+      'Serviços privados host:porta que os endereços de endpoint fornecidos pelo usuário e pelo Painel de Administração podem usar. Somente YAML. Padrão: não definido.',
       '',
     ],
   ]}
 />
 
-> **Nota:** Os endpoints suportam [Shared Endpoint Settings](/docs/configuration/librechat_yaml/object_structure/shared_endpoint_settings) como `streamRate`, `headers`, `titleModel`, `titleMethod`, `titlePrompt`, `titlePromptTemplate`, `titleEndpoint` e `maxToolResultChars`. Estes podem ser configurados individualmente por endpoint ou globalmente usando a chave `all`. Os `headers` são mesclados, com os valores de nível de endpoint prevalecendo em caso de conflitos de chave. A chave `all` não aceita `baseURL`.
-
-> **Nota:** `endpoints.allowedAddresses` aplica-se a valores de `baseURL` fornecidos pelo usuário (quando um administrador configura um endpoint personalizado com `apiKey: 'user_provided'` e `baseURL: 'user_provided'`). Cada baseURL fornecida pelo usuário é validada contra o bloqueio de SSRF no momento da solicitação; as entradas listadas aqui estão isentas. Consulte [`mcpSettings.allowedAddresses`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#allowedaddresses) para a semântica do campo — as mesmas regras se aplicam (apenas espaço de IP privado, porta obrigatória, sem URLs/caminhos/CIDR/hosts simples/literais de IP público).
+- **Configurações compartilhadas (`all`):** Oferece suporte às [Configurações de Endpoint Compartilhadas](/docs/configuration/librechat_yaml/object_structure/shared_endpoint_settings), incluindo `streamRate`, `headers`, `titleModel`, `titleMethod`, `titlePrompt`, `titlePromptTemplate`, `titleEndpoint`, `maxToolResultChars`, `promptCacheKey`, `promptCacheScope` e `promptCacheRetention`.
+- **Precedência:** os `headers` são mesclados, e os valores no nível do endpoint têm prioridade em caso de colisão de chaves. O cache de prompts é resolvido campo a campo, com os valores no nível do endpoint tendo prioridade sobre `all`. `all` ignora `baseURL`.
+- **Documentação dos provedores:** Consulte [OpenAI](/docs/configuration/pre_configured_ai/openai), [Google](/docs/configuration/pre_configured_ai/google), [Anthropic](/docs/configuration/pre_configured_ai/anthropic) e [AWS Bedrock](/docs/configuration/librechat_yaml/object_structure/aws_bedrock).
+- **Pull requests (`endpoints.agents.pullRequests`):** Configura o chip de pull request da conversa e a marcação na barra lateral. Consulte [`pullRequests`](/docs/configuration/librechat_yaml/object_structure/agents#pullrequests).
+- **Proxy do Google (`endpoints.google.baseURL`):** Define a URL do proxy do [Google](/docs/configuration/pre_configured_ai/google) para chats e agentes e substitui `GOOGLE_REVERSE_PROXY`. Somente o `librechat.yaml` base; sobrescritas no banco de dados e no Painel de Administração não podem alterá-lo.
+- **Endereços privados (`endpoints.allowedAddresses`):** Aplica-se a `baseURL: 'user_provided'` e aos endereços do Painel de Administração (endpoints personalizados, grupos do Azure OpenAI e `summarization.parameters`), como um Ollama auto-hospedado.
+- **Regras de endereços privados:** Esses endereços devem ser públicos, a menos que estejam listados como `host:port` (para o Azure Private Link, liste `my-resource.openai.azure.com:443`). Todo `baseURL` em `librechat.yaml` funciona sem necessidade de uma entrada. Leia apenas de `librechat.yaml`; não se aplica a ambientes de código. Consulte [`mcpSettings.allowedAddresses`](/docs/configuration/librechat_yaml/object_structure/mcp_settings#allowedaddresses) para os formatos de entrada.
+- Também veja [`endpoints.catalogModelsTtlMs`](#admin-catalog-model-cache).
 
 ## mcpSettings
+
+Define regras globais de segurança e comportamento para servidores do Model Context Protocol (MCP). Opcional; por padrão, o LibreChat bloqueia destinos em redes privadas e mantém desativadas as transferências de arquivos binários via MCP.
 
 **Chave:**
 
@@ -1077,7 +2693,7 @@ veja: [Estrutura do Objeto Model Specs](/docs/configuration/librechat_yaml/objec
     [
       'mcpSettings',
       'Object',
-      'Define as configurações globais para servidores do Model Context Protocol (MCP)',
+      'Configurações globais de segurança, descoberta e transferência de arquivos para servidores MCP. Padrão: padrões integrados abaixo.',
       '',
     ],
   ]}
@@ -1090,44 +2706,67 @@ veja: [Estrutura do Objeto Model Specs](/docs/configuration/librechat_yaml/objec
     [
       'allowedDomains',
       'Array of Strings',
-      'Lista de permissões estrita de domínios para conexões de servidor MCP. Quando definida, apenas as entradas listadas podem ser acessadas.',
+      'Lista de domínios permitidos para conexões com servidores MCP. Obrigatória quando um servidor envia credenciais a um host por usuário ou por requisição. Padrão: não definido.',
       '',
     ],
     [
       'allowedAddresses',
       'Array of Strings',
-      'Lista de exceções SSRF (apenas espaço de IP privado). Permite serviços host:porta privados específicos sem alternar `allowedDomains` para o modo de lista de permissões estrita.',
+      'Lista de isenção de SSRF para host:porta privado. A única forma de permitir um serviço privado, com ou sem allowedDomains. Somente YAML. Padrão: não definido.',
+      '',
+    ],
+    [
+      'catalogRecovery',
+      'Object',
+      'Limita a descoberta passiva de MCP, a recuperação de OAuth e o isolamento de autorização entre réplicas. Padrão: limites integrados.',
+      '',
+    ],
+    [
+      'fileTransfer',
+      'Object',
+      'Política de adesão para transferir recursos binários MCP incorporados (resource.blob) para o armazenamento de arquivos e ambientes de código. Padrão: desativada.',
+      '',
+    ],
+    [
+      'questions',
+      'Object',
+      'Limita as perguntas que um servidor com protocol: auto pode fazer durante uma chamada de ferramenta: maxRounds (padrão 5) e, nas versões posteriores à v0.9.0, maxOpenCalls (5), maxResultBytes (33554432) e maxWaitMs (600000).',
+      '',
+    ],
+    [
+      'programs',
+      'Object',
+      'Em versões posteriores à v0.9.0: endereço e arquivo de token do serviço que executa servidores MCP com um comando (type: stdio) fora do contêiner do LibreChat. Somente YAML. Padrão: não definido.',
       '',
     ],
   ]}
 />
 
-- **Notas**:
-  - Este é um recurso de segurança para proteger contra abuso / uso indevido de endereços internos via servidores MCP
-  - Por padrão, o LibreChat restringe a conexão de servidores MCP a endereços de rede internos, locais ou privados.
-  - Servidores MCP que utilizam endereços IP locais ou domínios podem ser adicionados à lista de permissões estrita `allowedDomains` (que então se torna o único conjunto acessível) ou — para manter destinos públicos acessíveis — isentos como serviços host:port exatos via `allowedAddresses`
-  - Como em todas as alterações de configuração yaml, uma reinicialização do LibreChat é necessária para que entrem em vigor.
-  - Suporta domínios, subdomínios curinga (`*.example.com`), domínios Docker e endereços IP
+- **Proteção SSRF padrão:** Por padrão, o LibreChat impede que servidores MCP se conectem a endereços de rede internos, locais ou privados (proteção contra falsificação de requisição do lado do servidor, ou SSRF, na sigla em inglês).
+- **Destinos privados:** Servidores MCP internos ou locais exigem uma entrada exata de `host:port` em `allowedAddresses` (somente YAML). Quando `allowedDomains` também estiver definido, destinos privados devem corresponder tanto a uma regra de domínio quanto a `allowedAddresses`; uma regra de domínio isolada nunca permite um destino privado.
+- **Padrões de domínio permitidos:** `allowedDomains` aceita domínios, subdomínios curinga (`*.example.com` ou `https://*.example.com:8443`), nomes de host do Docker e endereços IP.
+- Reinicie o LibreChat para que as alterações no YAML tenham efeito. Consulte [Estrutura do Objeto de Configurações do MCP](/docs/configuration/librechat_yaml/object_structure/mcp_settings) para `apps`, `questions`, `programs`, `oauthFailureRetentionMs` e as regras detalhadas.
 
 **Exemplo:**
 
 ```yaml filename="mcpSettings"
 mcpSettings:
-  # Strict whitelist mode:
+  # Optional domain allowlist:
   # allowedDomains:
   #   - "example.com"           # Specific domain
-  #   - "*.example.com"         # All subdomains
-  #   - "http://mcp-server:3000" # Internal service, explicitly whitelisted
+  #   - "*.example.com"         # Domain and all subdomains
+  #   - "https://*.example.com" # The same, over HTTPS only
+  #   - "http://mcp-server:3000" # Internal service: also needs an allowedAddresses entry
 
-  # Default SSRF mode with private service exemptions:
+  # Private services MCP servers may reach:
   allowedAddresses:
     - 'host.docker.internal:8080' # Permit one private host on one port
     - '10.0.0.5:8000' # Permit one private IP on one port
 ```
 
-veja: [Estrutura do Objeto MCP Settings](/docs/configuration/librechat_yaml/object_structure/mcp_settings)
-
 ## mcpServers
+
+Define servidores de ferramentas do Model Context Protocol (MCP) disponíveis para chats e agentes. Desativado quando omitido; os servidores definidos em `librechat.yaml` são inicializados na inicialização e exigem uma reinicialização após alterações.
 
 **Chave:**
 
@@ -1136,7 +2775,7 @@ veja: [Estrutura do Objeto MCP Settings](/docs/configuration/librechat_yaml/obje
     [
       'mcpServers',
       'Object',
-      'Define a configuração para servidores do Model Context Protocol (MCP), permitindo a integração dinâmica de servidores MCP dentro da aplicação.',
+      'Mapa de servidores de ferramentas MCP configurados, indexado pelo nome único de cada servidor. Padrão: não definido (nenhum).',
       '',
     ],
   ]}
@@ -1149,31 +2788,15 @@ veja: [Estrutura do Objeto MCP Settings](/docs/configuration/librechat_yaml/obje
     [
       '<serverName>',
       'Object',
-      'Cada chave em `mcpServers` representa uma configuração individual de servidor MCP, identificada por um nome único.',
+      'Configuração individual de servidor MCP identificada por um nome único de servidor. Padrão: não definido.',
       '',
     ],
   ]}
 />
 
-- **Notas**:
-  - A inicialização ocorre na inicialização, e o aplicativo deve ser reiniciado para que as alterações entrem em vigor.
-  - O `<serverName>` é um identificador único para cada configuração de servidor MCP.
-  - Cada servidor MCP pode ser configurado usando um dos quatro tipos de conexão:
-    - `stdio`
-    - `websocket`
-    - `sse`
-    - `streamable-http`
-  - O campo `type` especifica o tipo de conexão com o servidor MCP.
-  - Se `type` for omitido, ele assume um padrão com base na presença e no formato de `url` ou `command`:
-    - Se `url` for especificado e começar com `http` ou `https`, `type` assume `sse` como padrão.
-    - Se `url` for especificado e começar com `ws` ou `wss`, `type` assume `websocket` como padrão.
-    - Se `command` for especificado, `type` assume `stdio` como padrão.
-  - Opções de configuração adicionais incluem:
-    - `timeout`: Timeout em milissegundos para requisições de servidor MCP. Determina quanto tempo aguardar por uma resposta para requisições de ferramentas.
-    - `initTimeout`: Tempo limite em milissegundos para a inicialização do servidor MCP. Determina quanto tempo aguardar pela inicialização do servidor.
-    - `serverInstructions`: Controla se as instruções do servidor são incluídas no contexto do agente. Pode ser `true` (usa as fornecidas pelo servidor), `false` (desativado) ou uma string personalizada (substitui as fornecidas pelo servidor).
-    - `customUserVars`: (Opcional) Define variáveis personalizadas (por exemplo, chaves de API, URLs) que usuários individuais podem definir para um servidor MCP. Esses valores por usuário, fornecidos através da interface, podem então ser referenciados nas configurações de `headers` ou `env` do servidor usando a sintaxe `{{VARIABLE_NAME}}`. Isso permite autenticação ou personalização por usuário para ferramentas MCP.
-  - veja: [Estrutura do Objeto MCP Servers](/docs/configuration/librechat_yaml/object_structure/mcp_servers)
+- Suporta quatro transportes: `stdio` (somente YAML), `websocket`, `sse` e `streamable-http` (alias `http`).
+- Se `type` for omitido, URLs `http`/`https` assumem o padrão `sse`, URLs `ws`/`wss` assumem o padrão `websocket`, e `command` assume o padrão `stdio`.
+- As opções comuns incluem `timeout`, `initTimeout`, `serverInstructions` e `customUserVars`. Consulte [MCP Servers Object Structure](/docs/configuration/librechat_yaml/object_structure/mcp_servers) para ver todas as subchaves, os valores padrão e a configuração de OAuth.
 
 **Exemplo:**
 
@@ -1216,7 +2839,7 @@ mcpServers:
     timeout: 30000
   per-user-crendentials-example:
     type: sse
-    url: 'https//some.mcp/sse'
+    url: 'https://some.mcp/sse'
     headers:
       X-Custom-Auth-Token: '{{USER_API_KEY}}' # Placeholder for the user-provided API key, defined in `customUserVars` below.
     customUserVars:
@@ -1226,9 +2849,9 @@ mcpServers:
     serverInstructions: true
 ```
 
-veja: [Estrutura do Objeto MCP Servers](/docs/configuration/librechat_yaml/object_structure/mcp_servers)
-
 ## speech
+
+Configura o Text-to-Speech (TTS) no lado do servidor, o Speech-to-Text (STT) e as configurações padrão da aba de fala. Desativado quando omitido.
 
 **Chave:**
 
@@ -1237,7 +2860,7 @@ veja: [Estrutura do Objeto MCP Servers](/docs/configuration/librechat_yaml/objec
     [
       'speech',
       'Object',
-      'Configura os provedores de Text-to-Speech (TTS) e Speech-to-Text (STT) para a aplicação.',
+      'Text-to-Speech (TTS) do lado do servidor, Speech-to-Text (STT) e padrões da interface de fala. Padrão: não definido (desativado).',
       '',
     ],
   ]}
@@ -1250,17 +2873,19 @@ veja: [Estrutura do Objeto MCP Servers](/docs/configuration/librechat_yaml/objec
     [
       'tts',
       'Object',
-      'Configurações de provedores de Text-to-Speech (OpenAI, Azure OpenAI, ElevenLabs, LocalAI).',
+      'Configurações do provedor de Text-to-Speech (OpenAI, Azure OpenAI, ElevenLabs, LocalAI). Padrão: não definido.',
       '',
     ],
-    ['stt', 'Object', 'Configurações de provedores de Speech-to-Text (OpenAI, Azure OpenAI).', ''],
-    ['speechTab', 'Object', 'Configurações de interface padrão para recursos de fala.', ''],
+    ['stt', 'Object', 'Configurações do provedor de Speech-to-Text (OpenAI, Azure OpenAI). Padrão: não definido.', ''],
+    ['speechTab', 'Object', 'Configurações padrão da interface para os recursos de fala. Padrão: não definido.', ''],
   ]}
 />
 
-veja: [Estrutura do Objeto Speech](/docs/configuration/librechat_yaml/object_structure/speech)
+Tanto `speech.tts` quanto `speech.stt` aceitam `allowedAddresses` (somente YAML) para exceções confiáveis de `host:port` privados. As requisições de fala aplicam o bloqueio padrão de endereços privados no momento da conexão. Consulte [Proteção SSRF](/docs/configuration/librechat_yaml/object_structure/speech#ssrf-protection) e [Estrutura do Objeto Speech](/docs/configuration/librechat_yaml/object_structure/speech).
 
 ## turnstile
+
+Configura a proteção contra bots Cloudflare Turnstile nos formulários de registro e login. Desativada quando omitida, e lida somente a partir de `librechat.yaml`.
 
 **Chave:**
 
@@ -1269,7 +2894,7 @@ veja: [Estrutura do Objeto Speech](/docs/configuration/librechat_yaml/object_str
     [
       'turnstile',
       'Object',
-      'Configura o Cloudflare Turnstile para proteção contra bots em formulários de registro e login.',
+      'Proteção contra bots Cloudflare Turnstile para formulários de registro e login. Somente YAML. Padrão: não definido (desativado).',
       '',
     ],
   ]}
@@ -1279,30 +2904,549 @@ veja: [Estrutura do Objeto Speech](/docs/configuration/librechat_yaml/object_str
 
 <OptionTable
   options={[
-    ['siteKey', 'String', 'Sua chave de site do Cloudflare Turnstile (obrigatória).', ''],
-    ['options', 'Object', 'Opções adicionais do widget Turnstile (opcional).', ''],
+    ['siteKey', 'String', 'Chave de site do Cloudflare Turnstile obrigatória. Padrão: não definido.', ''],
+    ['options', 'Object', 'Opções opcionais do widget Turnstile. Padrão: não definido.', ''],
   ]}
 />
 
-veja: [Estrutura do Objeto Turnstile](/docs/configuration/librechat_yaml/object_structure/turnstile)
+Veja [Estrutura do Objeto Turnstile](/docs/configuration/librechat_yaml/object_structure/turnstile).
 
 ## transactions
+
+Controla se os registros de transação de uso de tokens são salvos no MongoDB. Habilitado por padrão (`enabled: true`) e permanece sempre habilitado enquanto `balance.enabled` estiver como `true`.
 
 **Chave:**
 
 <OptionTable
   options={[
-    ['transactions', 'Object', 'Controla os recursos de registro e visibilidade de transações.', ''],
+    ['transactions', 'Object', 'Controla o armazenamento em banco de dados das transações de uso de tokens. Padrão: habilitado (true).', ''],
   ]}
 />
 
 **Subchaves:**
 
 <OptionTable
-  options={[['enabled', 'Boolean', 'Ativa ou desativa o registro de transações. Padrão: true.', '']]}
+  options={[['enabled', 'Boolean', 'Salva as transações de uso de tokens no MongoDB. Padrão: true.', 'true']]}
 />
 
-veja: [Estrutura do Objeto Transactions](/docs/configuration/librechat_yaml/object_structure/transactions)
+Consulte [Estrutura do Objeto de Transações](/docs/configuration/librechat_yaml/object_structure/transactions).
+
+## telemetry
+
+Controla a profundidade da pilha de erros, o monitoramento de usuário real no navegador (RUM) e o rastreamento de eventos de produto fornecido pelo host. Lê apenas o `librechat.yaml` base; chaves desconhecidas fazem a validação falhar.
+
+<OptionTable
+  options={[
+    [
+      'stackTraceLimit',
+      'Integer',
+      'Frames de pilha de erro registrados pelo V8 (1 a 1000). Padrão: não definido (mantém o padrão do processo Node, normalmente 10 ou NODE_OPTIONS --stack-trace-limit).',
+      '',
+    ],
+    [
+      'rum.enabled',
+      'Boolean',
+      'Habilita o RUM do navegador. Quando omitido, RUM_ENABLED decide. Padrão: não definido.',
+      '',
+    ],
+    [
+      'rum.sessionReplay.enabled',
+      'Boolean',
+      'Habilita a reprodução de sessão quando o RUM do navegador está ativado. Padrão: false.',
+      'false',
+    ],
+    [
+      'productTracking.enabled',
+      'Boolean',
+      'Habilita o rastreamento de eventos de produto com um sink fornecido pelo host. Requer a reinicialização do servidor e a atualização do navegador. Padrão: false.',
+      'false',
+    ],
+    [
+      'productTracking.maxPendingDeliveries',
+      'Integer',
+      'Entregas de servidor não resolvidas que um sink pode manter antes de descartar novos fatos (1 a 1000000). Padrão: 1000.',
+      '1000',
+    ],
+    [
+      'productTracking.session.shareAcrossTabs',
+      'Boolean',
+      'Compartilha uma sessão de rastreamento entre abas do mesmo perfil de navegador, usuário e tenant. Padrão: true.',
+      'true',
+    ],
+    [
+      'productTracking.session.idleTimeoutMs',
+      'Integer',
+      'Milissegundos sem atividade do usuário antes de uma sessão ser encerrada (60000 a 2147483647). Padrão: 1800000.',
+      '1800000',
+    ],
+    [
+      'productTracking.session.activityIntervalMs',
+      'Integer',
+      'Milissegundos entre os pontos de verificação do registro de atividade (1000 a 2147483647). Não coleta cliques nem texto. Padrão: 60000.',
+      '60000',
+    ],
+  ]}
+/>
+
+Se `productTracking.enabled` for `true` sem um destino fornecido pelo host (um receptor de eventos personalizado configurado pelo host de implantação), a inicialização registra um aviso e o rastreamento permanece desativado.
+
+```yaml filename="telemetry"
+telemetry:
+  rum:
+    enabled: true
+    sessionReplay:
+      enabled: false
+  productTracking:
+    enabled: false
+    maxPendingDeliveries: 1000
+    session:
+      shareAcrossTabs: true
+      idleTimeoutMs: 1800000
+      activityIntervalMs: 60000
+```
+
+## credentials
+
+Escolhe o formato de armazenamento para as credenciais de usuário recém-gravadas (variáveis personalizadas de usuário para ferramentas, pesquisa na web e MCP). O padrão é `v3`, e chaves desconhecidas são rejeitadas.
+
+<OptionTable
+  options={[
+    [
+      'writeFormat',
+      'String',
+      'Formato de armazenamento para novas credenciais de usuário: v3 ou legacy. Ambos os formatos continuam legíveis. Padrão: v3.',
+      'v3',
+    ],
+  ]}
+/>
+
+Defina `writeFormat: legacy` durante uma atualização contínua (rolling upgrade) para que as credenciais recém-gravadas continuem legíveis pelas réplicas em versões mais antigas.
+
+```yaml filename="credentials"
+credentials:
+  writeFormat: v3
+```
+
+## envDestinations
+
+Lista as URLs nas quais as configurações salvas no Painel de Administração podem enviar variáveis de ambiente específicas (`${NAME}`). Desativado quando omitido, e lido do `librechat.yaml` apenas na inicialização.
+
+**Chave:**
+
+<OptionTable
+  options={[
+    [
+      'envDestinations',
+      'Object',
+      'Mapeia nomes de variáveis de ambiente para listas de URLs de destino permitidas para substituições do Painel de Administração. Somente YAML. Padrão: não definido.',
+      '',
+    ],
+  ]}
+/>
+
+- Cada endereço listado abrange os caminhos abaixo dele com o mesmo esquema, host e porta.
+- Configurações em `librechat.yaml` e seções salvas por um administrador da plataforma não precisam de entrada, exceto dentro do perfil Base de um tenant.
+- Overrides de configuração não podem alterar `envDestinations`.
+
+```yaml filename="envDestinations"
+envDestinations:
+  MY_GATEWAY_KEY:
+    - 'https://gateway.example.com/v1'
+```
+
+## toolCallPreviews
+
+Limita as saídas e os argumentos das chamadas de ferramentas já concluídas que são enviados quando uma conversa é carregada. Habilitado por padrão (`enabled: true`); os navegadores buscam uma parte completa somente quando ela é aberta.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Habilita visualizações limitadas das chamadas de ferramentas concluídas. Defina como false para enviar cada carregamento completo. Padrão: true.', 'true'],
+    [
+      'outputChars',
+      'Integer',
+      'Caracteres mantidos de cada saída de chamada de ferramenta, metade do início e metade do final (256 a 1000000). Padrão: 512.',
+      '512',
+    ],
+    [
+      'argsChars',
+      'Integer',
+      'Caracteres mantidos de cada valor serializado dos argumentos de chamada de ferramenta (256 a 1000000). Padrão: 512.',
+      '512',
+    ],
+    [
+      'attachmentWorkLimit',
+      'Integer',
+      'Número máximo de nós de transcrição e de consultas de escopo únicas processadas por mensagem ao criar as pré-visualizações de anexos (1 a 1000000). Padrão: 100000.',
+      '100000',
+    ],
+  ]}
+/>
+
+Quando o `attachmentWorkLimit` for esgotado em uma mensagem, as chamadas de ferramenta restantes mantêm sua transcrição completa.
+
+```yaml filename="toolCallPreviews"
+toolCallPreviews:
+  enabled: true
+  outputChars: 512
+  argsChars: 512
+  attachmentWorkLimit: 100000
+```
+
+## meiliRetention
+
+Controla a varredura em segundo plano que remove do Meilisearch os chats expirados após o fim do prazo de retenção. Ativa com seus valores padrão quando o Meilisearch está habilitado; chaves desconhecidas falham na validação.
+
+<OptionTable
+  options={[
+    ['intervalMs', 'Integer', 'Milissegundos entre varreduras (0 a 2147483647). Zero desativa a varredura. Padrão: 60000.', '60000'],
+    ['batchSize', 'Integer', 'Número máximo de documentos expirados removidos por índice em uma varredura (1 a 1000). Padrão: 100.', '100'],
+  ]}
+/>
+
+Apenas uma instância executa a varredura por vez, usando o lease de banco de dados existente. Ela exclui dados somente do Meilisearch, nunca do MongoDB. Consulte [Meilisearch](/docs/configuration/meilisearch#expired-search-documents).
+
+```yaml filename="meiliRetention"
+meiliRetention:
+  intervalMs: 60000
+  batchSize: 100
+```
+
+## githubCompare
+
+Controla a ferramenta GitHub Compare, que compara o histórico de commits em repositórios públicos do GitHub sem um workspace. Disponível apenas para agentes, desativada por padrão (`enabled: false`), e rejeita chaves desconhecidas.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Disponibiliza a ferramenta GitHub Compare para os agentes. Padrão: false.', 'false'],
+    ['timeoutMs', 'Integer', 'Tempo limite da requisição em milissegundos (1 a 30000). Padrão: 10000.', '10000'],
+  ]}
+/>
+
+```yaml filename="githubCompare"
+githubCompare:
+  enabled: true
+  timeoutMs: 10000
+```
+
+## passwordHashing
+
+Controla o pool de threads de trabalho que calcula o hash de senhas e tokens de autenticação fora do event loop do Node.js. Permanece sempre ativo com seu valor padrão quando omitido, e é lido do `librechat.yaml` apenas na inicialização.
+
+<OptionTable
+  options={[
+    [
+      'maxWorkers',
+      'Integer',
+      'Número máximo de threads de trabalho para hash (1 a 32). Padrão: um a menos que a quantidade de CPUs, no mínimo 1 e no máximo 4.',
+      '',
+    ],
+  ]}
+/>
+
+```yaml filename="passwordHashing"
+passwordHashing:
+  maxWorkers: 2
+```
+
+## timeouts
+
+Define orçamentos de tempo, em milissegundos, para chamadas de saída feitas dentro de uma requisição. Opcional; cada chave aceita um inteiro positivo de até `2147483647`, e ao exceder um orçamento a operação falha com um erro que menciona a chave.
+
+<OptionTable
+  options={[
+    ['ragMs', 'Integer', 'Consultas da API RAG para pesquisa de arquivos e contexto de mensagens. Padrão: 30000.', '30000'],
+    ['directoryMs', 'Integer', 'Fase completa de verificação do diretório de permissões, incluindo troca de tokens e paginação. Padrão: 30000.', '30000'],
+    ['ocrMs', 'Integer', 'Cada chamada ao provedor de OCR (upload, URL assinada, OCR, exclusão). Padrão: 300000.', '300000'],
+    ['actionsMs', 'Integer', 'Cada chamada HTTP de ação (ferramenta OpenAPI). Padrão: 300000.', '300000'],
+    ['moderationMs', 'Integer', 'Verificação de moderação da OpenAI executada antes de um turno de chat. Padrão: 10000.', '10000'],
+    ['titleMs', 'Integer', 'Gerando um título de conversa do Agente após a resposta. Padrão: 180000.', '180000'],
+    ['imageFetchMs', 'Integer', 'Leitura de uma imagem armazenada por URL ou armazenamento de blob para codificação em um provedor. Padrão: 30000.', '30000'],
+    ['fileFetchMs', 'Integer', 'Leitura de um arquivo armazenado de documento, áudio ou vídeo para codificação para um provedor. Padrão: 300000.', '300000'],
+    ['toolsMs', 'Integer', 'Cada chamada de API de ferramenta integrada (clima, Wolfram, pesquisa na web). Padrão: 60000.', '60000'],
+    ['speechMs', 'Integer', 'Cada solicitação ao provedor de texto para fala ou fala para texto. Padrão: 300000.', '300000'],
+    ['imageGenerationMs', 'Integer', 'Cada solicitação de Stable Diffusion, image_gen_oai ou image_edit_oai. Padrão: 300000.', '300000'],
+  ]}
+/>
+
+```yaml filename="timeouts"
+timeouts:
+  ragMs: 30000
+  ocrMs: 300000
+```
+
+## violationLog
+
+Limita quantas entradas gerais de violação o LibreChat mantém por usuário. Ativo por padrão (`maxEntries: 100`) quando omitido.
+
+<OptionTable
+  options={[
+    [
+      'maxEntries',
+      'Integer',
+      'Entradas mais recentes mantidas por usuário no log geral de violações. Entradas mais antigas são removidas na próxima inserção. Inteiro positivo. Padrão: 100.',
+      '100',
+    ],
+  ]}
+/>
+
+```yaml filename="violationLog"
+violationLog:
+  maxEntries: 100
+```
+
+## messages
+
+Define limites de tamanho de página para leituras de mensagens e limites de lote para a recuperação do playground. Sempre ativo com seus valores padrão quando omitido.
+
+<OptionTable
+  options={[
+    [
+      'maxPageSize',
+      'Integer',
+      'Maior pageSize aceito por GET /api/messages (1 a 10000). Padrão: 1000.',
+      '1000',
+    ],
+    [
+      'playgroundRepairBatchSize',
+      'Integer',
+      'Número máximo de operações pendentes do playground e registros de staging órfãos processados por lote de recuperação de 30 segundos (1 a 1000). Padrão: 32.',
+      '32',
+    ],
+  ]}
+/>
+
+Na inicialização, um worker de recuperação em segundo plano, com limite de recursos, é executado a cada 30 segundos (o TTL do lease do playground) e processa até `messages.playgroundRepairBatchSize` publicações expiradas e registros órfãos de `playgroundStaging` por ciclo:
+
+- Uma falha após a conclusão da materialização da mensagem e da movimentação das arestas filhas; uma falha antes da publicação reverte a linha reservada e as arestas e expira o registro de staging.
+- Se uma conversa for excluída enquanto um registro de staging permanecer, a recuperação remove o registro de staging órfão e qualquer linha inserida não vinculada.
+- A recuperação continua em execução mesmo depois que `interface.playground` é definido como `false`, para que as gravações interrompidas anteriormente ainda sejam concluídas.
+- **Latência de recuperação:** Os leitores de ferramenta, áudio, retomada, bifurcação e implantação desativada podem não ver uma gravação que falhou até que o lease de 30 segundos expire e a próxima varredura de recuperação seja concluída (o que pode levar vários ciclos quando os registros pendentes excedem `playgroundRepairBatchSize`).
+
+Consulte [`interface.playground`](/docs/configuration/librechat_yaml/object_structure/interface#playground) para detalhes sobre publicação e MongoDB.
+
+```yaml filename="messages"
+messages:
+  maxPageSize: 1000
+  playgroundRepairBatchSize: 32
+```
+
+## concurrency
+
+Define limites superiores para as consultas independentes que uma requisição executa simultaneamente. Opcional; cada chave aceita um número inteiro de `1` a `32`, e `1` restaura as consultas em série.
+
+<OptionTable
+  options={[
+    ['permissionPrincipalLookups', 'Integer', 'Verificação e provisionamento principal durante atualizações de permissão. Padrão: 4.', '4'],
+    ['connectedAgentLoads', 'Integer', 'Agentes conectados foram inicializados em conjunto por nível durante a descoberta de um grafo de transferência. Padrão: 4.', '4'],
+    ['mcpCatalogLookups', 'Integer', 'Leituras do catálogo de ferramentas MCP ao montar as ferramentas de um agente. Padrão: 4.', '4'],
+    ['skillNameLookups', 'Integer', 'Resoluções de nome de skill em Model Specs. Padrão: 8.', '8'],
+    ['skillFileInspections', 'Integer', 'Inspeções de arquivos de habilidade incluídos antes de uma habilidade ser preparada. Padrão: 4.', '4'],
+    ['resumeAgentLoads', 'Integer', 'O agente lê durante a criação do snapshot do currículo de uma execução pausada. Padrão: 4.', '4'],
+    ['codeOutputDownloads', 'Integer', 'Arquivos de saída gerados pelo Code Interpreter baixados simultaneamente antes de retornar um resultado da ferramenta. Padrão: 4.', '4'],
+  ]}
+/>
+
+```yaml filename="concurrency"
+concurrency:
+  connectedAgentLoads: 4
+  skillNameLookups: 8
+```
+
+## persistence
+
+Seleciona o armazenamento apenas para os favoritos de ferramentas, com padrão `mongo`. O MongoDB continua obrigatório para todos os outros dados do LibreChat, e somente o `librechat.yaml` pode definir este bloco (perfis Base, de função, de grupo e de usuário do administrador não podem alterá-lo).
+
+- `favorites` aceita `mongo` (padrão) ou `postgres`. Chaves desconhecidas falham na validação.
+- O modo PostgreSQL requer PostgreSQL 16 e um banco de dados de favoritos migrado e verificado. O LibreChat nunca recorre ao MongoDB nem sincroniza gravações entre os backends.
+- Defina a string de conexão na variável de ambiente indicada por `connectionStringEnv`. Não coloque um DSN (data source name) literal no `librechat.yaml`.
+- Tamanho do pool e limites de fila: `max` (`1` a `100`, padrão `10`) e `maxWaiting` (`1` a `1000`, padrão `100`).
+- Timeouts do pool (ms): `acquireTimeoutMs` (`1` a `60000`, padrão `5000`), `queryTimeoutMs` (`1` a `300000`, padrão `15000`) e `idleTimeoutMs` (`1` a `300000`, padrão `30000`).
+
+```yaml filename="persistence"
+persistence:
+  favorites: mongo
+  postgres:
+    connectionStringEnv: LIBRECHAT_POSTGRES_DSN
+    max: 10
+    maxWaiting: 100
+    acquireTimeoutMs: 5000
+    queryTimeoutMs: 15000
+    idleTimeoutMs: 30000
+```
+
+**Migrando para o PostgreSQL:**
+
+1. Mantenha `favorites: mongo` durante a preparação. Pare todos os escritores de aplicação, worker e migração antes de importar ou verificar um snapshot.
+2. Execute a migração, a importação e a verificação na ordem:
+
+```bash
+npm run postgres -- migrate
+npm run postgres -- import --offline --dry-run
+npm run postgres -- import --offline
+npm run postgres -- verify --offline
+```
+
+3. Após todas as etapas serem concluídas com sucesso, defina `favorites: postgres` e reinicie todas as instâncias de forma consistente.
+4. Uma vez ativado, o importador rejeita reexecuções. Não selecione um novo banco de dados vazio para contornar as verificações de migração; use `--verified-empty` somente para uma origem explicitamente verificada como vazia.
+
+**Voltando ao MongoDB:**
+
+1. Pare todos os escritores após as gravações no PostgreSQL e faça o backup de ambos os armazenamentos primeiro.
+2. Reconcilie o snapshot atual do PostgreSQL de volta para o MongoDB:
+
+```bash
+npm run postgres -- reconcile-mongo --offline --dry-run
+npm run postgres -- reconcile-mongo --offline
+```
+
+3. A reconciliação substitui a coleção de favoritos do MongoDB, incluindo as exclusões, sem alterar o `librechat.yaml`. Volte para `favorites: mongo` e reinicie somente depois que a reconciliação for concluída com sucesso.
+
+## spreadsheetParsing
+
+Limita a extração de texto de planilhas integrada em um processo separado, com um prazo e um limite de admissão. Sempre ativo com seus valores padrão quando omitido; chaves desconhecidas falham na validação.
+
+<OptionTable
+  options={[
+    ['timeoutMs', 'Integer', 'Duração máxima de análise em milissegundos (100 a 60000). Padrão: 5000.', '5000'],
+    ['maxConcurrent', 'Integer', 'Número máximo de análises de planilhas simultâneas por processo de API (1 a 8). Padrão: 2.', '2'],
+  ]}
+/>
+
+- Um parse que expira o tempo limite ou atinge a saturação falha, em vez de continuar executando sem limite.
+- Aplica-se quando as planilhas são extraídas como texto (Code Interpreter desativado, **Enviar como texto** escolhido ou `defaultLLMDeliveryPath` direcionando planilhas para `text`).
+- Por padrão, uploads unificados de planilhas ignoram a extração de texto no momento do upload. Quando o Code Interpreter (**Run code**) está habilitado e autorizado, eles vão diretamente para o ambiente de código.
+
+```yaml filename="spreadsheetParsing"
+spreadsheetParsing:
+  timeoutMs: 5000
+  maxConcurrent: 2
+```
+
+## clientLimits
+
+Define os prazos de requisição do navegador, em milissegundos, e a concorrência de upload de arquivos do projeto. Opcional; chaves omitidas mantêm os valores padrão, lidas somente a partir de `librechat.yaml`, e chaves desconhecidas falham na validação.
+
+<OptionTable
+  options={[
+    ['refreshMs', 'Integer', 'Prazo de atualização do token (1 a 3600000). Os usuários são enviados para o login quando ele expira. Padrão: 30000.', '30000'],
+    ['ttsMs', 'Integer', 'Prazo para o início das respostas de texto para fala (1 a 3600000). Padrão: 60000.', '60000'],
+    ['sharepointMs', 'Integer', 'Prazo para baixar um arquivo do SharePoint (1 a 3600000). Padrão: 300000.', '300000'],
+    ['sharepointPickerMs', 'Integer', 'Prazo para o seletor de arquivos do SharePoint carregar antes de exibir um erro com Tentar novamente (1 a 3600000). Padrão: 20000.', '20000'],
+    ['cloudfrontMs', 'Integer', 'Prazo para atualização do cookie assinado do CloudFront (1 a 3600000). Padrão: 15000.', '15000'],
+    ['logoutRetryMs', 'Integer', 'Prazo em que um login aguarda a resposta de um logout repetido (de 1 a 3600000). Padrão: 3000.', '3000'],
+    ['codeStatusMs', 'Integer', 'Em versões posteriores à v0.9.0: prazo para uma requisição de status de um espaço de trabalho de código (1 a 3600000). Uma requisição com falha é tentada até três vezes. Padrão: 15000.', '15000'],
+    ['uploadConcurrency', 'Integer', 'Arquivos de projeto enviados simultaneamente (1 a 10). Padrão: 3.', '3'],
+  ]}
+/>
+
+- Aumente um prazo somente quando sua infraestrutura realmente precisar de mais tempo.
+- O primeiro mensagem enviada a um agente com um espaço de trabalho de código aguarda o status do espaço de trabalho. Quando todas as tentativas falham (cerca de 48 segundos com o valor padrão de `codeStatusMs`), o compositor exibe **Workspace unavailable** e a mensagem pode ser enviada sem o espaço de trabalho. O próprio servidor aguarda 10 segundos pela máquina, portanto, mantenha `codeStatusMs` acima de `10000`.
+- Após um logout incompleto, o navegador permanece desconectado até que uma nova tentativa limpe os cookies de sessão ou um novo login substitua a sessão.
+
+```yaml filename="clientLimits"
+clientLimits:
+  refreshMs: 30000
+  uploadConcurrency: 3
+```
+
+## openapi
+
+Controla se o LibreChat disponibiliza a especificação OpenAPI e a documentação interativa da API pública de Agents. Desativado por padrão (`enabled: false`), e lido somente a partir de `librechat.yaml`.
+
+<OptionTable
+  options={[
+    ['enabled', 'Boolean', 'Serve a especificação OpenAPI e a documentação da API pública de Agents. Somente YAML. Padrão: false.', 'false'],
+  ]}
+/>
+
+```yaml filename="openapi"
+openapi:
+  enabled: true
+```
+
+## sessionHandoff
+
+Permite que o proprietário de uma conversa copie a ramificação visível do chat como texto para um novo chat com outro agente. Desativado por padrão (`false`) e lido somente a partir de `librechat.yaml`.
+
+- **Fluxo do usuário:** O cabeçalho do chat exibe **Hand off session**. O proprietário escolhe um agente de destino, insere uma nova entrada, revisa a transcrição e confirma **Copy and start agent**.
+- **O que é copiado:** Somente o texto até a última mensagem do ramo é copiado para um novo chat. Arquivos, ferramentas e ramos irmãos são omitidos, e o chat original permanece inalterado.
+- **Verificando resultados:** **Verificar status** lê o resultado registrado após um recarregamento, sem copiar ou iniciar nada novamente.
+- **Elegibilidade:** Disponível apenas para os proprietários da conversa que tenham permissão para usar agentes e acesso `VIEW` ao agente de destino. Indisponível para chats de subagentes, chats de Assistants aposentados, ou quando [`modelSpecs.enforce`](/docs/configuration/librechat_yaml/object_structure/model_specs#enforce) ou `outputProtection.toolText` estiver habilitado.
+- Overrides de configuração não podem alterar `sessionHandoff`.
+
+**Padrão:** `false`
+
+```yaml filename="sessionHandoff"
+sessionHandoff: true
+```
+
+## sessionHandoffReceiptDays
+
+Define por quantos dias o LibreChat mantém um recibo de transferência de sessão para que o proprietário possa verificar o resultado após recarregar. O padrão é `7`, aceita números inteiros de `1` a `365` e é lido somente a partir de `librechat.yaml`.
+
+**Padrão:** `7`
+
+```yaml filename="sessionHandoffReceiptDays"
+sessionHandoffReceiptDays: 7
+```
+
+## skillDeletion
+
+Controla a finalização em segundo plano e a limpeza de Skills excluídas. Lido de `librechat.yaml` apenas na inicialização (`finalizationEnabled` tem padrão `false`). Consulte [Skill Deletion](/docs/configuration/librechat_yaml/object_structure/skill_sync#skill-deletion).
+
+## exhibits
+
+Configura a Biblioteca de Artefatos independente, incluindo sua origem de conteúdo separada, limites de armazenamento e versões, links públicos, builds do React, dados do MCP em tempo real, embeds e notas de marcação. Desativada por padrão (`enabled: false`). Consulte [Biblioteca de Artefatos independente](/docs/configuration/artifacts#standalone-artifact-library) para todas as subchaves e valores padrão.
+
+## visuals
+
+Limites para os visuais que os agentes desenham por conta própria, em versões posteriores à v0.9.0. Eles se aplicam apenas se a capacidade `custom_visuals` estiver ativada. Consulte [Visuais personalizados](/docs/features/visuals#turn-on-custom-visuals).
+
+<OptionTable
+  options={[
+    [
+      'custom.maxCharacters',
+      'Integer',
+      'Maior visual personalizado em caracteres, incluindo seu título (1000 a 24000). Um visual mais longo é exibido apenas com seu título e frase. Padrão: 24000.',
+      '24000',
+    ],
+    [
+      'custom.maxPerAnswer',
+      'Integer',
+      'Visuais personalizados desenhados por resposta (1 a 10). Quaisquer outros são exibidos como seu título e frase. Padrão: 2.',
+      '2',
+    ],
+    [
+      'custom.maxHeight',
+      'Integer',
+      'Altura máxima em pixels (100 a 2000). Um visual mais alto rola dentro de seu quadro. Padrão: 800.',
+      '800',
+    ],
+    [
+      'custom.silentMs',
+      'Integer',
+      'Milissegundos que um visual personalizado visível pode ficar sem responder antes de o LibreChat fechá-lo (de 1000 a 60000). Padrão: 3000.',
+      '3000',
+    ],
+  ]}
+/>
+
+```yaml filename="visuals"
+visuals:
+  custom:
+    maxCharacters: 24000
+    maxPerAnswer: 2
+    maxHeight: 800
+    silentMs: 3000
+```
+
+## mcpAppSandbox
+
+Configura a origem dedicada do sandbox, os limites de tamanho e os limites de taxa para os MCP Apps renderizados no chat. Opcional, com valores padrão integrados, e lido apenas a partir de `librechat.yaml`. Consulte [Estrutura do Objeto MCP App Sandbox](/docs/configuration/librechat_yaml/object_structure/mcp_app_sandbox).
+
+## balance
+
+Configura saldos de créditos de tokens, recargas automáticas, modos de recarga e exibição de saldo. Desativado por padrão (`enabled: false`). Consulte [Estrutura do Objeto Balance](/docs/configuration/librechat_yaml/object_structure/balance).
 
 ## Links adicionais [#additional-links]
 
@@ -1319,3 +3463,22 @@ veja: [Estrutura do Objeto Transactions](/docs/configuration/librechat_yaml/obje
 - [Estrutura do Objeto Balance](/docs/configuration/librechat_yaml/object_structure/balance)
 - [Estrutura do Objeto de Pesquisa na Web](/docs/configuration/librechat_yaml/object_structure/web_search)
 - [Estrutura do Objeto de Memória](/docs/configuration/librechat_yaml/object_structure/memory)
+
+## Sincronização de Prompts do Langfuse [#langfuse-prompt-synchronization]
+
+`langfuse.promptSync` configura a sincronização do catálogo de prompts a partir do Langfuse. Fica desativado até que o operador defina `LANGFUSE_PROMPT_SYNC_AVAILABLE=true` e um administrador autorizado habilite a chave Base armazenada em **Configurações > Integrações > Langfuse**.
+
+| Campo | Padrão | Valores aceitos |
+| --- | --- | --- |
+| `enabled` | Desativado até ser ativado em Configurações | Booleano; requer disponibilidade da implantação e uma conexão utilizável |
+| `lockLeaseMs` | `300000` | Inteiro de `60000` a `3600000`, em milissegundos, para a concessão de bloqueio de sincronização por locatário |
+| `maxPages` | `50` | Inteiro de `1` a `1000`, até 100 prompts de texto por página |
+
+- Um valor YAML sozinho não substitui a configuração Base ativa armazenada.
+- A sincronização é somente de adição (append-only). Uma execução limitada por número de páginas recomeça da página 1 em caso de nova tentativa; aumente `maxPages` para alcançar prompts além do limite. Consulte o [guia do Langfuse](/docs/configuration/langfuse#prompt-catalog).
+
+## Cache de Modelos do Catálogo do Administrador [#admin-catalog-model-cache]
+
+`endpoints.catalogModelsTtlMs` controla por quanto tempo o catálogo de escopos do Painel de Administração reutiliza as listas de modelos enquanto a configuração do endpoint não muda. O valor padrão é `120000` milissegundos (`0` a `3600000`) e é lido somente do `librechat.yaml` da implantação.
+
+Definir `0` resolve os modelos a cada leitura do catálogo, embora uma lista buscada ainda possa vir do cache separado de lista de modelos do provedor, que dura dois minutos.

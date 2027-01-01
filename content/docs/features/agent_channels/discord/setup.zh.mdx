@@ -1,0 +1,325 @@
+---
+title: 连接 Discord
+description: '部署 Discord 网关,在 LibreChat 中注册 Discord 应用,将机器人安装到服务器中,并将智能体绑定到频道。'
+icon: Settings
+---
+
+本指南介绍如何将 LibreChat 智能体连接到 Discord,涵盖四种角色:运维人员、管理员、智能体所有者和 Discord 成员。在小型部署中,一个人可以完成所有这些角色的工作。
+
+使用专为 LibreChat 配置的 Discord 应用程序。LibreChat 必须是唯一一个注册其斜杠命令的系统。
+
+## Operator:部署网关 [#operator-deploy-the-gateway]
+
+<Steps>
+<Step>
+
+**在 `librechat.yaml` 中启用 Discord。** 两个开关都必须设为 `true`,且此配置块仅适用于 `librechat.yaml`。有关所有选项,请参阅 [`channels` 参考](/docs/configuration/librechat_yaml/object_structure/agents#discord):
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      enabled: true
+      discord:
+        enabled: true
+```
+
+</Step>
+<Step>
+
+**在 API 和网关上都设置 `DISCORD_SERVICE_TOKEN`。** 它必须至少为 32 个字符，并且与 `CHANNEL_SERVICE_TOKEN` 不同。请勿将其暴露给浏览器。
+
+</Step>
+<Step>
+
+**以 Discord 模式启动网关。** 使用 `CHANNEL_PROVIDER=discord` 运行它,或使用 LibreChat 仓库中的 Docker Compose 覆盖文件:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.discord.yml --profile discord up -d
+```
+
+将 `LIBRECHAT_IMAGE_TAG` 设置为 `v0.9.0` 或更高版本;更早的稳定版本不包含 Discord。若要改为从代码检出构建镜像,请在 `--profile` 之前添加 `-f docker-compose.discord-build.yml`。
+
+网关监听容器端口 `8080`，并发布到 `127.0.0.1:3082`（可通过 `DISCORD_GATEWAY_PORT` 覆盖）。它通过 `LIBRECHAT_INTERNAL_URL` 访问 API。
+
+</Step>
+<Step>
+
+**配置您的 TLS 反向代理。** 将 HTTPS `POST /discord/<application-id>/interactions` 路由到网关,并保持原始请求体和签名请求头不变。将 `/api/channels/discord/oauth/callback` 路由到 API。
+
+将 `/api/channels/discord/control/*`、健康检查和指标接口保持为内部接口。
+
+</Step>
+<Step>
+
+**检查公共 URL 和密钥。** 将 `DOMAIN_SERVER` 和 `DOMAIN_CLIENT` 设置为您的公共地址,使用 `https`(本地主机使用 `http`),且不包含凭据、查询参数或片段标识符。
+
+这些 URL 用于构建 OAuth 重定向 URL 以及 Discord 回复中的链接。加密需要 `CREDS_KEY` 和 `CREDS_IV`,安装需要 `JWT_SECRET`。
+
+</Step>
+<Step>
+
+**验证网关就绪状态。** 网关提供 `/livez`、`/healthz`、`/readyz` 和 `/metrics` 端点。一旦网关与 API 建立连接且其监听器已启动,`/readyz` 将返回 `200`。
+
+</Step>
+</Steps>
+
+## 在边缘验证交互 [#verify-interactions-at-the-edge]
+
+Edge 验证允许网关在本地验证已签名的 Discord `PING` 挑战,并为符合条件的命令宣告直接回复,而无需先将每个请求中继转发。
+
+- **API 密钥:** 将 `DISCORD_EDGE_SIGNING_KEY` 设置为 base64 编码的 Ed25519 PKCS#8 DER 私钥。请仅在 API 端保存此私钥。
+- **网关密钥:** 将 `DISCORD_EDGE_VERIFY_KEY` 设置为与之对应的、经 base64 编码的 Ed25519 SPKI DER 公钥。
+
+推出与调优规则:
+
+- **升级顺序:** 在网关上设置 `DISCORD_EDGE_VERIFY_KEY` 之前,请先升级每个 API 副本。若未设置 `DISCORD_EDGE_VERIFY_KEY`,网关将使用标准 API 中继。
+- **降级顺序:** 在降级 API 之前,请先从网关中移除 `DISCORD_EDGE_VERIFY_KEY`,并等待最多 15 分钟,让正在进行的直接交互过期。
+- **调优:** 在 [`discord.edge`](/docs/configuration/librechat_yaml/object_structure/agents#discordedge) 下配置清单有效期、未知 ID 缓存以及重新读取的上限。
+
+## 运行外部 Discord 工作进程 [#run-external-discord-workers]
+
+默认情况下,API 进程会运行 Discord 收件箱 Worker(`discord.worker.placement: api`),该配置适用于仅使用 MongoDB 的部署。
+
+每个进程最多同时处理 `discord.worker.concurrency` 个交互(默认值为 `4`)。当某个命令失败次数达到 `discord.worker.maxAttempts`(默认值为 `5`)时,将返回失败回复,而不会一直重试直到交互令牌过期。
+
+要将 Discord 收件箱的处理工作分流到专用的工作进程中:
+
+1. 将 `librechat.yaml` 中的 `endpoints.agents.channels.discord.worker.placement: external` 进行设置。
+2. 在 API 和 worker 上启用共享的 Redis 生成流(`USE_REDIS=true` 与 `USE_REDIS_STREAMS=true`,二者共用同一个 Redis 存储与前缀)。如果外部部署使用进程本地的生成流,worker 启动将失败。
+3. 运行 `npm run discord:worker`,并使用 API 的 MongoDB、Redis、`librechat.yaml` 以及加密设置(`CREDS_KEY`、`CREDS_IV`,在密钥轮换期间还需要 `CREDS_KEY_PREVIOUS`)。该进程不绑定任何 HTTP 端口;Agent Event 投递仍保留在 API 主机上。
+4. 将 `AGENT_TRIGGERS_SELF_URL` 设置为可访问的 API 源地址,适用于 worker 运行在其他主机上,或 API 使用 `PORT=0` 的情况。当 `PORT=0` 且未设置该变量时,启动会失败。
+
+`SIGTERM` 会排空 worker 并关闭其数据库连接。MongoDB 轮询会恢复遗漏的 Redis 唤醒。所有调优选项请参阅 [`discord.worker`](/docs/configuration/librechat_yaml/object_structure/agents#discordworker) 和 [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer)。
+
+## 管理员:注册并安装应用程序 [#administrator-register-and-install-the-application]
+
+<Steps>
+<Step>
+
+**创建专用的 Discord 应用。** 在 [Discord 开发者门户](https://discord.com/developers/applications) 中,创建或选择一个专用于 LibreChat 的应用。
+
+在 **Bot** 下创建机器人并复制其 token。在 **General Information** 下复制 **Application ID**,并在 **OAuth2** 下复制 **Client secret**。
+
+</Step>
+<Step>
+
+**添加 OAuth 重定向 URL。** 在 LibreChat 中,打开 **Settings > Integrations**,在 **Discord** 上选择 **Manage**,然后选择 **Add Discord app**。在添加第一个应用之前,此按钮会以空状态显示。
+
+当 Discord 已启用(或已存在应用)且您拥有管理员权限时,才会显示该行。请从对话框中复制 **OAuth redirect URL**,并将其添加到 Discord 的 **OAuth2 > Redirects** 下。
+
+</Step>
+<Step>
+
+**需要 OAuth2 授权码模式。** 在开发者门户中，进入 **Bot** 页面，开启 **Requires OAuth2 Code Grant**。LibreChat 不接受未开启此选项的应用。
+
+</Step>
+<Step>
+
+**在 LibreChat 中保存应用凭据。** 在 **Add Discord app** 中输入 **Application ID**、可选的 **Name**、**Bot token** 和 **Client secret**，然后选择 **Save**。凭据将以加密方式存储。
+
+要稍后更新凭据,请在应用上选择 **Manage**,然后点击 **Credentials** 旁边的 **Manage**;将某个字段留空即可保留其已保存的值。其他管理员可以通过输入现有应用的 bot token 来接管该应用。
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-add-app-light.webp"
+  dark="/images/features/agent_channels/discord-add-app-dark.webp"
+  alt="添加 Discord 应用对话框,显示可复制的 OAuth 重定向 URL,包含应用 ID、可选名称、Bot token 和 Client secret 字段,以及取消和保存按钮"
+  width={512}
+/>
+
+</Step>
+<Step>
+
+**设置 Interactions Endpoint URL。** 在开发者门户中,将 **Interactions Endpoint URL** 设置为 `https://<your public host>/discord/<application-id>/interactions`。
+
+在 LibreChat 中保存应用后执行此操作。Discord 在保存时会发送签名的验证请求,只有已注册的应用才能由网关进行响应。
+
+</Step>
+<Step>
+
+**注册斜杠命令。** 返回 LibreChat,在应用中选择 **Manage**,然后点击 **Slash commands** 旁边的 **Register commands**。LibreChat 会注册 `/link`、`/status` 和 `/ask`。
+
+如果对话框提示存在冲突,请在开发者门户中删除或重命名该命令(或使用专用应用),然后重新注册。
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-register-commands-light.webp"
+  dark="/images/features/agent_channels/discord-register-commands-dark.webp"
+  alt="支持机器人应用对话框,包含可复制的应用 ID、带有“注册命令”按钮的斜杠命令、带有“管理”按钮的凭据、带有“连接服务器”的服务器,以及“移除应用”"
+  width={512}
+/>
+
+</Step>
+<Step>
+
+**连接 Discord 服务器。** 选择 **Connect a server**,然后点击 **Open in Discord**。选择一个你是所有者,或拥有 **Manage Server** 或 **Administrator** 权限的服务器。
+
+当流程完成后,结果页面会确认服务器已添加,并将其列在 **Servers** 下。对话框操作按钮在滚动时保持可见。
+
+</Step>
+</Steps>
+
+取消、断开连接与会话规则:
+
+- **已取消安装:** 在 Discord 中取消后,页面顶部会显示通知 **Discord did not approve the connection.**,并关闭对话框。选择 **Connect a server** 即可重新尝试。
+- **断开连接或移除:** 在服务器上选择 **Disconnect**,然后确认 **Disconnect server?** 以停止其渠道绑定。选择 **Remove app** 可删除已保存的凭据,并停止其所有服务器中的智能体。
+- **浏览器会话要求:** 服务器安装仅在启动安装的同一浏览器中完成,且需保持同一用户处于登录状态。如果会话结束或其他人登录,请重新登录并重新开始。
+
+## Agent 所有者:绑定渠道 [#agent-owner-bind-a-channel]
+
+在 Discord 中,请为机器人在每个需要绑定的频道中授予**查看频道**权限,包括频道覆盖设置。默认情况下,安装时不会请求其他任何权限。
+
+要绑定或解绑频道，您需要同时具备 [Discord 管理员权限](/docs/features/agent_channels/discord#who-does-what) 以及对该代理的 **共享** 访问权限。
+
+<Steps>
+<Step>
+
+**打开智能体的 Discord 渠道设置。** 在智能体构建器中打开已保存的智能体。在 **Channels** 下,选择 **+ Add**,然后选择 **Discord**(或选择 **Manage Discord channels**)。
+
+**Manage Discord channels** 仅在至少设置了一个您可以读取的 Discord 应用后才会出现；在此之前，Discord 位于 **+ Add** 之下。当 Discord 被禁用或您无法管理 Discord 应用时，这两项均会被隐藏。
+
+在 v0.9.0 之后的版本中,只有当至少有一个应用没有报告令牌错误时,完整的智能体页面才会显示 **Manage Discord channels**。而在 v0.9.0 中,只要列出任意一个应用即可显示。
+
+</Step>
+<Step>
+
+**选择服务器和频道。** 选择 **Discord 服务器**,然后粘贴 **Discord 频道链接或 ID**。在 Discord 中,右键点击文字频道,选择 **复制频道链接**。
+
+</Step>
+<Step>
+
+**验证并分配。** LibreChat 会检查该渠道。当机器人可以查看该渠道且没有其他代理占用它时,状态会显示为 **Available**;选择 **Assign**。
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-bind-channel-light.webp"
+  dark="/images/features/agent_channels/discord-bind-channel-dark.webp"
+  alt="Agent Builder 中的 Discord 频道对话框，显示分配给此代理的频道、已选择的 Discord 服务器 Acme Demo、状态为 Available 的已粘贴 Discord 频道链接，以及 Assign 按钮"
+  width={576}
+/>
+
+</Step>
+</Steps>
+
+I need the actual document content to translate. Your message contains only the instruction "Special cases:" with no text following it. Please paste the LibreChat documentation (Markdown/MDX) you'd like translated, and I'll return the 简体中文 translation following the rules above.
+
+- **替换分配:** 每个频道只承载一个智能体。若要替换其他智能体,您需要对两个智能体都拥有**共享**权限;选择**替换分配**并确认。
+- **移除分配:** 选择一个已绑定的频道,点击 **Remove assignment**(移除分配),然后确认 **Remove assignment?**。
+
+Note: Per the terminology rules, I kept the UI labels "Remove assignment" and "Remove assignment?" untranslated, since they appear as literal interface text in bold; I've left them in English so they match the actual UI strings.
+- **尚未连接服务器:** 对话框提供**打开 Discord 设置**选项,以便管理员在**设置 > 集成**中连接服务器。
+
+## 选择成员的关联方式 [#choose-how-members-link]
+
+`/link` 用于证明 Discord 成员与批准该请求的 LibreChat 浏览器用户是同一人。请在 [`discord.linking`](/docs/configuration/librechat_yaml/object_structure/agents#discordlinking) 中进行配置。有关成员操作流程，请参阅 [在 Discord 中使用智能体](/docs/features/agent_channels/discord/using_discord#link-your-account)。
+
+- **`oauth`(默认):** 在 LibreChat 中完成授权后,Discord 会请求 `identify` 权限范围。只有运行过 `/link` 的同一 Discord 账号才能激活该关联;其他任何账号都会取消关联。它复用 `/api/channels/discord/oauth/callback`,因此无需额外的 Developer Portal 设置。
+- **`modal_pin`:** 适用于无法在浏览器中完成 Discord 登录的成员，例如在共享或受限设备上。成员在 LibreChat 中批准后，LibreChat 会显示一个六位代码，供其在仅本人可打开的 Discord 表单中输入。`pinAttempts` 设置用于限制每次请求的错误代码次数（默认为 `5`）；若最后一次尝试时输入错误代码，则该请求会被取消。
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        linking:
+          mode: modal_pin
+          pinAttempts: 5
+```
+
+<Callout type="warning" title="代码可以共享">
+在 `modal_pin` 模式下,仍有人可能被说服,把自己的验证码读给他人听。这样一来,其 LibreChat 账户就会与另一人的 Discord 账户关联起来。请告知用户切勿分享验证码;凡是成员可以在浏览器中登录 Discord 的场景,优先使用 `oauth`。
+</Callout>
+
+代码按钮和表单直接由 API 响应,无需经过网关队列。
+
+## 限制管理请求 [#limit-management-requests]
+
+在 [`discord.management`](/docs/configuration/librechat_yaml/object_structure/agents#discordmanagement) 下配置每个管理器的读取和写入速率限制、可选的元数据缓存,以及每进程的拒绝记忆(以便无效令牌不会在每次读取时都被重试):
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        management:
+          readsPerMinute: 15
+          writesPerMinute: 30
+          metadataCacheMs: 45000
+          refusalMemoryMs: 10000
+          refusalMemorySize: 4096
+```
+
+- **默认值与禁用:** 有关默认值、取值范围以及使用 `0` 禁用单项限制的说明,请参阅 [`discord.management`](/docs/configuration/librechat_yaml/object_structure/agents#discordmanagement)。
+- **计数存储:** 当启用 `USE_REDIS` 时,计数器使用 Redis。若计数存储不可用,请求会被放行而非拒绝。被限流的用户会看到 **Too many requests. Try again in a moment.**
+- **REST 读取并发:** 按凭证限制跨工作进程的机器人 REST 读取并发数,该设置位于 [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) 下,同时也涵盖熔断器和节流相关选项。
+
+## 监控 Discord [#monitor-discord]
+
+结构化日志:
+
+- LibreChat 为每个决策输出一条 `info` 日志行:`discord.ingress.decision`(`path`:`ping`、`fast`、`durable` 或 `refused`)、`discord.worker.decision` 和 `discord.delivery.outcome`。
+- 每条日志都包含 `correlationId`(交互 ID)、应用 ID,以及固定的 `reason` 代码(例如 `bad_signature`、`timestamp_skew` 或 `rate_limited`)。日志不包含提示词、令牌、消息内容,也不包含用户、服务器或频道 ID。
+- 网关会记录 `discord_ingress_relayed` 日志，并带有匹配的 `traceId`。
+
+Prometheus 指标(设置了 `METRICS_SECRET` 时):
+
+- **API `/metrics`:** 新增 `discord_ingress_requests_total`、`discord_ingress_latency_seconds`、`discord_worker_queue_lag_seconds`、`discord_worker_active_leases`、`discord_delivery_outcomes_total`、`discord_pacer_ratelimit_waits_total` 和 `discord_pacer_invalid_requests_total`。
+- **Gateway `/metrics`：** 新增 `channel_gateway_discord_interactions_total` 和 `channel_gateway_discord_relay_seconds`。需要 `Authorization: Bearer <METRICS_SECRET>`，如果网关上未设置该值则返回 `401`（Docker Compose 覆盖配置会传递 `METRICS_SECRET`）。
+
+网关请求体读取限制:
+
+- 网关在占用调度槽位之前会先读取每个请求的请求体。
+- 将 `INGRESS_SOURCE_READERS` 和 `INGRESS_READERS` 设置为限制每个源地址以及整体的并发读取数(默认值:分别为 `ingress.ingressConcurrency` 的 `2x` 和 `4x`)。
+- 设置 `INGRESS_READ_TIMEOUT_MS` 可限制请求体的读取时间(默认值为 `ingress.interactionTimeoutMs` 的一半)。在反向代理后方、多个请求共享同一源 IP 的情况下,请提高 `INGRESS_SOURCE_READERS` 的值。
+
+## 升级和轮换密钥 [#upgrade-and-rotate-keys]
+
+Bot 令牌、客户端密钥和排队中的交互会使用由 `CREDS_KEY` 派生的密钥进行加密封存，并与其对应的记录绑定。
+
+升级时,先停止网关,等待队列排空,然后替换 API。请勿在同一次重启中轮换 `CREDS_KEY`。
+
+<Callout type="warning" title="CREDS_KEY 保护的不仅仅是 Discord">
+`CREDS_KEY` 还用于加密用户 API 密钥、插件和 MCP 凭据、已连接的账户及 OAuth 令牌、Slack 令牌、已存储的管理员覆盖密钥，以及双因素登录密钥。上述内容均没有对应的旧密钥读取机制。
+
+更改 `CREDS_KEY` 会导致这些已存储的值无法读取。用户必须重新保存 API 密钥和已连接的账户，必须重置双因素登录，并且需要重新输入已存储的渠道或管理员密钥。仅当不存在此类数据时才轮换密钥；或者，您可以在事后重新输入这些数据并重置双因素登录。
+</Callout>
+
+要为 Discord 轮换 `CREDS_KEY`:
+
+<Steps>
+<Step>
+
+**停止网关并清空队列。** 等待排队中的交互完成或过期(最长 15 分钟)。
+
+</Step>
+<Step>
+
+**添加 `CREDS_KEY_PREVIOUS` 并设置新的 `CREDS_KEY`。** 将当前的 `CREDS_KEY` 复制到 `CREDS_KEY_PREVIOUS` 中,然后将 `CREDS_KEY` 设置为新的 64 位十六进制密钥,接着重启 LibreChat 并启动网关。
+
+Discord 会使用任一密钥解密已加密的值，并使用 `CREDS_KEY` 对新值进行加密。
+
+</Step>
+<Step>
+
+**重新封存每个 Discord 应用。** 在 **Settings > Integrations > Discord** 中,打开每个应用,点击 **Credentials** 旁边的 **Manage**,然后在凭据字段留空的情况下保存。
+
+凭据会使用新密钥重新封装,同时已注册的命令和已关联的账户将继续正常工作。
+
+</Step>
+<Step>
+
+**删除 `CREDS_KEY_PREVIOUS`。** 在所有应用保存完成且 `discord.inbox.retentionMs`(默认为 24 小时)已经过去之后,删除 `CREDS_KEY_PREVIOUS` 并重启。
+
+</Step>
+</Steps>
+
+`CREDS_KEY_PREVIOUS` 设置时必须是 64 个字符的十六进制密钥。任何其他值都会导致 Discord 无法读取已存储的数据，直到问题修复为止。
+
+## 后续步骤 [#next-steps]
+
+<Cards num={2}>
+  <Card title="在 Discord 中使用智能体" href="/docs/features/agent_channels/discord/using_discord" arrow>
+    关联账户，然后向智能体提问。
+  </Card>
+  <Card title="安全与权限" href="/docs/features/agent_channels/security" arrow>
+    关联账户的作用及其不包含的权限。
+  </Card>
+</Cards>

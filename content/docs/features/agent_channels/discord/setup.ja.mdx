@@ -1,0 +1,325 @@
+---
+title: Discord を接続
+description: >-
+  Discord ゲートウェイをデプロイし、LibreChat に Discord
+  アプリケーションを登録し、サーバーにボットをインストールして、エージェントをチャンネルにバインドします。
+icon: Settings
+---
+
+このガイドでは、LibreChat のエージェントを Discord に接続する方法を、4 つの役割(オペレーター、管理者、エージェントオーナー、Discord メンバー)ごとに説明します。小規模な環境であれば、1 人ですべての役割を担当することもできます。
+
+LibreChat 専用の Discord アプリケーションを使用してください。スラッシュコマンドを登録するのは LibreChat のみでなければなりません。
+
+## オペレーター: ゲートウェイをデプロイする [#operator-deploy-the-gateway]
+
+<Steps>
+<Step>
+
+**`librechat.yaml` で Discord を有効にします。** 両方のスイッチを `true` にする必要があり、このブロックは `librechat.yaml` 専用です。利用可能なすべてのオプションについては [`channels` リファレンス](/docs/configuration/librechat_yaml/object_structure/agents#discord) を参照してください。
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      enabled: true
+      discord:
+        enabled: true
+```
+
+</Step>
+<Step>
+
+**`DISCORD_SERVICE_TOKEN` を API とゲートウェイの両方に設定してください。** 32 文字以上であり、`CHANNEL_SERVICE_TOKEN` とは異なる値である必要があります。ブラウザには公開しないようにしてください。
+
+</Step>
+<Step>
+
+**Discord モードでゲートウェイを起動します。** `CHANNEL_PROVIDER=discord` を指定して実行するか、LibreChat リポジトリにある Docker Compose オーバーレイを使用してください:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.discord.yml --profile discord up -d
+```
+
+`LIBRECHAT_IMAGE_TAG` を `v0.9.0` 以降に設定してください。それより前の安定版リリースには Discord が含まれていません。チェックアウトからイメージをビルドする場合は、`--profile` の前に `-f docker-compose.discord-build.yml` を追加してください。
+
+ゲートウェイはコンテナのポート `8080` で待ち受け、`127.0.0.1:3082` で公開します(`DISCORD_GATEWAY_PORT` で上書き可能)。API へは `LIBRECHAT_INTERNAL_URL` を通じて接続します。
+
+</Step>
+<Step>
+
+**TLS リバースプロキシを設定します。** HTTPS の `POST /discord/<application-id>/interactions` をゲートウェイへルーティングし、生のリクエストボディと署名ヘッダーは変更しないでください。`/api/channels/discord/oauth/callback` は API へルーティングします。
+
+`/api/channels/discord/control/*`、ヘルスチェック、メトリクスは内部向けに保ってください。
+
+</Step>
+<Step>
+
+**公開URLとシークレットを確認する。** `DOMAIN_SERVER` と `DOMAIN_CLIENT` を、公開アドレスに設定してください。`https` を使用し(localhost の場合は `http`)、認証情報、クエリ、フラグメントは含めないでください。
+
+これらのURLは、OAuthのリダイレクトURLとDiscordの返信内のリンクを構成します。暗号化には`CREDS_KEY`と`CREDS_IV`が必要であり、インストールには`JWT_SECRET`が必要です。
+
+</Step>
+<Step>
+
+**ゲートウェイの準備状態を確認します。** ゲートウェイは `/livez`、`/healthz`、`/readyz`、`/metrics` を公開します。`/readyz` は、ゲートウェイが API に接続でき、そのリスナーが起動している時点で `200` を返します。
+
+</Step>
+</Steps>
+
+## エッジでのやり取りを検証する [#verify-interactions-at-the-edge]
+
+Edge verification（エッジ検証）により、ゲートウェイは署名付きの Discord `PING` チャレンジをローカルで検証でき、対象となるコマンドについては、すべてのリクエストを先に中継することなく直接応答を返すことができます。
+
+- **API キー:** `DISCORD_EDGE_SIGNING_KEY` に、base64 エンコードされた Ed25519 PKCS#8 DER 秘密鍵を設定します。この秘密鍵は API 側だけで保持してください。
+- **ゲートウェイキー:** `DISCORD_EDGE_VERIFY_KEY` に、対応する base64 エンコードされた Ed25519 SPKI DER 公開鍵を設定します。
+
+ロールアウトとチューニングのルール:
+
+- **アップグレードの順序:** ゲートウェイで `DISCORD_EDGE_VERIFY_KEY` を設定する前に、すべての API レプリカをアップグレードしてください。`DISCORD_EDGE_VERIFY_KEY` が設定されていない場合、ゲートウェイは標準の API リレーを使用します。
+- **ダウングレードの順序:** APIをダウングレードする前に、ゲートウェイから `DISCORD_EDGE_VERIFY_KEY` を削除し、アクティブなダイレクトインタラクションが期限切れになるまで最大15分間待ってください。
+- **チューニング:** マニフェストの有効期間、未知IDのキャッシュ、再読み込みの上限は、[`discord.edge`](/docs/configuration/librechat_yaml/object_structure/agents#discordedge) で設定します。
+
+## 外部の Discord ワーカーを実行する [#run-external-discord-workers]
+
+デフォルトでは、API プロセスが Discord の受信ボックスワーカー(`discord.worker.placement: api`)を実行します。これは MongoDB のみのデプロイ環境でも動作します。
+
+各プロセスは、`discord.worker.concurrency`(デフォルトは`4`)までのインタラクションを同時に処理します。`discord.worker.maxAttempts`(デフォルトは`5`)回失敗したコマンドは、インタラクショントークンが期限切れになるまで再試行する代わりに、失敗の返信を返します。
+
+Discord の受信トレイ処理を専用のワーカープロセスに分散するには:
+
+1. `librechat.yaml` で `endpoints.agents.channels.discord.worker.placement: external` を設定してください。
+2. API と worker の両方で、共有 Redis 生成ストリームを有効にしてください(`USE_REDIS=true` および `USE_REDIS_STREAMS=true` を設定し、同じ Redis ストアとプレフィックスを共有します)。外部配置でプロセスローカルの生成ストリームが使用されている場合、worker の起動は失敗します。
+3. `npm run discord:worker` を、API と同じ MongoDB、Redis、`librechat.yaml`、および暗号化設定（`CREDS_KEY`、`CREDS_IV`、およびキーのローテーション中は `CREDS_KEY_PREVIOUS`）を使用して実行します。HTTP ポートはバインドしません。Agent Event の配信は API ホスト上に留まります。
+4. `AGENT_TRIGGERS_SELF_URL` には、ワーカーが別のホストで動作している場合、または API が `PORT=0` を使用している場合に、到達可能な API のオリジンを設定してください。`PORT=0` の場合、これを設定しないとスタートアップに失敗します。
+
+`SIGTERM` はワーカーをドレイン（処理中のジョブを完了させる）し、そのデータベース接続を閉じます。MongoDB のポーリングにより、取りこぼした Redis のウェイクアップを回復します。すべてのチューニングオプションについては、[`discord.worker`](/docs/configuration/librechat_yaml/object_structure/agents#discordworker) および [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) を参照してください。
+
+## 管理者: アプリケーションの登録とインストール [#administrator-register-and-install-the-application]
+
+<Steps>
+<Step>
+
+**Discord 専用アプリを作成します。** [Discord Developer Portal](https://discord.com/developers/applications) で、LibreChat 専用のアプリケーションを新規作成するか、既存のものを選択してください。
+
+**Bot**で、ボットを作成しトークンをコピーします。**General Information**で**Application ID**をコピーし、**OAuth2**で**Client secret**をコピーします。
+
+</Step>
+<Step>
+
+**OAuth リダイレクト URL を追加する。** LibreChat で **Settings > Integrations** を開き、**Discord** の **Manage** を選択してから、**Add Discord app** を選択します。最初のアプリを追加する前は、このボタンは空の状態で表示されます。
+
+この行は、Discordが有効になっている(またはアプリが存在する)場合で、かつ管理者権限を持っている場合にのみ表示されます。ダイアログから**OAuthリダイレクトURL**をコピーし、Discordの**OAuth2 > Redirects**に追加してください。
+
+</Step>
+<Step>
+
+**OAuth2 Code Grantを必須にする。** Developer Portalの**Bot**で、**Requires OAuth2 Code Grant**をオンにします。LibreChatは、これが設定されていないアプリケーションを拒否します。
+
+</Step>
+<Step>
+
+**LibreChat でアプリの認証情報を保存します。** **Add Discord app** で **Application ID**、任意の **Name**、**Bot token**、**Client secret** を入力し、**Save** を選択します。認証情報は暗号化されて保存されます。
+
+後で認証情報を更新するには、アプリの **Manage** を選択し、次に **Credentials** の横にある **Manage** を選択します。フィールドを空欄のままにすると、保存されている値が維持されます。別の管理者は、既存のアプリのボットトークンを入力することで、そのアプリを引き継ぐことができます。
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-add-app-light.webp"
+  dark="/images/features/agent_channels/discord-add-app-dark.webp"
+  alt="「Add Discord app」ダイアログ。コピー可能なOAuthリダイレクトURL、Application ID、任意のName、Bot token、Client secretの入力欄、およびCancelとSaveボタンが表示されている"
+  width={512}
+/>
+
+</Step>
+<Step>
+
+**Interactions Endpoint URL を設定します。** Developer Portal で、**Interactions Endpoint URL** を `https://<your public host>/discord/<application-id>/interactions` に設定します。
+
+LibreChat で アプリを保存した後に、この手順を行ってください。Discord は保存時に署名付きの検証リクエストを送信しますが、ゲートウェイが応答できるのは登録済みのアプリケーションに対してのみです。
+
+</Step>
+<Step>
+
+**スラッシュコマンドを登録する。** LibreChat に戻り、アプリの **Manage** を選択し、**Slash commands** の横にある **Register commands** を選択します。LibreChat は `/link`、`/status`、`/ask` を登録します。
+
+もしダイアログで競合が報告された場合は、Developer Portal でそのコマンドを削除するか名前を変更してから（または専用のアプリを使用して）、再度登録してください。
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-register-commands-light.webp"
+  dark="/images/features/agent_channels/discord-register-commands-dark.webp"
+  alt="Support Bot アプリケーションダイアログ。コピー可能なアプリケーションID、「コマンドを登録」ボタンのあるスラッシュコマンド、「管理」ボタンのある資格情報、「サーバーを接続」のあるサーバー、「アプリを削除」を表示。"
+  width={512}
+/>
+
+</Step>
+<Step>
+
+**Discordサーバーを接続する。** **Connect a server** を選択し、次に **Open in Discord** を選択します。あなたがオーナーであるか、**Manage Server** または **Administrator** の権限を持つサーバーを選択してください。
+
+フローが完了すると、結果ページにサーバーが登録されたことが表示され、**Servers** の一覧にそのサーバーが追加されます。ダイアログの操作ボタンは、スクロールしても表示されたままです。
+
+</Step>
+</Steps>
+
+キャンセル、切断、およびセッションのルール:
+
+- **キャンセルされたインストール:** Discord でキャンセルすると、上部の通知に **Discord did not approve the connection.** と表示され、ダイアログが閉じます。もう一度試すには **Connect a server** を選択してください。
+- **切断または削除:** サーバーで **切断** を選択し、**サーバーを切断しますか？** で確認すると、そのチャネルバインディングが停止します。**アプリを削除** を選択すると、保存された認証情報が削除され、そのすべてのサーバーのエージェントが停止します。
+- **ブラウザセッションの要件:** サーバーのインストールは、開始したブラウザーで、同じユーザーがサインインした状態のときにのみ完了します。セッションが終了した場合、または別のユーザーがサインインした場合は、再度サインインしてやり直してください。
+
+## Agent owner: チャンネルをバインドする [#agent-owner-bind-a-channel]
+
+Discordで、バインドしたいすべてのチャンネルについて、チャンネルの権限上書きを含めてボットに**チャンネルを見る**権限を付与してください。インストール時には、デフォルトでは他の権限は要求されません。
+
+チャンネルのバインドやバインド解除を行うには、[Discordの管理者権限](/docs/features/agent_channels/discord#who-does-what)と、エージェントに対する**共有**アクセス権の両方が必要です。
+
+<Steps>
+<Step>
+
+**Agent のDiscordチャンネル設定を開く。** Agent Builderで保存済みの Agent を開きます。**Channels** の下にある **+ Add** を選択し、**Discord** を選ぶか（または **Manage Discord channels** を選択）してください。
+
+**Manage Discord channels** は、読み取り可能な Discord アプリが少なくとも 1 つ設定されるまで表示されません。それまでは Discord は **+ Add** の下に表示されたままです。Discord が無効になっている場合、または Discord アプリケーションを管理できない場合は、どちらも非表示になります。
+
+v0.9.0 以降のリリースでは、フルエージェントページに **Manage Discord channels** が表示されるのは、トークンエラーが報告されていないアプリが少なくとも1つある場合のみです。v0.9.0 では、一覧に表示されているアプリが1つあれば十分でした。
+
+</Step>
+<Step>
+
+**サーバーとチャンネルを選択します。** **Discordサーバー**を選び、**Discordチャンネルのリンクまたは ID** を貼り付けます。Discordでテキストチャンネルを右クリックし、**Copy Channel Link** を選択します。
+
+</Step>
+<Step>
+
+**確認と割り当て。** LibreChat はチャンネルを確認します。ボットがそのチャンネルを閲覧でき、他のエージェントがそれを保持していない場合、ステータスに **Available** と表示されるので、**Assign** を選択します。
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-bind-channel-light.webp"
+  dark="/images/features/agent_channels/discord-bind-channel-dark.webp"
+  alt="エージェントビルダーのDiscordチャンネルダイアログ。このエージェントに割り当てられたチャンネル、選択されたDiscordサーバー「Acme Demo」、ステータスが「Available」であるDiscordチャンネルリンクの貼り付け、および「Assign」ボタンを表示しています。"
+  width={576}
+/>
+
+</Step>
+</Steps>
+
+I'm sorry, but there's no document content included in your message after "Special cases:" to translate. Could you please paste the Markdown or MDX text you'd like translated into 日本語?
+
+- **チャンネルへの割り当ての置き換え:** 各チャンネルには1つのエージェントが割り当てられます。別のエージェントに置き換えるには、両方のエージェントに対する **共有** アクセス権が必要です。**割り当てを置き換える** を選択し、確認してください。
+- **割り当ての削除:** バインドされたチャネルを選択し、**割り当てを削除**を選択して、**割り当てを削除しますか?**と表示されたら確定します。
+- **サーバーが未接続の場合:** ダイアログには **Open Discord settings** が表示されます。管理者はこれをクリックして、**Settings > Integrations** でサーバーを接続できます。
+
+## メンバーのリンク方法を選択する [#choose-how-members-link]
+
+`/link` は、Discord のメンバーと承認を行う LibreChat のブラウザユーザーが同一人物であることを証明します。これは [`discord.linking`](/docs/configuration/librechat_yaml/object_structure/agents#discordlinking) で設定します。メンバー側の操作手順については、[Discord でエージェントを使用する](/docs/features/agent_channels/discord/using_discord#link-your-account) を参照してください。
+
+- **`oauth`(デフォルト):** LibreChat での承認後、Discord は `identify` スコープを要求します。リンクは、`/link` を実行したのと同じ Discord アカウントで承認された場合にのみ有効になります。それ以外のアカウントの場合、リンクはキャンセルされます。`/api/channels/discord/oauth/callback` を再利用するため、追加の Developer Portal 設定は不要です。
+- **`modal_pin`:** Discord の認証をブラウザで完了できないメンバー（共有端末やロックダウンされた端末など）向けの方法です。メンバーが LibreChat で承認すると、LibreChat に 6 文字のコードが表示されます。そのコードを、本人だけが開ける Discord のフォームに入力します。`pinAttempts` 設定では、リクエストごとに誤ったコードを入力できる回数を制限します（デフォルトは `5`）。最後の試行で誤ったコードを入力すると、そのリクエストはキャンセルされます。
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        linking:
+          mode: modal_pin
+          pinAttempts: 5
+```
+
+<Callout type="warning" title="コードは共有できます">
+`modal_pin` モードでは、コードを別の人に読み上げるよう誰かに説得される可能性が依然としてあります。その場合、その人の LibreChat アカウントが、別の人の Discord アカウントにリンクされてしまいます。ユーザーには、コードを決して共有しないよう伝えてください。また、メンバーがブラウザーで Discord にサインインできる場合は、可能な限り `oauth` を優先してください。
+</Callout>
+
+コードボタンとフォームは、ゲートウェイのキューに入る前に API が直接応答します。
+
+## 利用制限の管理リクエスト [#limit-management-requests]
+
+次の内容を設定する: [`discord.management`](/docs/configuration/librechat_yaml/object_structure/agents#discordmanagement) の下で、マネージャーごとの読み取り・書き込みレート制限、任意のメタデータキャッシュ、およびプロセスごとの拒否メモリ(不正なトークンが読み取りのたびに再試行されないようにする)を設定する。
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        management:
+          readsPerMinute: 15
+          writesPerMinute: 30
+          metadataCacheMs: 45000
+          refusalMemoryMs: 10000
+          refusalMemorySize: 4096
+```
+
+- **デフォルト値と無効化:** デフォルト値、設定可能な範囲、および個別の制限を`0`で無効にする方法については、[`discord.management`](/docs/configuration/librechat_yaml/object_structure/agents#discordmanagement)を参照してください。
+- **カウンターの保存:** `USE_REDIS` が有効な場合、カウンターは Redis を使用します。カウンターストアが利用できない場合、リクエストは拒否されずに許可されます。レート制限を受けたユーザーには **Too many requests. Try again in a moment.** と表示されます。
+- **REST 読み取りの同時実行数:** 認証情報ごとのボットの REST 読み取りの同時実行数を、ワーカー間で [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) の下で上限設定します。このオプションでは、サーキットブレーカーとペーシングのオプションも設定できます。
+
+## Discord の監視 [#monitor-discord]
+
+構造化ログ:
+
+- LibreChat は決定ごとに 1 行の `info` ログを出力します: `discord.ingress.decision`(`path`: `ping`、`fast`、`durable`、または `refused`)、`discord.worker.decision`、`discord.delivery.outcome`。
+- 各ログには `correlationId`(インタラクションID)、アプリケーションID、そして固定の `reason` コード(`bad_signature`、`timestamp_skew`、`rate_limited` など)が含まれます。ログにはプロンプト、トークン、メッセージ内容、ユーザー、サーバー、チャンネルのIDは含まれません。
+- ゲートウェイは、一致する`traceId`とともに`discord_ingress_relayed`をログに記録します。
+
+Prometheus メトリクス(`METRICS_SECRET` が設定されている場合):
+
+- **API `/metrics`:** `discord_ingress_requests_total`、`discord_ingress_latency_seconds`、`discord_worker_queue_lag_seconds`、`discord_worker_active_leases`、`discord_delivery_outcomes_total`、`discord_pacer_ratelimit_waits_total`、`discord_pacer_invalid_requests_total` を追加します。
+- **Gateway `/metrics`:** Adds `channel_gateway_discord_interactions_total` and `channel_gateway_discord_relay_seconds`. Requires `Authorization: Bearer <METRICS_SECRET>` and returns `401` if unset on the gateway (the Docker Compose overlay passes `METRICS_SECRET` through).
+
+ゲートウェイのボディ読み取り上限:
+
+- ゲートウェイは、ディスパッチスロットを確保する前に、各リクエストのボディを読み取ります。
+- `INGRESS_SOURCE_READERS` と `INGRESS_READERS` を設定することで、送信元アドレスごと、および全体の同時読み取り数の上限を設定できます(デフォルトは `ingress.ingressConcurrency` の `2x` と `4x`)。
+- `INGRESS_READ_TIMEOUT_MS` を設定すると、ボディの読み取り時間の上限を指定できます(デフォルト: `ingress.interactionTimeoutMs` の半分)。リバースプロキシの背後にあり、複数のリクエストが同一の送信元 IP を共有している場合は、`INGRESS_SOURCE_READERS` を引き上げてください。
+
+## キーのアップグレードとローテーション [#upgrade-and-rotate-keys]
+
+Bot トークン、クライアントシークレット、およびキューに入ったインタラクションは、`CREDS_KEY` から導出された鍵で封印され、それぞれのレコードに紐付けられます。
+
+アップグレードの際は、ゲートウェイを停止し、キューが空になるのを待ってから API を置き換えてください。同じ再起動の中で `CREDS_KEY` をローテーションしないでください。
+
+<Callout type="warning" title="CREDS_KEY は Discord だけでなく、それ以上のものを保護します">
+`CREDS_KEY` は、ユーザーの API キー、プラグインおよび MCP の認証情報、接続済みアカウント、OAuth トークン、Slack トークン、保存された管理者による上書きシークレット、二要素認証のサインインシークレットも暗号化します。これらのいずれにも、以前のキーを読み取る仕組みはありません。
+
+`CREDS_KEY`を変更すると、それらの値は読み取れなくなります。ユーザーはAPIキーと連携アカウントを保存し直す必要があり、二要素認証のサインインをリセットしなければならず、保存済みのチャンネルや管理者のシークレットを再入力する必要があります。そのようなデータが存在しない場合にのみローテーションしてください。または、後で再入力して二要素認証のサインインをリセットすることもできます。
+</Callout>
+
+Discord向けに`CREDS_KEY`をローテーションするには:
+
+<Steps>
+<Step>
+
+**ゲートウェイを停止し、キューを空にします。** キューに入っているインタラクションが完了するか期限切れになるまで待ちます(最長15分)。
+
+</Step>
+<Step>
+
+**`CREDS_KEY_PREVIOUS` を追加し、新しい `CREDS_KEY` を設定します。** 現在の `CREDS_KEY` を `CREDS_KEY_PREVIOUS` にコピーし、`CREDS_KEY` を新しい 64 文字の 16 進数キーに設定してから、LibreChat を再起動し、ゲートウェイを起動します。
+
+Discord は、どちらのキーで暗号化された値も読み取ることができ、新しい値は `CREDS_KEY` で暗号化します。
+
+</Step>
+<Step>
+
+**すべての Discord アプリケーションを再シールしてください。** **Settings > Integrations > Discord** で各アプリを開き、**Credentials** の横にある **Manage** を選択し、認証情報のフィールドを空欄にして保存します。
+
+認証情報は新しいキーで再暗号化され、登録済みのコマンドおよびリンク済みアカウントは引き続き動作します。
+
+</Step>
+<Step>
+
+**`CREDS_KEY_PREVIOUS` を削除してください。** すべてのアプリを保存し、`discord.inbox.retentionMs`(デフォルトでは24時間)が経過した後、`CREDS_KEY_PREVIOUS` を削除して再起動してください。
+
+</Step>
+</Steps>
+
+`CREDS_KEY_PREVIOUS` は、設定する場合は 64 文字の 16 進数キーである必要があります。それ以外の値を設定すると、修正されるまで Discord が保存済みのデータを読み取れなくなります。
+
+## 次のステップ [#next-steps]
+
+<Cards num={2}>
+  <Card title="Discord でエージェントを使う" href="/docs/features/agent_channels/discord/using_discord" arrow>
+    アカウントをリンクして、エージェントに質問してください。
+  </Card>
+  <Card title="セキュリティと権限" href="/docs/features/agent_channels/security" arrow>
+    リンクすることで付与されるもの、されないもの。
+  </Card>
+</Cards>

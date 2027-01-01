@@ -1,15 +1,296 @@
 ---
-title: メッセージフィルターオブジェクトの構造
+title: コンテンツフィルターオブジェクトの構造
+seoTitle: librechat.yaml コンテンツフィルター設定
+description: >-
+  librechat.yaml で機密コンテンツをブロック、監査、またはリダクトするフィルター設定:
+  パターンルール、対象ソースとフィールド、制限、および旧式の messageFilter
 icon: ShieldAlert
 ---
 
 ## 概要 [#overview]
 
-`messageFilter` オブジェクトは、サーバーサイドのメッセージフィルターを設定します。v1.3.13 では、サポートされているフィルタータイプは `messageFilter.pii` です。
+LibreChat は、サーバー側のコンテンツ保護設定を3種類提供しています:
 
-`messageFilter.pii` は、送信されたメッセージテキストがモデレーション、モデルへのリクエスト、またはメッセージの永続化に到達する前に、認証情報のような形式のパターンやオペレーターが定義した正規表現に一致する場合、そのテキストを拒否します。
+- `filters` は、メッセージ、プロンプト、エージェント、ファイル、スキル、メモリ、ツール、およびその他の再利用可能なコンテンツ全体にわたって、選択されたフィールドにソースを認識するポリシーを適用します。
+- `messageFilter` はレガシーなメッセージテキストフィルターです。既存のデプロイメントでは、`filters.messages` へ移行する間、引き続きこれを使用できます。
+- `outputProtection` は実験的な機能です。特定の種類のチャットの回答のみをチェックし、チェックできないチャットはすべて拒否します。有効にする前に [Output Protection](#output-protection) をご確認ください。
 
-## 例 [#example]
+すべて任意で有効化する設定です。`filters` と `messageFilter` の両方が設定されている場合、両方のポリシーが適用されます。
+
+<Callout type="warning" title="基本設定のみ">
+  `filters` はベースとなる `librechat.yaml` からのみ読み込まれます。データベース、ロール、グループ、およびユーザーによるオーバーライドで追加、変更、削除を行うことはできません。マルチレプリカ環境でデプロイする場合は、すべてのレプリカを同時にロールアウトまたは再起動し、ポリシーを有効とみなす前に、各レプリカが同じベース設定を読み込んだことを確認してください。
+</Callout>
+
+## ポリシーを試してから、適用する [#try-a-policy-then-enforce-it]
+
+まず `action: audit` から始めてください。これは、ポリシーがどのような内容を検出するかを報告するだけで、LibreChat を利用するユーザーに対しては何も変更しません。
+
+<Steps>
+<Step>
+
+### 監査 [#audit]
+
+以下のパターンを指定し、`action: audit` を設定して LibreChat を再起動してください:
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    pii:
+      action: audit
+      starterPatterns: [email_address, payment_card, iban]
+  files:
+    pii:
+      action: audit
+      starterPatterns: [payment_card, iban]
+```
+
+</Step>
+<Step>
+
+### レポートを読む [#read-the-reports]
+
+テストカード番号(例: `4242 4242 4242 4242`)を使ってメッセージを送信します。するとサーバーログに、レベル `info` の行が出力されます:
+
+```text
+[content-filter] Audit-only finding {"action":"audit","detectorId":"pii-pattern","ruleId":"payment_card","label":"payment card number","source":"message","field":"text","provenance":"user","occurrences":1}
+```
+
+レポートには、ルール名、一致した位置、および発生回数が記載されます。一致したテキストそのものが含まれることはありません。`CONSOLE_JSON=true` を設定すると、同じ値が個別のフィールドとして出力され、そこに `request_id` も含まれます。
+
+慎重に件数を報告してください:
+
+- 1つのメッセージは、モデルに送られるまでの途中で複数回チェックされることがあります。同じ `request_id` を持つ行は、1つのリクエストに属します。
+- 以前のメッセージはチャットのすべての後続リクエストに含まれるため、そのうちの一致箇所は再び報告されます。
+- ルールが想定より多くの結果を報告する場合、おそらく無害なテキストに一致しています。施行する前に、条件を絞り込むか、そのルールを削除してください。
+
+</Step>
+<Step>
+
+### 強制 [#enforce]
+
+必要な内容を停止したい場合は、`action` を `block` に変更してください。メッセージの場合は `redact` に変更します([Redaction](#redaction)を参照)。各ソースは独立しているため、一方を適用しつつ、もう一方を監査し続けることができます。
+
+</Step>
+</Steps>
+
+## ソース認識フィルター [#source-aware-filters]
+
+各ソースにはオプションの `pii` ポリシーがあります。`filters`、ソース、またはその `pii` ブロックを省略すると、そのスコープは無効になります。
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    unattributedAssistantContent: model_output
+    pii:
+      action: audit
+      fields: [text, summary, attachment_reference]
+      starterPatterns: [sk_prefix, bearer_header, api_key_header]
+      customPatterns:
+        - id: organization_identifier
+          label: Organization identifier
+          regex: 'ORG-[A-Z0-9]{12}'
+  files:
+    pii:
+      fields: [name, content, extracted_text, transcript]
+      uninspectable: block
+  skills:
+    pii:
+      fields: [name, description, instructions, imported_text, file_text]
+```
+
+### パターン設定 [#pattern-configuration]
+
+有効化された各ソースについて：
+
+- `action` を省略するか `block` に設定すると、一致した内容は拒否されます。`action: audit` を設定すると、内容を拒否、変更、または秘匿化せずに検出結果のみを記録するシャドウロールアウトになります。`action: redact` を設定すると、秘匿化を有効にできます([秘匿化](#redaction)を参照)。
+- `fields` を省略すると、そのソースでサポートされているすべてのフィールドを検査します。明示的なリストには、1から256個のサポートされているフィールド名を含める必要があります。
+- `starterPatterns` を省略すると、3つのスターターパターンが有効になります。`[]` に設定すると、それらを無効にしつつ `customPatterns` は保持されます。[既製のパターン](#ready-made-patterns)は、名前を指定したときにのみ実行されます。
+- Configure `customPatterns` with an `id`, user-facing `label`, and `regex`. Optionally set `category` to one of `email`, `phone`, `name`, `payment_card`, `bank_account`, `government_id`, `credential`, or `custom`; it names the marker that `redact` writes. `payment_card`, `bank_account`, and `government_id` are available since v0.9.0.
+
+  v0.9.0 以降のリリースでは、`action: redact` を指定したソースは、空文字列にマッチしうる正規表現(`a*`、`foo|`、`\b`)を `librechat.yaml` の読み込みまたは再読み込み時に拒否します(`Regex must not match an empty string when action is redact`)。`a*` の代わりに `a+` を使用してください。v0.9.0 では、このようなパターンは起動時に読み込まれ、メッセージは "Private details could not be protected. Nothing was sent to the model." というメッセージとともに拒否されていました。(`block`、`audit`、および `action` を省略した場合の動作は変更ありません。)
+- `maxCharacters`（1〜262144、デフォルト 65536）は、変換セッションごとに検査されるテキストの合計文字数の上限を指定します。`maxMatches`（1〜4096、デフォルト 256）は、セッションごとのマッチ数の上限を指定します。どちらも `redact` に適用されます。
+
+監査モードは、設定されたすべてのフラグメントとルールを評価しますが、何も変更しません。書き出される内容については[レポートの読み方](#read-the-reports)を参照してください。`block`、`audit`、`redact` 以外のアクション値は、設定の読み込み時に拒否されます。
+
+Actionsはソースごとに個別に設定されるため、あるソースで監査（audit）を行い、別のソースでブロック（block）するといった設定が可能です。`filters.files.pii.uninspectable: block` は、特定のソースのパターンアクションが `audit` に設定されている場合であっても、内容が不明瞭またはサイズが大きすぎる選択済みファイルに対しては、独立したフェイルクローズ（fail-closed）ルールとして機能し続けます。
+
+### リダクション [#redaction]
+
+`action: redact` は、モデルが内容を見る前に、一致した各値をマーカーに置き換えます。マーカーは値の種類を示し、番号を付け、最後にIDが続きます（例：`[EMAIL_1_…]`）。
+
+`redact` は、新しいテキストのみのWebチャットメッセージ内の一致箇所を置換します。v0.9.0以降では、Agents APIのユーザーメッセージ、Agent Events の `input`、A2Aメッセージも対象になります。また、スケジュールおよびサブスクリプションのプロンプト、サブスクリプションイベントデータ、Slackのメッセージおよびそのスレッド、Discordの `/ask` の質問も対象に含まれます。
+
+For web chats, redaction covers every endpoint, not only saved agents. The sender still sees the original, with a note that private details were hidden from the model. A custom client posting to the web chat route must send `clientRequestId`, or a message with a match is refused.
+
+- **サイドチャット:** v0.9.0 以降のリリースでは、デスクトップ版とスマートフォン版の両方で、送信者はサイドチャットでも元のテキストを確認できます。v0.9.0 では、サイドチャットにはフィルタリング後のテキストが表示されます。
+- **長文メッセージ:** v0.9.0 以降のリリースでは、`maxCharacters` を超えるテキストは、何も一致しない場合は受け付けられ、一致する内容がある場合は拒否されます。これは、新しいWebチャットメッセージ、Discordの `/ask` の質問、スケジュールおよびサブスクリプションのプロンプトに適用されます。v0.9.0 では、一致がなくても、そのようなテキストは拒否されます。
+
+`redact` がマッチした箇所を置き換える場所と、ブロックする場所:
+
+| 入口 | 置き換え対象 | 一致があってもブロックされるもの |
+| --- | --- | --- |
+| ファイルや引用を含まない、新しいWebチャットメッセージ | メッセージ本文 | 編集済みまたは再開されたメッセージ、ファイル、引用 |
+| スケジュール実行（手動または期限到来、新規または既存のチャット） | プロンプト本文 | ファイルを含むプロンプト、実行中にキューに入ったメッセージ |
+| イベントサブスクリプション | サブスクリプションのプロンプト本文とモデルに渡されるイベントデータ | `maxCharacters` または `maxMatches` を超えるイベントデータ、イベントデータのフィールド名、ファイルを含むプロンプト、実行中にキューに入ったメッセージ |
+| Slackのメッセージおよびチャンネルのスレッド | メッセージ本文とチャンネルのスレッドのコンテキスト | 添付されたテキストファイル、`maxCharacters` または `maxMatches` を超えるメッセージ |
+| Discordの `/ask` | 質問本文 | `maxCharacters` または `maxMatches` を超える質問 |
+| `POST /api/agents/v1/chat/completions` | `user` メッセージのテキスト | `system` メッセージ、ツールの引数と結果、ファイル |
+| `POST /api/agents/v1/responses`（フォアグラウンドまたはバックグラウンド） | 文字列型の `input` と `user` メッセージのテキスト | `instructions`、ツールの引数と結果、ファイル |
+| `POST /api/agents/v1/events` | `input` | `event.payload` |
+| A2Aの `SendMessage` および `SendStreamingMessage` | 質問への回答を含むメッセージ本文 | `maxCharacters` または `maxMatches` を超えるメッセージ |
+| Slack接続キーを伴う `POST /api/agents/v1/responses` | なし（Slackのテキストはこの段階の前にすでに編集済み） | 添付されたテキストファイルなど、残りの一致箇所。リクエストは保存されたSlackの実行記録と一致している必要がある |
+| その他のトリガー種別、その他の `messages` フィールド、およびその他すべてのソース | なし | すべての一致箇所 |
+
+**エージェント、ツール、回答が参照する内容:**
+
+- **エージェントとツールはマーカーを受け取り、値は受け取りません。** 例えば、置き換えられたアドレスにエージェントがメールを送信することはできません。エージェントがそのような値を必要とする場合は、`audit` を使用するか、そのパターンを除外してください。
+- **回答にマーカーが含まれる場合があります。** Slackユーザー、APIの呼び出し元、その他のエージェントは、モデルが元のテキストを持っていないため、そのマーカーを読み取ってしまいます。
+- **Exports**、共有リンク、検索では、マーカーを含むテキストを使用します。
+
+サーバー起動時のログには、`redact` がテキストを置換する箇所と、ブロックのみ可能な各ソースに関する警告が記録されます。
+
+**スケジュール、サブスクリプション、Discord の動作:**
+
+- **オーナーの表示と保存されたプロンプト:** モデルにはマーカーが渡されますが、オーナーはチャット内で元のテキストを、非表示の詳細に関する注記とともに確認できます。スケジュールとサブスクリプションは、オーナーが編集できるように、保存されたプロンプトを記述どおりに保持します。
+- **キュー保存:** スケジュールとサブスクリプションは、マーカーテキストを `agenttriggerdeliveries` に保存します(実行後90日間保持)。元のテキストは所有者のキーで暗号化されています。各試行では元のテキストを開きます。実行履歴、管理者向けの配信失敗一覧、およびログには、いずれも元のテキストは保存されません。`redact` が有効になる前にキューに入った行は、最大90日間テキストを保持します。
+- **障害コード:** オーナーのキーが削除されていた場合、再試行せずに配信は直ちに `PRIVATE_TEXT_GONE` で終了します。一致箇所を置換できない場合（`maxCharacters`、`maxMatches` を超える場合、または `messageFilter.pii` によってブロックされた場合）、何も保存されず、`PRIVATE_TEXT_REFUSED` で終了します。
+- **サブスクリプションイベントデータ:** モデルに渡される JSON イベントデータ内の一致箇所は、決定的なマーカー(`[TYPE_N_<16 letters>]`)に置き換えられます。英字 16 文字の部分は、非公開の詳細を除いたイベントデータのダイジェストから生成されます。すべてのターンとサーバーは、プロンプトキャッシュのために同一のブロックを書き出しますが、異なる 2 つのイベントには異なるマーカーが割り当てられます。
+- **イベントの保存と上限:** イベント自体は受信した状態のまま保存されます(最大90日間)。モデル用の元データは保持されません。LibreChatのプリアンブルのラベルは変更されません。置換されるのは値のみです。フィールド名に一致するものがあった場合、その実行は拒否されます。
+
+  `maxCharacters` または `maxMatches` を超えるイベントデータは置換されず、一致した場合は拒否されます。`POST /api/agents/v1/events` に送信されたイベントの `payload` は、引き続きブロックされます。
+- **ローリングアップデート:** 古いサーバーでは、封印されたキューの行が依然としてマーカーをモデルに送信します。ただし、所有者のチャットにもマーカーが表示され、保護できないプロンプトは `[withheld]` として実行されます。サブスクリプションのイベントデータについては、古いサーバーはそれを変更せずに残し、一致した場合にはモデル入力のチェックで実行を拒否します。
+
+**Slack の動作:**
+
+- **マーカーとストレージ:** メッセージ本文とチャンネルスレッド本文には、質問したユーザーのキーで作成したマーカーを使用します。再試行、重複配信、およびメッセージとスレッドにまたがる同一の値には、同じマーカーが付与されます。`channelruns` にはマーカーのテキストのみが保存されます。
+- **原文は残りません:** メッセージは Slack で引き続き読めます。その会話の LibreChat Web チャットや、その値を繰り返す回答では、マーカーが表示されます。
+- **添付ファイルと制限:** 添付されたテキストファイル内の一致も引き続き拒否されます。値を置き換えられない場合(`maxCharacters` や `maxMatches` を超えた場合など)は、何も保存されず、Slack からコンテンツフィルターによるブロックが報告されます。
+- **保留中のリンクと以前の実行:** アカウントリンクの確認を待っているメッセージは、確認されるまで（最大 `ticketLifetimeMs` まで）書かれたまま残ります。実行になる時点で編集（リダクト）されます。`redact` が有効になる前に保存された実行は、テキストがそのまま残ります。
+- **ローリング更新:** ゲートウェイは更新を必要としません。テキストを保存できなかった実行を古いサーバーが処理した場合、`[withheld]` を送信します。
+
+**API、イベント、A2A の動作:**
+
+- **レスポンスヘッダー:** Chat Completions、Open Responses、Agent Events は、少なくとも1件の一致が置換された場合に、置換された値の件数を含む `X-LibreChat-Redactions` を返します。
+- **元データを保存しない:** API、イベント、A2A リクエストの元データは保存されません。呼び出し元がすでにそれらを保持しているためです。
+- **ユーザーごとに固定されるマーカー:** マーカーIDは、値とAPIキー所有者のキーから導出された16文字の英字(数字は含まない)で構成されます。再送された履歴でも同じマーカーが維持されるため、プロンプトキャッシュや `Idempotency-Key` による再送が一致し続けます。一方、別のユーザーには異なるマーカーが割り当てられます。
+
+  複数のリクエストを読める者は、それらが同じ値を持っていることは分かるが、どの値であるかは分からない。
+- **制限と拒否:** 一致箇所を置換できない場合、LibreChat はそのルートのエラー形式でリクエストを拒否し、保存または転送は行いません。これは、すべてのユーザーメッセージを合わせた文字数が `maxCharacters`(デフォルト `65536`、上限 `262144`)を超えた場合、または一致数が `maxMatches`(デフォルト `256`)を超えた場合に発生します。また、ユーザーの保存済みキーを復号できない場合や、`messageFilter.pii` によってテキストがブロックされた場合にも発生します。
+- **利用不可のキー:** ユーザーのキーを読み取れない、または保存できない場合、あるいは `CREDS_KEY` が無効な場合、該当するリクエストは再試行可能なサーバーエラーで失敗します。フィルターによるブロックではなく、Chat Completions、Responses、およびイベントは `503`（`service_unavailable`）を返し、A2A は `UNAVAILABLE` を返します。何も保存されず、モデルにも送信されません。
+- **一致なし:** 一致するものがないリクエストや長い履歴は、長さに関係なくデータベースの読み取りを行わずに通過します。
+- **Slack接続キー:** APIレベルのリダクションでは、Slackのメッセージとスレッドは実行が保存される前にすでにリダクションされているため、Slack接続キーのリクエストは変更されません。添付テキストファイルなど、残っている一致はすべて拒否されます。
+
+編集には有効な`CREDS_KEY`が必要です。Webチャットの場合、元のテキストは暗号化されたインデックスのないフィールドとして保存され、メッセージとともに削除されるか期限切れになります。メッセージ本文は正規のものとして残り、通常のエクスポートではフィルタリングされた状態になります。
+
+v0.9.0 以降、各ユーザーには、墨消しされた原文およびマーカー ID 用に、ユーザーごとのランダムなキーが割り当てられます。LibreChat は、一致する最初のメッセージを送信した時点でこのキーを作成し、`CREDS_KEY` から導出されたキーで暗号化して `usertextkeys` に保存します。以前のリリースで保存された原文は、これまでどおり開くことができます。
+
+- **ブラウザ監視:** v0.9.0 以降のリリースでは、メッセージテキストに対して `redact` が有効になっている間、`RUM_ADVANCED_NETWORK_CAPTURE=true` を設定した[ブラウザ監視](/docs/configuration/dotenv#real-user-monitoring-browser)は、チャットテキストを含むルートへのリクエストを、リクエストボディとレスポンスボディを除いて記録します。アドレス、タイミング、ステータス、エラーは引き続き記録されます。
+- **`CREDS_KEY` の変更:** ユーザーには新しいキーレコードが発行され、引き続きメッセージを送信できます。以前の元データは、以前の `CREDS_KEY` が戻るまで「Original unavailable」と表示されます。
+- **バックアップ:** `usertextkeys` は `messages` と一緒にバックアップし、サーバーの起動前に両方を復元してください。詳細は[秘匿化を伴うバックアップ](/docs/configuration/upgrade#details-for-some-setups)を参照してください。
+- **破損したキーレコード:** 現在の `CREDS_KEY` で復号できないレコードがある場合、LibreChat はそのメッセージを拒否し、レコードを上書きすることはありません。該当ユーザーの `usertextkeys` 内の行を削除すると、そのユーザーは再びメッセージを送信できるようになります。ただし、それ以前に保存された元のデータは引き続き読み取れないままです。
+- **アカウントの削除:** アカウントを削除すると、まずユーザーが削除され、その後にそのユーザーの `usertextkeys` の行が削除されます。キーの削除に失敗した場合でもアカウントは削除済みとして扱われ、サーバーは行を手動で削除できるようにユーザー ID をログに記録します。
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    pii:
+      action: redact
+      maxCharacters: 65536
+      maxMatches: 256
+      customPatterns:
+        - id: organization_identifier
+          label: Organization identifier
+          regex: 'ORG-[A-Z0-9]{12}'
+          category: custom
+```
+
+組み込みのスターターパターンIDは以下の通りです：
+
+- `sk_prefix`: `sk-`形式のトークンプレフィックス。
+- `bearer_header`: テキスト内のベアラートークン。
+- `api_key_header`: `api-key` ヘッダー形式のテキスト。
+
+### 既製のパターン [#ready-made-patterns]
+
+v0.9.0 以降、`starterPatterns` には任意のソースで、より多くのパターンを指定できるようになりました。指定しない限り、いずれのパターンも実行されません。いくつかのパターンを指定すると、デフォルトのセットは置き換えられるため、両方を使いたい場合はスターターパターンも併せて記載してください。
+
+| ID | 検出対象 | マーカーでの種類 | 注意点 |
+| --- | --- | --- | --- |
+| `email_address` | メールアドレス | `EMAIL` | `name@git.main` のようなパッケージのバージョン表記がメールアドレスに見えることがあります |
+| `phone_international` | `+` と国番号で始まる電話番号 | `PHONE` | `+` のない番号は検出されません |
+| `phone_north_america` | `212-555-0123` のようにグループ化された米国およびカナダの電話番号 | `PHONE` | `2125550123` や `212 555 0123` は検出されません。同じ形式で書かれた自分の番号も一致する可能性があるため、まず `audit` で試してください |
+| `payment_card` | 有効なチェックディジットを持つ主要カードブランドのカード番号 | `PAYMENT_CARD` | チェックディジットを通過する16桁の注文番号や顧客番号もあるため、まず `audit` で試してください |
+| `iban` | 有効なチェックディジットを持つ国際銀行口座番号 | `BANK_ACCOUNT` | |
+| `us_ssn` | `000-00-0000` の形式で書かれた米国社会保障番号 | `GOVERNMENT_ID` | チェックディジットがないため、同じ形式で書かれた自分の番号も一致する可能性があります。まず `audit` で試してください |
+| `private_key` | 秘密鍵ブロック（`-----BEGIN … PRIVATE KEY-----`） | `CREDENTIAL` | |
+| `aws_access_key` | AWS アクセスキー ID | `CREDENTIAL` | シークレットキーではなく、ID を検出します |
+| `github_token` | GitHub トークン | `CREDENTIAL` | |
+| `slack_token` | Slack トークン | `CREDENTIAL` | |
+| `json_web_token` | JSON Web Token | `CREDENTIAL` | |
+
+<Callout type="warning" title="まず全サーバーをアップグレードし、その後で設定を変更する">
+  v0.9.0 より前のリリースでは、`filters` に定義済みパターンの名前を指定すると起動を拒否します。`CONFIG_BYPASS_VALIDATION=true` を設定すると、フィルターを適用せずデフォルト設定で起動します。`messageFilter` では、認識できない名前を無視するため、そのパターンは何も検出しません。
+</Callout>
+
+パターンは形式を認識します。名前、住所、単語で書かれた値を見つけることはできず、住所が個人情報かどうかを判断することもできません。従来の `messageFilter` もこれらの名前を受け付けており、常にブロックします。`outputProtection` は開始用パターンのみを受け付けます。
+
+カスタムパターンは、RE2JS の有界かつ線形時間で動作する正規表現構文を使用します。後方参照と先読み・後読み(lookaround)はサポートされておらず、一部のエスケープ表記は JavaScript の正規表現とは異なります。LibreChat は、設定の読み込み時に無効またはサポートされていないパターンを拒否します。v0.9.0 以降のリリースでは、`action: redact` を指定したソースにおいて、空文字列にマッチする可能性のあるパターンも拒否されます。詳しくは [Pattern Configuration](#pattern-configuration) を参照してください。
+
+### サポートされているソースとフィールド [#supported-sources-and-fields]
+
+| ソース | サポートされているフィールド |
+| --- | --- |
+| `messages` | `name`, `text`, `summary`, `quote`, `answer`, `decision_response`, `decision_reason`, `content_part`, `attachment_reference`, `assembled_context` |
+| `prompts` | `name`, `description`, `oneliner`, `category`, `command`, `text`, `preset_text`, `system`, `context`, `instructions`, `additional_instructions`, `greeting`, `example_input`, `example_output` |
+| `agentInstructions` | `name`, `category`, `description`, `instructions`, `additional_instructions`, `edge_description`, `edge_prompt`, `edge_prompt_key`, `artifacts`, `support_contact_name`, `support_contact_email` |
+| `conversationStarters` | `text` |
+| `conversationTitles` | `title` |
+| `feedback` | `text` |
+| `skills` | `name`, `display_title`, `description`, `category`, `frontmatter`, `instructions`, `imported_text`, `file_name`, `file_text` |
+| `memories` | `key`, `value`, `summary` |
+| `files` | `name`, `content`, `extracted_text`, `transcript`, `uri` |
+| `toolArguments` | `name`, `arguments`, `output` |
+| `modelParameters` | `stop`, `request_fields`, `response_format`, `metadata` |
+| `actionMetadata` | `raw_spec`, `domain`, `privacy_policy_url`, `authorization_type`, `custom_auth_header`, `authorization_content_type`, `authorization_url`, `client_url`, `scope`, `token_exchange_method`, `api_key`, `oauth_client_id`, `oauth_client_secret` |
+
+### メッセージの由来 (Message Provenance) [#message-provenance]
+
+`filters.messages.unattributedAssistantContent` は、由来が不明なレガシーアシスタントコンテンツをどのように分類するかを制御します：
+
+- `model_output` (デフォルト): 帰属のないアシスタントのコンテンツをモデル出力として扱うことで、従来の動作を維持します。
+- `inspect`: 帰属先が指定されていないアシスタントのコンテンツ（選択された添付ファイルのプロジェクションを含む）を、送信されたコンテンツとして扱います。モデルの出力として明示的にマークされたアシスタントのコンテンツは、引き続き対象外となります。
+
+この分類は、`filters.messages.pii` が省略されている場合でも、有効化されたレガシーな `messageFilter.pii` ポリシーに影響を与える可能性があります。遡及的な検査に依存する前に、古いレコードのインベントリ作成や移行を行ってください。
+
+### 検査不可能なファイル [#uninspectable-files]
+
+`filters.files.pii.uninspectable` は、LibreChat が検査できない選択されたファイルの内容（不透明なコンテンツやサイズが大きすぎるコンテンツなど）を制御します。
+
+- `allow` (デフォルト): 互換性を維持し、コンテンツを許可します。
+- `block`: プロバイダーやストレージ側の副作用が発生する前にそれを拒否します。
+
+`block` は慎重に展開してください。検査可能なテキストが存在するまで、古いファイルが再利用できなくなる可能性があります。
+
+### 保存および再利用されるコンテンツ [#stored-and-reused-content]
+
+ポリシーの有効化や変更を行っても、保存済みのレコードが書き換えられたり削除されたりすることはありません。LibreChatは、保護されたコンテンツが送信、コピー、共有、再利用された場合、またはモデルにバインドされた場合に、現在のポリシーを適用します。
+
+安全なメタデータの編集は引き続き成功するため、ブロックされたレコードは修復可能な状態が維持されます。管理ビューでは、ブロックされたプロンプトやプリセットのフィールドは `contentFilterBlocked: true` となり空欄になる場合があります。ブロックされたプロンプトグループを直接取得しようとするとエラーが返され、コレクションや再利用のレスポンスからは除外されます。拒否されたバックグラウンドメモリの更新はスキップされ、メインのチャットレスポンスは継続されます。
+
+ソースを考慮したテキストの一致をブロックすると、HTTP `400` と `content_filter_block` が返されます。検査できないファイルの拒否には `content_filter_uninspectable` が使用されます。v0.9.0 以降、`content_filter_block` のレスポンスには `rule`（組み込みパターン ID、または `redact` で非公開情報を保護できなかった場合は `private-text`）または `label`（カスタムパターンの場合）も含まれるため、Web インターフェースは読者の言語で理由を **Content protection details** の下に表示します。
+
+コンテンツフィルターによって開始後に停止された実行（例えば、保存されたメモリがルールに一致した場合）は、同じ `rule` または `label` を `started: true` とともに保存します。そして **「This response was stopped by a content filter.」** と表示され、ローカライズされた **Content protection details** が表示されます。それ以前に保存されたエラーおよび Agents API のレスポンスは、以前のテキストのまま維持されます。
+
+### 制限 [#limits]
+
+- ソースごとに最大256個のフィールド、スターターパターン、またはカスタムパターン。
+- 設定全体で最大256個のカスタムパターン。
+- パターンIDは最大256文字、ラベルは最大512文字、正規表現は最大512文字までです。
+- 最大8,192文字の正規表現および8,192個のコンパイル済みフィルター命令。
+
+## レガシーな `messageFilter` [#legacy-messagefilter]
+
+`messageFilter.pii` は、モデレーション、モデルへのリクエスト、または永続化の前に、呼び出し元から提供されたメッセージテキストが一致した場合に `message_filter_pii_block` を使用して拒否します。これはブロック専用であり、`action` を受け付けません。ファイルの内容や、`filters` でカバーされているその他の再利用可能なソースは検査しません。
 
 ```yaml filename="librechat.yaml"
 messageFilter:
@@ -24,61 +305,100 @@ messageFilter:
         regex: 'sk-ant-[A-Za-z0-9_-]{20,}'
 ```
 
-## フィールド [#fields]
+レガシーフィルターは、OpenAI互換のChat CompletionsおよびResponsesリクエストにおけるすべてのロールにわたり、chat-routeのユーザーテキストと呼び出し元が提供したテキストをチェックします。これは、前述の組み込みIDおよび線形時間のカスタム正規表現ルールと同じものを使用します。
 
-### messageFilter.pii
+v0.9.0以降のリリースでは、`messageFilter.pii`はメッセージの保存、メッセージの編集(単一パートの編集を含む)、アーティファクトの編集、およびPlaygroundのメッセージにも適用されます。適用される規則の順序と返信内容はWebチャットと同じです。また、`filters.messages.pii`と併用することができます。
+
+`messageFilter.pii.starterPatterns` に存在しない名前が含まれている場合、その名前は無視され、何も検出しません。LibreChat は起動時に、該当する名前と有効な ID を列挙した警告をログに出力します。一方、`filters` は設定を読み込む際に、存在しない名前を受け入れず、エラーとして拒否します。
+
+## 出力の保護 [#output-protection]
+
+<Callout type="warning" title="実験的で、ほとんどのチャットを拒否します">
+  これは限定的な試験運用であり、通常のデプロイ向けのフィルターではありません。設定されている間、LibreChat は確認できないチャットをすべて拒否します。送信される内容を保護するには、代わりに `filters` を使用してください。
+</Callout>
+
+以下の設定がされている間も動作するもの:
+
+| 設定 | 対象 |
+| --- | --- |
+| `assistantText` | ツール、ファイル、サブエージェントを持たない単一エージェントへの新しいテキストメッセージで、OpenAI Chat Completions の GPT-4o、GPT-4o mini、GPT-4.1 (mini および nano を含む) を使用する場合にのみ機能します。回答はプレーンな文章である必要があります。 |
+| `toolText` | 唯一のツールが計算機である、単一の OpenAI Chat Completions エージェントとの会話の最初のメッセージでのみ機能します。 |
+
+再生成、編集、再開、スケジュールされた実行、そして Agents API は、どちらの設定でも拒否されます。
+
+`outputProtection` は、インタラクティブなストリーミング実行中にモデルが生成した文章やツールの出力を検査し、設定されたパターンに一致する応答をブロックします。これはデプロイ側が管理する YAML のみで定義されます(ベース設定のみ対象で、ロール、グループ、ユーザー、データベースによる上書きでは変更できません)。
+
+`version: 1` を設定し、`assistantText` と `toolText` のいずれか**一方のみ**を指定してください。両方を同じ設定で有効にすると、起動時に拒否されます。
 
 <OptionTable
   options={[
+    ['version', 'Integer', '必須のポリシースキーマバージョン。値は `1` である必要があります。', 'Required'],
     [
-      'pii.starterPatterns',
-      'Array of Strings',
-      '有効にする組み込みスターターパターンのオプションのサブセットID。すべてを有効にする場合は省略してください。',
-      'starterPatterns: [sk_prefix, bearer_header]',
+      'assistantText',
+      'Object',
+      'ネイティブのストリーミングによるアシスタントの本文を検査し、一致する返答をブロックします。`toolText` とは相互排他的です。',
+      '',
     ],
     [
-      'pii.customPatterns',
-      'Array of Objects',
-      'オペレーター定義のパターン。各エントリには `id`、`label`、`regex` が必要です。',
+      'toolText',
+      'Object',
+      '電卓ツールのテキスト出力をインタラクティブなストリーミング実行中に検査し、該当する出力をブロックします。`assistantText` とは同時に使用できません。',
       '',
     ],
   ]}
 />
 
-**組み込みのスターターパターンID:**
+### ソースオプション(`assistantText` と `toolText`) [#source-options-assistanttext-and-tooltext]
 
-- `sk_prefix`: `sk-` スタイルのトークンプレフィックスと一致します。
-- `bearer_header`: テキスト内のベアラートークンと一致します。
-- `api_key_header`: `api-key` ヘッダー形式のテキストと一致します。
-
-### customPatterns
+`assistantText` と `toolText` はどちらも以下のキーを受け付け、少なくとも1つの有効なパターンが必要です（`starterPatterns` を省略すると組み込みのカタログが有効になり、`starterPatterns: []` を設定する場合は `customPatterns` に少なくとも1つのエントリが必要です）。
 
 <OptionTable
   options={[
-    ['id', 'String', 'ログおよびデバッグに使用される安定したパターンID。', 'id: anthropic_api_key'],
+    ['action', 'String', '執行アクション。サポートされているのは `block` のみです。', 'block'],
+    ['timeoutMs', 'Integer', '必要な検査タイムアウト(ミリ秒)。1から300000までの値。', 'Required'],
+    ['maxCharacters', 'Integer', '1回の返信またはツール出力で検査する最大文字数(1〜262144)。', '65536'],
+    ['maxMatches', 'Integer', '検査ごとに収集されるパターン一致の最大数(1〜4096)。', '256'],
     [
-      'label',
-      'String',
-      '拒否メッセージに表示される人間が読み取れるラベル。',
-      'label: Anthropic API key',
+      'starterPatterns',
+      'Array of Strings',
+      '組み込みパターンID: `sk_prefix`、`bearer_header`、`api_key_header`。最大256件。省略するとすべての組み込みパターンが有効になります。`[]` に設定すると `customPatterns` のみが使用されます。',
+      'All built-in patterns',
     ],
     [
-      'regex',
-      'String',
-      'JavaScript形式の正規表現。LibreChatは設定の読み込み時にこれを検証し、グローバルフラグを付けてコンパイルします。',
-      "regex: 'sk-ant-[A-Za-z0-9_-]{20,}'",
+      'customPatterns',
+      'Array of Objects',
+      '`id`、`label`、`regex`、および任意の `category`(`email`、`phone`、`name`、`payment_card`、`bank_account`、`government_id`、`credential`、`custom`)を用いたカスタムの線形時間正規表現定義。最大256件。',
+      '',
+    ],
+    [
+      'batching',
+      'Object',
+      '`assistantText` のみで利用可能です。`starterPatterns` が `[]` で、すべてのカスタムパターンがリテラルの ASCII 文字列（`[a-zA-Z0-9 _-]+`）である場合に、完全な応答を保持するのではなく、チェック済みのテキストをバッチ単位でストリーミングします。サブキー：`batchBytes`（整数、2〜524288。`width`（最長パターン長または `8` のいずれか大きい方）を用いて `2 * (width - 1)` 以上でなければならず、最小値は `14`）と `flushMs`（整数、1〜300000。`timeoutMs` を超えてはなりません）。',
+      '',
     ],
   ]}
 />
 
-## 動作 [#behavior]
+```yaml filename="librechat.yaml"
+outputProtection:
+  version: 1
+  assistantText:
+    action: block
+    timeoutMs: 5000
+    maxCharacters: 65536
+    starterPatterns:
+      - sk_prefix
+      - bearer_header
+    customPatterns:
+      - id: internal_token
+        label: Internal token
+        regex: 'tok_[A-Za-z0-9]{20,}'
+        category: credential
+```
 
-送信されたメッセージテキストが設定済みのPIIパターンと一致した場合、LibreChatは `message_filter_pii_block` とともにHTTP `400` エラーを返し、呼び出し元に対して一致した認証情報の種類を削除するよう求めるメッセージを表示します。
+**適用範囲と制限事項:**
 
-フィルターのチェック項目:
-
-- LibreChat UIを通じて送信されたチャットルートのユーザーテキスト。
-- OpenAI互換のChat Completionsリクエストにおける、すべての呼び出し元から提供されたメッセージロールにわたるテキストコンテンツ。
-- OpenAI互換のResponsesリクエストにおける、すべての呼び出し元が提供するメッセージロールにわたるテキストコンテンツ。
-
-このフィルターは、リクエストボディで提供されたテキストを評価します。ファイルの内容はスキャンしません。
+- 実行はインタラクティブかつストリーミングである必要があります。`outputProtection` が有効な場合、非ストリーミングのリクエスト、Agents API の実行、要約の実行、推論出力・`ask_user_question`・委任された権限付与を使用する実行は拒否されます。
+- `assistantText` はランタイム中のステアリングをサポートしていません(HTTP `501` と `STEER_UNSUPPORTED` を返します)。
+- `toolText` は現在、サブエージェント、遅延ツールやバックグラウンドツール、コード環境、プラグインフックを使用しない単一エージェントの実行において、組み込みの電卓ツールにのみ適用されます。
+- 構造化された応答(JSON、コードフェンス、SQL文、または思考タグ)は、通常の散文としての分類の対象外であり、保留または拒否されます。

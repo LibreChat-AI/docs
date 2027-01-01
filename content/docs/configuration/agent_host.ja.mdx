@@ -1,0 +1,532 @@
+---
+title: エージェントホスト
+seoTitle: LibreChat のエージェント実行を別プロセスで実行する
+icon: Cpu
+description: >-
+  LibreChatのエージェント実行を、独自の環境と最小権限のMongoDBログイン、そしてDocker
+  ComposeまたはHelmの構成を用いて、別プロセスで実行する
+---
+
+v0.9.0 以降、LibreChat は同じリリースの 2 つ目のプロセス（エージェントホスト）でエージェントの実行を行えるようになりました。Web プロセスはサインイン、ページ、HTTP API を引き続き担当し、エージェントの実行を 2 つ目のプロセスに引き渡して、その回答を返します。
+
+小規模なインストールでは、このような設定は必要ありません。`librechat.yaml` に `endpoints.agents.host` を設定しなければ、すべてが単一のプロセス内で動作し、何も変わりません。
+
+## 要件とプロセスの分割 [#requirements-and-process-split]
+
+エージェントの実行を独自のプロセスで行うには、次のものが必要です。
+
+- **同一リリースの両プロセス:** 両方のプロセスは、同じ LibreChat のリリース（v0.9.0 以降）で実行する必要があります。
+- **Redis Streams を使用した Redis:** 両方のプロセスは 1 つの Redis インスタンスを共有する必要があります (Redis Streams は、プロセス間でストリーミングされたイベントを受け渡すために使用される、Redis の追記専用ログです)。`USE_REDIS=true` を設定し、`USE_REDIS_STREAMS` は未設定のまま (デフォルトは `USE_REDIS`) にするか、`true` に設定します。
+- **耐久性のあるチェックポインター:** チェックポインターは、エージェントの実行状態をステップ間で保存します。`endpoints.agents.checkpointer.type` は省略するか `mongo` に設定してください。`memory` は起動時に拒否されます。
+- **共有内部シークレット:** 両方のプロセスは `AGENT_SIGNING_KEY`(32文字以上で、`JWT_SECRET` とは異なるもの)を共有します。また、サービストークン(`AGENT_HOST_TOKEN` または `endpoints.agents.host.tokenFile`、表示可能なASCII文字32文字以上)も共有します。
+- **データベースのログイン:** 最小権限の原則に従ってアクセスするには、Webプロセスには LibreChat データベースに対する `readWrite` と、`run_users` ビューに対する `collMod` が必要です（または `dbAdmin`、`dbOwner`、`root`）。エージェントホストには専用のログインを与え、コレクションごとの権限のみを付与します。
+- **共有ファイル:** オブジェクトストレージ(S3、Azure、またはFirebase)の利用を推奨します。ローカルファイルストレージを使用する場合、両方のプロセスが `/app/client/public/images` と `/app/uploads`(さらに、使用している場合は `/app/skill` または `DEPLOYMENT_PLUGINS_DIR`)を共有する必要があります。
+
+### 各プロセスが保持するもの [#what-each-process-holds]
+
+| 領域 | Web プロセス (`api`) | 実行プロセス (`agent-host`) |
+| --- | --- | --- |
+| 変数 | `.env` (Compose) または `global.librechat.existingSecretName`、`librechat.configEnv`、`global.librechat.env` (Helm) | `.env.agent-host` と Compose のサービスアドレス、または `agentHost.existingSecretName`、フィルタリングされた `librechat.configEnv`、`agentHost.configEnv`、`agentHost.env` (Helm) |
+| MongoDB のログイン | `librechat` (LibreChat DB に対する `readWrite`、および `run_users` に対する `collMod`) | `agent-host` (コレクションごとの権限のみ。`run_users` 経由でユーザーを読み取り。コレクションやインデックスの作成・削除は不可) |
+| Web 専用のシークレット | あり | なし (いずれか存在する場合は起動を拒否) |
+| 共有シークレット | `AGENT_SIGNING_KEY` とサービストークン (`tokenFile` または `AGENT_HOST_TOKEN`) | `AGENT_SIGNING_KEY` とサービストークン (`AGENT_HOST_TOKEN` または `tokenFile`) |
+| ネットワーク | デフォルトネットワークと `agents`、さらに v0.9.0 より後のリリースでは `extraction` (Compose)。Ingress とクラスター内 Service (Helm) | `agents` ネットワーク、さらに v0.9.0 より後のリリースでは `extraction` (Compose)。内部用 ClusterIP Service と任意の NetworkPolicy (Helm) |
+| 公開ポート | あり (例: `3080`) | なし (デフォルトの内部ポートは `3081`) |
+| ServiceAccount (Helm) | Chart のデフォルト | `automountServiceAccountToken: false` を設定した専用の ServiceAccount |
+| Node バイナリ (Docker/Helm) | 標準の `node` | `/usr/local/libexec/librechat/node` (実行専用モード `0111`) |
+
+### なぜシークレットを分割するのか [#why-secrets-are-split]
+
+Web プロセスは、サインイン、保存時の暗号化、受信連携、またはサービス署名に使用されるすべての認証情報を保持します。エージェントホストは、これらの変数のいずれかが環境変数またはenvファイルに設定されている場合、起動を拒否します。
+
+- **保存時の暗号化:** `CREDS_KEY`、`CREDS_KEY_PREVIOUS`、`CREDS_IV`
+- **ユーザーセッションとアイデンティティプロバイダー:** `JWT_SECRET`, `JWT_REFRESH_SECRET`, `OPENID_CLIENT_SECRET`, `OPENID_SESSION_SECRET`, `SAML_SESSION_SECRET`, `GOOGLE_CLIENT_SECRET`, `FACEBOOK_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`, `DISCORD_CLIENT_SECRET`, `APPLE_PRIVATE_KEY_PATH`, `LDAP_BIND_CREDENTIALS`, `ADMIN_PANEL_SESSION_SECRET`
+- **メールおよびチャネルサービス:** `EMAIL_PASSWORD`、`MAILGUN_API_KEY`、`CHANNEL_SERVICE_TOKEN`、`DISCORD_SERVICE_TOKEN`、`DISCORD_EDGE_SIGNING_KEY`
+- **コードサンドボックスとRAG署名:** `CODEAPI_JWT_PRIVATE_KEY`、`CODEAPI_JWT_PRIVATE_KEY_BASE64`、`CODEAPI_JWT_PRIVATE_JWK_JSON`、`RAG_JWT_SECRET`(その他の`CODEAPI_JWT_*`設定は両方のプロセスに渡されます)
+- **パーソナルコンピューターのペアリング管理トークン:** `librechat.yaml` の `endpoints.agents.statefulCodeSessions.environments[].pairing.tokenEnv` で指定された変数に加え、`CODE_BRIDGE_ADMIN_TOKEN`
+
+実行中に、ユーザーが保存した API キー、プラグインまたは MCP の認証情報、あるいは OAuth や OpenID のトークンが必要になると、実行処理は Web プロセスに問い合わせます。また、署名付きの実行ごとのチケットを使用して、短期間有効な RAG またはサンドボックスのトークン、およびパーソナルコンピュータの状態も要求します。
+
+`filters.messages.pii.action: redact` を設定すると、ユーザーごとに、redact されたメッセージの原文を復元するための専用キーが用意されます。LibreChat はこのキーを `CREDS_KEY` で暗号化したうえで `usertextkeys` に保存するため、エージェントホストのデータベースログインでは読み取れません。エージェントホストが1人のユーザーのキーを受け取るのは、テキストが置き換えられたメッセージを受信するときだけです。
+
+v0.9.0 以降のリリースでは、エージェントホストは、そこから派生した鍵を要求することもできます。この鍵は、Agents API が保持する推論、ファイル、キューに入ったリクエストの取り扱いや、一時停止中のスケジュールの承認に使われます。鍵が発行されるのは実行中のユーザーに対してのみで、その鍵でメッセージを開くことはできません。設定作業は不要です。
+
+両方のプロセスは、`JWT_SECRET` をエージェントホストに公開することなく `AGENT_SIGNING_KEY` を共有します。エージェントホストはこれを使用して、短期間有効なトークン(アクションのサインインリンクおよび永続化された MCP App バインディング)に署名し、その後 Web プロセスがそれらを検証します。
+
+両方のプロセスは、相互の内部呼び出しを認証するために、サービストークン(`tokenFile` または `AGENT_HOST_TOKEN`)も共有します。他のシークレットと同様に非公開で管理し、この2つのプロセスにのみ提供してください。
+
+MongoDBでは、Webプロセスがインデックスと`run_users`ビューを作成・更新します。このビューには、パスワードハッシュ、二要素認証の秘密情報、リフレッシュトークン、その他の非公開ユーザーフィールドは含まれません。
+
+エージェントホストは `run_users` を通じてユーザーを読み取りますが、コレクションやインデックスを作成または削除することはできません。残高の引き落とし、ツール承認の永続化、リソースの初期所有権の付与、およびモデレーション違反は、記録のためにウェブプロセスへ送信されます。
+
+公式の Docker イメージでは、エージェントホストは `/usr/local/libexec/librechat/node` から起動されます。このファイルの所有者は `root`、パーミッションは `0111`(実行可能だが、root 以外のコンテナユーザーからは読み取り不可)です。Linux では、これにより `stdio` MCP サーバーなど、同じユーザーで動作する他のプロセスがエージェントホストの環境変数やメモリを読み取れないようになっています。
+
+`docker compose exec` で手動に起動したシェルも、コンテナの環境変数を引き継ぎます。これはプロセスレベルの OS 境界であり、完全なコンテナのサンドボックスではありません。
+
+## Docker Composeでのセットアップ [#setup-with-docker-compose]
+
+`docker-compose.agent-host.yml`は`docker-compose.yml`に重ねて使用するオーバーレイです。`api`と`agent-host`の両方を`ghcr.io/librechat-ai/librechat:${LIBRECHAT_IMAGE_TAG:-latest}`から実行し、Redisと一度だけ実行される`mongodb-logins`コンテナを追加します。また、MongoDBの認証(`mongod --auth`)を有効にし、`agent-host`を公開ポートのない別の`agents`ネットワークに配置します。
+
+`deploy-compose.yml`(`librechat-api`を使用)はレイアウトが異なるため、このオーバーレイとは動作しません。また、`docker-compose.mongo-replica.yml`は、認証付きのレプリカセットには鍵ファイルが必要となるため、このオーバーレイと組み合わせることはできません。
+
+LibreChat リポジトリをローカルにクローンしていない場合は、リリースから `docker-compose.agent-host.yml` を `docker-compose.yml` と同じディレクトリにダウンロードしてください。起動する前に、そのディレクトリに `librechat.yaml` がファイルとして既に存在していることを確認してください。
+
+<Steps>
+  <Step>
+
+### `.env` に共有変数を追加する [#add-shared-variables-to-env]
+
+次の変数を`.env`に追加してください。一意のランダムな値は`openssl rand -hex 32`を使って生成します:
+
+- `MONGO_ROOT_PASSWORD`、`MONGO_APP_PASSWORD`、`MONGO_AGENT_HOST_PASSWORD` はそれぞれ、英字、数字、`_`、`-` からなる16文字以上である必要があり、3つすべてが互いに異なっている必要があります。
+- `AGENT_HOST_TOKEN` は、少なくとも32文字の表示可能なASCII文字で構成されている必要があります。
+- `AGENT_SIGNING_KEY` は32文字以上である必要があり、`JWT_SECRET` と異なる値でなければなりません。
+
+```bash filename=".env"
+LIBRECHAT_IMAGE_TAG=v0.9.0
+AGENT_HOST_TOKEN=<random-32+-chars>
+AGENT_SIGNING_KEY=<random-32+-chars>
+MONGO_ROOT_PASSWORD=<random-16+-alnum-or-dash-underscore>
+MONGO_APP_PASSWORD=<different-random-16+-chars>
+MONGO_AGENT_HOST_PASSWORD=<different-random-16+-chars>
+REDIS_PASSWORD=<random-password>
+```
+
+**確認できる内容:** `.env` には、実行環境ファイルを作成する前に、`LIBRECHAT_IMAGE_TAG`、`AGENT_HOST_TOKEN`、`AGENT_SIGNING_KEY`、3 つの異なる MongoDB パスワード、および `REDIS_PASSWORD` が設定されている必要があります。
+
+  </Step>
+  <Step>
+
+### `.env.agent-host` を作成する [#create-envagent-host]
+
+`.env.agent-host` は実行プロセス用に作成してください。`.env` の内容はこのファイルにコピーしないでください。Web 専用のシークレットが一つでも存在すると、エージェントホストは起動を拒否します。オーバーレイが `MONGO_URI`、Redis の設定、`DOMAIN_CLIENT`、`DOMAIN_SERVER`、`MEILI_HOST`、`RAG_API_URL`、`AGENT_HOST_TOKEN`、`AGENT_SIGNING_KEY` を自動的に供給します。
+
+```bash filename=".env.agent-host"
+# Model provider keys that agents use, plus every variable referenced by
+# librechat.yaml for models, MCP servers, remote A2A agents, or tools.
+OPENAI_API_KEY=<your-key>
+ANTHROPIC_API_KEY=<your-key>
+
+# Copy any run-relevant non-secret settings from .env with the same values:
+# file storage, code execution (excluding CODEAPI_JWT_PRIVATE_KEY*),
+# web search, moderation, and limits.
+
+# Optional: index answers in Meilisearch as soon as they are saved.
+# SEARCH=true
+# MEILI_MASTER_KEY=<same-as-meilisearch>
+
+# Optional: enable /metrics on port 3081 with Authorization: Bearer <METRICS_SECRET>.
+# METRICS_SECRET=<random-secret>
+```
+
+**What you should see:** `.env.agent-host` が `.env` と同じ場所に存在し、プロバイダーのキー、`librechat.yaml` で参照される変数、およびシークレットではない実行設定のみを含みます(Web 専用のシークレットは含まれません)。
+
+  </Step>
+  <Step>
+
+### `librechat.yaml` で `endpoints.agents.host` を設定する [#configure-endpointsagentshost-in-librechatyaml]
+
+`librechat.yaml` の `endpoints.agents` の下に `host` ブロックを追加し、コンテナを起動する**前に**設定してください。`webUrl` は `.env` の `PORT` と一致させてください(デフォルトでは `3080`)。
+
+```yaml filename="librechat.yaml"
+version: 1.3.21
+endpoints:
+  agents:
+    host:
+      url: http://agent-host:3081
+      webUrl: http://api:3080
+      tokenFile: /run/secrets/agent-host-token
+```
+
+**確認できる内容:** `librechat.yaml` では、`endpoints.agents.host` に `url`、`webUrl`、および `tokenFile: /run/secrets/agent-host-token` が定義されており、両方のコンテナが読み取り専用でマウントできる状態になっています。
+
+  </Step>
+  <Step>
+
+### 両方のプロセスを起動する [#start-both-processes]
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml up -d
+```
+
+`librechat.yaml` を先に更新してから起動してください。`endpoints.agents.host` が設定された状態で Web プロセスが起動すると、必要な MongoDB インデックスと `run_users` ビューが作成されます。
+
+**確認できる内容:** `mongodb-logins` は `MongoDB logins are ready` とログを出力し、終了コード `0` で終了します。`redis` と `agent-host` は `healthy` になり、`agent-host` は `Agent host listening on port 3081` とログを出力します。
+
+`up -d` は、`librechat.yaml` のみが変更された場合に実行中のコンテナを再起動しないため、`librechat.yaml` を編集するたびに、両方のサービスを再起動してください。
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml restart api agent-host
+```
+
+  </Step>
+</Steps>
+
+### Compose 環境および外部 MongoDB でのデータベースログイン [#database-logins-in-compose-and-external-mongodb]
+
+`docker-compose.agent-host.yml` を使用すると、起動のたびに `mongodb-logins` が `api` と `agent-host` より先に実行されます。このサービスは `root`、`librechat`、`agent-host` を作成します。これは、以前は認証が設定されていなかった既存のデータベースに対しても行われます。また、`.env` が変更された場合は `librechat` と `agent-host` のパスワードを更新し、実行中のリリースに合わせて `agent-host` のロール権限を更新します。
+
+`mongodb-logins`を使用する場合は、デフォルトのコレクション名と一致するように`checkpointCollectionName`と`checkpointWritesCollectionName`を未設定のままにしてください。`root`のパスワードは初回セットアップ時のものがそのまま維持されます。変更する場合は、まずMongoDBでパスワードを更新し、その後`.env`でも更新してください。
+
+If you use an external MongoDB instead of the Compose overlay's bundled database, create the role and user yourself. First print the release's required privileges (replace `LibreChat` with your database name):
+
+```bash
+docker run --rm ghcr.io/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+```
+
+フルイメージの `librechat` では、`npm run --silent agent-host:rights -- LibreChat` を実行すると同じ JSON が出力されます。`node /app/config/agent-host-rights.js` は `librechat` と `librechat-api` の両方で動作します。`librechat.yaml` で `agent_checkpoints` や `agent_checkpoint_writes` の名前を変更している場合は、`rights.json` を適用する前にそれらの名前を置き換えてください。
+
+管理者として、`rights.json` を含むディレクトリで `mongosh` を使用して次のコマンドを実行してください:
+
+```js
+use admin
+const privileges = JSON.parse(fs.readFileSync('rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+生成された権限には、`run_users` を検証するために使用される `listCollections` と、`processpresences` に対する書き込み権限(`find`、`insert`、`update`、`remove`)が含まれます。
+
+Web プロセスのログインでは、`run_users` を `collMod` で更新する必要もあります。これは MongoDB の組み込みロール `readWrite` には含まれていません。Web ログインがすでに `dbAdmin`、`dbOwner`、または `root` を持っていない場合は、`admin` データベースでこのロールを作成し、Web ログインの認証データベースに付与してください。`LibreChat`、`librechat`、および 2 番目の `use` の対象は、お使いのデータベース、ログイン名、`authSource` データベースに置き換えてください。
+
+```js
+use admin
+db.createRole({
+  role: 'run-users-view',
+  privileges: [{ resource: { db: 'LibreChat', collection: 'run_users' }, actions: ['collMod'] }],
+  roles: [],
+})
+
+// Switch to the web login's authentication database (for example, admin or LibreChat)
+use admin
+db.grantRolesToUser('librechat', [{ role: 'run-users-view', db: 'admin' }])
+```
+
+<Callout type="warning" title="Amazon DocumentDB 5 およびそれ以前">
+  Amazon DocumentDB 5以前のバージョンはビューをサポートしていないため、エージェントホストは`run_users`を通じてユーザーを読み取ることができません。これらのバージョンでは、ログインにも`users`に対する`find`権限が必要となり、エージェントホストがパスワードのハッシュ値や二要素認証のフィールドを読み取れてしまいます。実行プロセスからユーザーの機密情報を隠したい場合は、ビューをサポートするMongoDBのバージョンを使用してください。
+</Callout>
+
+### Docker Compose のセットアップを確認する [#verify-docker-compose-setup]
+
+1. `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml ps` でコンテナの状態を確認します。`api` が実行中であり、`agent-host` が `healthy` と報告されていることを確認してください(ヘルスチェックは `http://127.0.0.1:3081/readyz` を呼び出します)。
+2. 起動ログを確認するには、`docker compose -f docker-compose.yml -f docker-compose.agent-host.yml logs api agent-host` を実行します。`Agent host listening on port 3081` というメッセージが表示され、`[agent host] Not ready` や拒否されたコマンドのログ行が出力されていなければ正常です。
+3. ウェブアプリでエージェントにメッセージを送信し、ストリーミングされた回答が完了して保存されることを確認してください。
+
+### Go Back to One Process (Docker Compose) [#go-back-to-one-process-docker-compose]
+
+1. `librechat.yaml` の `endpoints.agents` から `host` ブロックを削除してください。
+2. オーバーレイのスタックを停止し、オーバーレイなしで起動します:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml down
+docker compose up -d
+```
+
+既存の MongoDB データはそのまま保持されます。`docker-compose.yml` だけで、MongoDB が再び `--auth` なしで起動します。
+
+## Helm(Kubernetes)によるセットアップ [#setup-with-helm-kubernetes]
+
+Helm チャートで `agentHost.enabled: true` を設定すると、2 つ目の Deployment（`<release>-librechat-agent-host`）とフィルタリングされた ConfigMap が追加されます。また、API トークンを持たない専用の ServiceAccount も追加されます。
+
+チャートは、内部用の ClusterIP Service(クラスター内からのみ到達可能)と NetworkPolicy(Pod のトラフィックを制限する Kubernetes のルールセット。`agentHost.networkPolicy.enabled: true` によりデフォルトで有効)も追加します。`agentHost.enabled` のデフォルトは `false` であり、その場合はチャートの出力は変更されません。
+
+このチャートは `librechat` イメージと `librechat-api` イメージのどちらでも動作します(`librechat-api` には、Python の `stdio` MCP サーバー用の `python3` が事前インストールされていません)。チャートのテンプレートはこれまでレンダリングによる検証のみが行われているため、まずステージングクラスターでこの構成をテストしてください。
+
+<Steps>
+  <Step>
+
+### Redis を有効にし、互換性のあるリリースを選択する [#enable-redis-and-choose-a-compatible-release]
+
+バンドルされたRedisを有効にする(`redis.enabled: true`)か、`USE_REDIS: "true"`、`REDIS_URI`を設定し、`USE_REDIS_STREAMS`は未設定または`"true"`のままにして外部Redisを構成します。`image.tag`を`v0.9.0`以降に設定してください。両方のDeploymentは同じイメージとタグを共有します。
+
+新規にHelmでインストールする場合、同梱のMongoDBサブチャートを使用するには、まず`agentHost.enabled: false`(デフォルト)で`deployment/<release>-mongodb`が手順2の前に実行されるようインストールしてください。その後、手順5で`agentHost.enabled: true`を指定して`helm upgrade`を実行します。既に稼働している外部のMongoDBを使用する場合は、先にログイン情報を作成してから、1回の`helm upgrade --install`でデプロイしてください。
+
+**期待される結果:** リリースタグとRedisの値が設定され、(同梱のMongoDBを使用する場合は)`deployment/<release>-mongodb`が実行中かつ準備完了の状態になっています。
+
+  </Step>
+  <Step>
+
+### Agent Host MongoDB のログインを作成する [#create-the-agent-host-mongodb-login]
+
+リリースの権限(rights)JSONを出力し、MongoDBに適用します。同梱のMongoDBサブチャート(`deployment/<release>-mongodb`が実行中の場合)では、生成された`root`パスワードを読み取るために、[アップグレード時に生成されたパスワードを保持する](/docs/local/helm_chart#keeping-the-generated-passwords-across-upgrades)を参照してください。
+
+```bash
+docker run --rm registry.librechat.ai/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+kubectl exec -i deployment/<release>-mongodb -- sh -c 'cat > /tmp/rights.json' < rights.json
+kubectl exec -it deployment/<release>-mongodb -- mongosh admin -u root -p
+```
+
+`mongosh` 内で:
+
+```js
+const privileges = JSON.parse(fs.readFileSync('/tmp/rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+`librechat.yaml` でチェックポイントのコレクション名を変更している場合は、先に `rights.json` を更新してください。Web ログインに `root`、`dbAdmin`、`dbOwner` のいずれも付与されていない外部 MongoDB の場合は、`run_users` に対して `collMod` 権限も付与してください。詳しくは [Database Logins in Compose and External MongoDB](#database-logins-in-compose-and-external-mongodb) を参照してください。
+
+**期待される結果:** `rights.json` には権限の JSON 配列が含まれており、`mongosh` が `createRole` と `createUser` の両方について `{ ok: 1 }` を返します。
+
+  </Step>
+  <Step>
+
+### `AGENT_SIGNING_KEY` を Web プロセスのシークレットに追加する [#add-agent_signing_key-to-the-web-process-secret]
+
+`openssl rand -hex 32` で鍵を生成してください(32文字以上で、`JWT_SECRET` とは異なる値にしてください)。`AGENT_SIGNING_KEY` を、`global.librechat.existingSecretName` で指定された Web プロセスの Secret に追加します。
+
+**What you should see:** Web プロセスの Secret に `AGENT_SIGNING_KEY` が含まれており、手順 4 で使用する同じ値を用意できていることを確認してください。
+
+  </Step>
+  <Step>
+
+### 2つのエージェントホストシークレットを作成する [#create-the-two-agent-host-secrets]
+
+次のファイルを作成します(例:`run.env`)。ただし、実行プロセスに必要な項目のみを含めてください:
+
+- `MONGO_URI` は、URL で安全なパスワードを使用して `agent-host` ユーザーでログインします。例: `mongodb://agent-host:<password>@<release>-mongodb:27017/LibreChat?authSource=admin`
+- `AGENT_SIGNING_KEY`（Web プロセスの Secret と完全に同じ値）
+- エージェントが使用するモデルプロバイダーの API キーや、モデル、MCP サーバー、リモート A2A エージェント、またはツールのために `librechat.yaml` で指定されているその他すべての変数
+- `/metrics` をスクレイピングする予定がある場合は、エージェントホストで `METRICS_SECRET`
+
+以下のシークレットは、Web 専用のシークレットを含まないようにしてください(`JWT_SECRET`、`CREDS_KEY`、`RAG_JWT_SECRET`、`CODEAPI_JWT_PRIVATE_KEY*`、または[シークレットが分割される理由](#why-secrets-are-split)に記載されているその他のもの)。両方の Kubernetes Secret を作成してください:
+
+```bash
+kubectl create secret generic librechat-agent-host --from-env-file=run.env
+openssl rand -hex 32 | tr -d '\n' | \
+  kubectl create secret generic librechat-agent-host-token --from-file=token=/dev/stdin
+```
+
+**期待される結果:** `kubectl` が `secret/librechat-agent-host created` と `secret/librechat-agent-host-token created` を出力します。
+
+  </Step>
+  <Step>
+
+### `values.yaml` を設定してデプロイする [#configure-valuesyaml-and-deploy]
+
+`agentHost.enabled: true` を設定し、両方の Secret を参照します(`agentHost.existingSecretName` は `global.librechat.existingSecretName` と異なる必要があります)。次に、ファイルストレージモード(`agentHost.sharedImageVolume`)を選択し、`librechat.yaml` に `tokenFile: /etc/librechat/agent-host/token` を指定して `endpoints.agents.host` を追加します。
+
+- `DOMAIN_CLIENT`、`DOMAIN_SERVER`、またはその他の実行設定が `librechat.configEnv` ではなく `global.librechat.env` やWebのSecretから取得されている場合は、それらを `agentHost.configEnv` または `agentHost.env` に追加してください。
+- カスタムの `pairing.tokenEnv` 変数は `librechat.configEnv` に含めないでください(Web Secret または `global.librechat.env` に設定してください)。チャートが自動的に除去するのは `CODE_BRIDGE_ADMIN_TOKEN` だけで、カスタムの変数名は除去されません。
+
+```yaml filename="values.yaml"
+agentHost:
+  enabled: true
+  existingSecretName: librechat-agent-host
+  tokenSecret:
+    name: librechat-agent-host-token
+  # Set false when storing files in S3, Azure, or Firebase.
+  # Set true only for local file storage (requires ReadWriteMany volumes below).
+  sharedImageVolume: false
+
+librechat:
+  configYamlContent: |
+    version: 1.3.21
+    endpoints:
+      agents:
+        host:
+          url: http://<release>-librechat-agent-host:3081
+          webUrl: http://<release>-librechat:3080
+          tokenFile: /etc/librechat/agent-host/token
+```
+
+もしファイルをオブジェクトストレージではなくローカルに保存する場合は、`agentHost.sharedImageVolume: true` と `librechat.imageVolume.accessModes: ReadWriteMany` を設定してください。(`ReadWriteMany` を指定すると、複数の Pod が同じボリュームをマウントして書き込めるようになります。)両方の Deployment で、同じ `ReadWriteMany` の PVC を `/app/uploads` にマウントしてください。
+
+```yaml filename="values.yaml"
+librechat:
+  imageVolume:
+    enabled: true
+    accessModes: ReadWriteMany
+
+volumes: &shared-uploads
+  - name: uploads
+    persistentVolumeClaim:
+      claimName: librechat-uploads
+volumeMounts: &shared-uploads-mount
+  - name: uploads
+    mountPath: /app/uploads
+
+agentHost:
+  sharedImageVolume: true
+  volumes: *shared-uploads
+  volumeMounts: *shared-uploads-mount
+```
+
+リリースをインストールまたはアップグレードする:
+
+```bash
+helm upgrade --install <release> oci://ghcr.io/librechat-ai/librechat-chart/librechat -f values.yaml
+```
+
+**確認できる内容:** Helm はレンダリングエラーなしでリリースのアップグレードを完了し、`<release>-librechat` と `<release>-librechat-agent-host` の両方の Deployment がPodの作成を開始します。
+
+`librechat.yaml` を独自の ConfigMap(`librechat.existingConfigYaml`)で管理している場合は、アップグレードを実行する**前に**、その ConfigMap に `endpoints.agents.host` を追加してください。Helm は外部 ConfigMap への後からの編集を検出しないため、ConfigMap を編集した後は、両方の Deployment を一緒に再起動してください。
+
+```bash
+kubectl rollout restart deployment/<release>-librechat deployment/<release>-librechat-agent-host
+```
+
+  </Step>
+</Steps>
+
+### Helm ネットワークポリシー、プローブ、メトリクス [#helm-network-policy-probes-and-metrics]
+
+**NetworkPolicy (`agentHost.networkPolicy.enabled: true`):**
+
+- これは、クラスターのネットワークプラグインが Kubernetes NetworkPolicy を適用する場合にのみ有効となり、エージェントのホストポッドにのみ適用されます。
+- デフォルトのイングレスでは、Web Pod、マルチレプリカの `stdio` MCP 転送用の兄弟エージェントホスト Pod、および `agentHost.networkPolicy.metricsFrom` からのポート `3081` へのアクセスが許可されています。
+- デフォルトのエグレス(外向き通信)では、DNS、Webポッド、同階層のエージェントホストポッド、およびバンドルされたチャートのサービス(MongoDB、Redis、Meilisearch、RAG API、Langfuseファンアウト)への通信が許可されます。また、`agentHost.networkPolicy.publicPorts`(デフォルトでは`[443]`)で指定されたポートを使用したパブリックIPへの通信も許可されます。
+- `agentHost.networkPolicy.egress` のルールを、チャート外にある外部データベース、プライベートモデルエンドポイント、またはプライベート MCP サーバーごとに追加してください。
+- Because the web process also calls remote A2A agents directly, any separate NetworkPolicy on web pods must allow outbound traffic to those A2A endpoints.
+
+Note: the sentence contains no code, URLs, or protected terms, so it is translated as prose. The term "NetworkPolicy" is kept as-is because it is a Kubernetes resource name.
+
+Translation:
+
+ウェブプロセスはリモートのA2Aエージェントも直接呼び出すため、ウェブPodに対して個別のNetworkPolicyを設定する場合は、それらのA2Aエンドポイントへの送信トラフィックを許可する必要があります。
+
+**プローブとメトリクス:**
+
+- **Probes:** Startup and liveness probes call `/livez`, returning `200 OK` once listening. Readiness calls `/readyz`, returning `503 NOT_READY` until startup finishes (Redis, MongoDB indexes, and `run_users`), whenever Redis disconnects, or while draining on shutdown. In releases after v0.9.0, also while a connected Redis does not answer and, with `server.readiness.checks.database: true`, while the database does not answer.
+- **メトリクス:** ポート `3081` の `/metrics` は、`METRICS_SECRET` が `agentHost.existingSecretName` に設定され、かつスクレイパーが `Authorization: Bearer <METRICS_SECRET>` を送信しない限り、`401` を返します。スクレイプ用のアノテーションは `agentHost.service.annotations` の下に追加し、スクレイパーを `agentHost.networkPolicy.metricsFrom` で許可してください。
+
+### Helm のセットアップを確認する [#verify-helm-setup]
+
+1. `kubectl get pods -l app.kubernetes.io/instance=<release>` で両方の Deployment が準備完了になるまで待機します。web と agent host の Pod はどちらも `Running` かつ `1/1` ready と表示されるはずです(v0.9.0 以降のリリースでチャート `3.3.0` を使用し、`extraction.enabled` が `true` の場合は `2/2`)。
+2. `kubectl logs deployment/<release>-librechat-agent-host` でエージェントホストのログを確認します。`Agent host listening on port 3081` が表示され、`[agent host] Not ready` や MongoDB の接続拒否エラーが出ていなければ正常です。
+3. LibreChat でエージェントにメッセージを送信し、ストリーミングと保存が正常に行われることを確認します。
+
+### Helm でシングルプロセスに戻す [#go-back-to-one-process-helm]
+
+`librechat.yaml`(`librechat.configYamlContent`または`librechat.existingConfigYaml` ConfigMap)から`endpoints.agents.host`を削除し、values内で`agentHost.enabled: false`を設定してから、`helm upgrade`を実行してください。`librechat.existingConfigYaml`を使用している場合は、さらに`kubectl rollout restart deployment/<release>-librechat`を実行してください。
+
+## 設定キーと環境変数 [#configuration-keys-and-environment-variables]
+
+`endpoints.agents.host` ブロックは起動時に `librechat.yaml` から読み込まれるのみであり、管理パネルやユーザーごとの上書きによって変更することはできません。完全な参照表については、[`endpoints.agents.host`](/docs/configuration/librechat_yaml/object_structure/agents#host) および [Agent Host 環境変数](/docs/configuration/dotenv#agent-host) を参照してください。
+
+### `endpoints.agents.host` キー [#endpointsagentshost-keys]
+
+`url` はエージェントホストを直接指定し、`webUrl` はウェブプロセスを直接指定してください。v0.9.0 以降のリリースでは、実行情報、キュー操作、課金に関する `webUrl` へのリクエストはリダイレクトで停止します。v0.9.0 では、これらのリクエストはリダイレクトに従います。
+
+| キー | 型 | デフォルト | 範囲 / ルール | 目的 |
+| --- | --- | --- | --- | --- |
+| `url` | 文字列 (URL) | 必須 | 有効な URL | Web プロセスがエージェントホストに到達する内部アドレス。公開しないこと。 |
+| `webUrl` | 文字列 (URL) | 必須 | 有効な URL | エージェントホストが後続キューイングおよび仲介呼び出しのために Web プロセスに到達する内部アドレス。公開しないこと。 |
+| `tokenFile` | 文字列 | 必須 | 空でないパス | 共有サービストークン（1 行あたり 32 文字以上の表示可能な ASCII 文字）を含むファイル。`AGENT_HOST_TOKEN` が設定されている場合はそちらが優先される。 |
+| `queueTimeoutMs` | 整数 | `30000` | `1000` ～ `300000` | エージェントホストが、Web プロセスによる後続作業のキューイングまたは課金要求の受理を待つミリ秒数。 |
+| `tokenTimeoutMs` | 整数 | `60000` | `1000` ～ `300000` | エージェントホストが、Web プロセスによる仲介されたトークン、認証情報、承認、またはシークレットの要求への応答を待つミリ秒数。 |
+| `ticketGraceMs` | 整数 | `3600000` | `0` ～ `86400000` | 実行終了後に、（バックグラウンドツールやサブエージェントのために）ユーザートークンを要求できる猶予のミリ秒数。 |
+| `programPingMs` | 整数 | `15000` | `1000` ～ `300000` | Web とエージェントホスト間の `stdio` MCP 接続で、キープアライブの ping を送信する間隔のミリ秒数。 |
+| `programIdleMs` | 整数 | `45000` | `2000` ～ `600000` | `stdio` MCP 接続とそのプログラムが終了するまでの無通信時間のミリ秒数。`2 * programPingMs` 以上である必要がある。 |
+| `chargeAwayMs` | 整数 | `180000` | `1000` ～ `300000` | Web プロセスが応答しない間（再起動中など）、エージェントホストが回答の課金をリトライし続けるミリ秒数。 |
+| `chargeFailedMs` | 整数 | `30000` | `1000` ～ `300000` | Web プロセスが HTTP `500` を返した後に、エージェントホストが回答の課金をリトライするミリ秒数。 |
+| `startWithinMinutes` | 整数 | `60` | `0` ～ `720` | エージェントホストが引き受けるまで、スケジュール実行、イベント実行、キューイングされたチャットメッセージ、バックグラウンド応答が待機する分数（例：再起動中）。`0` の場合は数秒後に諦める。 |
+
+### 環境変数 [#environment-variables]
+
+| 変数 | プロセス | デフォルト | ルール / 用途 |
+| --- | --- | --- | --- |
+| `AGENT_SIGNING_KEY` | 両方 | なし（必須） | 32文字以上であること。両方のプロセスで同じ値を設定し、`JWT_SECRET` とは異なる値にすること。アクションのサインイン状態と永続化された MCP App バインディングに署名します。 |
+| `AGENT_HOST_TOKEN` | エージェントホスト（または両方） | なし | 設定されている場合、`tokenFile` を上書きします。1つ以上のトークンを（1行につき1つ）指定し、それぞれ32文字以上の表示可能な ASCII 文字で構成する必要があります。最初の行が送信され、すべての行が受け付けられます。 |
+| `LIBRECHAT_ENV_PATH` | 両方 | `.env`（Web）/ `.env.agent-host`（エージェントホスト） | 起動時に読み込まれる env ファイルのパス。 |
+| `BAN_VIOLATIONS` | 両方 | そのプロセスで未設定の場合は `false` | 両方のプロセスで同じ値を使用してください。v0.9.0 以降のリリースでは、Compose オーバーレイが `.env` からエージェントホストへこの値を渡します。v0.9.0 では、`.env.agent-host` にも設定してください。Helm では、`agentHost.configEnv` で上書きされない限り、`librechat.configEnv.BAN_VIOLATIONS` を共有します。カスタムの Compose ファイルやその他の構成では、両方のプロセスに設定してください。 |
+| `HOST` | エージェントホスト | `localhost`（Compose および Helm では `0.0.0.0`） | 待ち受けアドレス（IPv6 のみのクラスターでは、Helm の `agentHost.listenAddress` で `::` を指定）。 |
+| `PORT` | エージェントホスト | `3081` | 内部 HTTP ポート（Helm では `agentHost.service.port`）。 |
+| `METRICS_SECRET` | エージェントホスト | なし | エージェントホストの `/metrics` をスクレイピングするために必要な Bearer トークン。未設定の場合は `401` を返します。 |
+| `CONTINUE_ON_UNCAUGHT_EXCEPTION` | エージェントホスト | `false` | `true` に設定すると、キャッチされなかった例外の発生後もエージェントホストを稼働させ続けます。これにより、1つの失敗した実行によって、処理中の他の実行が終了することを防ぎます。 |
+
+In Docker Compose（`docker-compose.agent-host.yml`）では、`.env` に以下も必要です：`LIBRECHAT_IMAGE_TAG`（デフォルトは `latest`）、`MONGO_ROOT_PASSWORD`、`MONGO_APP_PASSWORD`、`MONGO_AGENT_HOST_PASSWORD`（`[A-Za-z0-9_-]` の文字からなる16文字以上、3つはすべて異なる値）、および `REDIS_PASSWORD`。
+
+## 何がどこで動作するか、制限、およびダウンタイム時の動作 [#what-runs-where-limits-and-downtime-behavior]
+
+### ワークロードの配置 [#workload-placement]
+
+| ワークロード | 実行場所 | 備考 |
+| --- | --- | --- |
+| チャットのターン（メッセージ、編集、再生成、承認/再開、セッションの引き継ぎ） | エージェントホスト | Web は認証、BAN、利用規約、プライベートテキスト、レート制限を確認したうえで引き継ぎます。ブラウザの SSE ストリーム、Stop、Steer は Redis を介して Web に残ります。 |
+| Agents API（`chat/completions`、`responses`、バックグラウンドレスポンス、Responses 経由の A2A タスク） | エージェントホスト | Web は認証、レート制限、引き継ぎを行い、回答を中継します。管理ルート（`/api/agents/v1/agents`、`/api/agents/v1/skills`）および読み取り/キャンセルルートは Web に残ります。 |
+| スケジュール | トリガーは Web、実行はエージェントホスト | タイマー、永続化、キューイングは Web に残ります。発火または再開されたターンは、チャットパスを経由してエージェントホストに送られます。 |
+| イベントトリガー | 受信とキューイングは Web、実行はエージェントホスト | 受信ルート（`/api/agents/events/in`）、トリガーのキューイング、フォローアップのキューイングは Web に残ります。ディスパッチされた実行はエージェントホストで行われます。 |
+| チャンネル（Slack、Discord） | ゲートウェイ/Webhook とトークンは Web、実行はエージェントホスト | チャンネルのサービストークンは Web（およびチャンネルゲートウェイ）に残ります。ディスパッチされたエージェントのターンはエージェントホストで実行されます。 |
+| `stdio` 経由の MCP サーバー | エージェントホスト | エージェントホストがすべての `stdio` プログラム（ディスカバリー、ユーザーごと、スケジュール、MCP Apps）を起動します。Web は何も起動せず、`/api/agents/programs` を介して通信します。 |
+| コードセッション | 実行はエージェントホスト、署名とステータスは Web | Web は `CODEAPI_JWT_PRIVATE_KEY*` と `pairing.tokenEnv`（`CODE_BRIDGE_ADMIN_TOKEN`）を保持し、サンドボックストークンを発行し、ワーカーのステータス確認に応答します。 |
+| サインイン、ページ、課金、承認、違反、認証情報、リーダータスク | Web プロセス | サインイン、UI、残高の引き落とし、保存された承認、初期のオーナーシップ付与、BAN、認証情報の復号、OAuth のリフレッシュ、DB インデックス、`run_users`、クラスターのリーダータスクは Web に残ります。 |
+
+両方のプロセスは、リモートのA2Aエージェントを直接呼び出します。`librechat.yaml` でリモートA2Aエージェントや `stdio` MCPサーバーに対して参照される環境変数は、両方のプロセスで同じ値を持つ必要があります。
+
+### 制限事項と運用上の注意点 [#limits-and-operational-notes]
+
+- **リクエストサイズ:** エージェントホストは最大 `4 MB` の JSON ハンドオーバーペイロードを受け付けます。MCP プログラムメッセージのリクエストは最大 `1 MB` を受け付け、`512 KiB` 単位でチャンク分割されます。
+- **シャットダウンの猶予時間:** `SIGTERM` を受信すると、エージェントホストは新しい実行の受け付けを停止し、最大 `60` 秒間アクティブな実行をドレイン（完了待ち）または保存します。`stop_grace_period`（Compose）および `agentHost.terminationGracePeriodSeconds`（Helm）は、これより大きい値（デフォルトでは `75` 秒）に設定したままにしてください。Helm では、`SIGTERM` の前に 5 秒間の `preStop` スリープも実行されます。
+- **実行チケットの有効期間:** 引き継がれた各実行には、`24` 時間有効な署名付きチケットが付与されます。実行が終了した後も、Web プロセスはバックグラウンドツールやサブエージェントのために、`ticketGraceMs`(デフォルトでは `1` 時間)の間、ユーザーのトークンリクエストを引き続き受け付けます。
+- **`stdio` MCP servers outside the agent host:** v0.9.0 以降のリリースでは、`.env` で `MCP_PROGRAMS=1` を設定すると、これらのプログラムは両方のプロセスについて[専用のコンテナ](/docs/local/docker#mcp-programs)内で実行されます。この節の `stdio` サーバーに関する注意事項は適用されません。
+- **`stdio` MCP メモリ:** ウェブのレプリカおよびユーザーごとのすべての `stdio` サーバープロセスは、エージェントホスト内で実行されます。それに応じてメモリ上限のサイズを設定してください。
+- **`stdio` MCP ファイルとバイナリ:** `stdio` サーバーに必要なファイルをエージェントホストにマウントし、`DEPLOYMENT_PLUGINS_DIR` を使用する場合は両方のプロセスにマウントしてください。`node`、`npx`、`uvx`、`python3` 以外のランタイムバイナリが必要な場合はインストールしてください(`librechat-api` には `python3` が含まれていません)。
+- **プラグインフック（`DEPLOYMENT_PLUGIN_HOOKS` と `agentPlugins.requireGuards`）:** `.env` と `.env.agent-host` の両方に、同じ値で `DEPLOYMENT_PLUGIN_HOOKS` を設定してください。エージェントは `agent-host` で実行されるため、そこで設定を省略すると、プラグインフックがツール呼び出しをチェックしなくなります。
+
+  各回の実行の引き継ぎ時に、エージェントホストは自身のプラグイン、フック、`agentPlugins.onGuardFailure`、`agentPlugins.hookTimeoutMs` をウェブプロセスと比較し（フックの背後で動作するプログラムは比較されません）、差異があればログに記録します（1つのセットアップにつき10分に最大1回）。いずれかのプロセスで [`agentPlugins.requireGuards: true`](/docs/configuration/librechat_yaml/object_structure/config#agentplugins) が設定されている場合、両プロセス間に差異がある間は実行が開始されません。
+- **`stdio` MCP のプロキシ**: ウェブとエージェントホストの間に置くカスタムプロキシは、`programPingMs`（デフォルト `15` 秒）より長いアイドル接続を許可する必要があります。`/api/agents/programs` をバッファリングしてはなりません。エージェントホストは `x-accel-buffering: no` を送信するため、デフォルトの nginx は変更不要です。
+- **`stdio` MCP の複数レプリカ:** レプリカは、ストリームが開かれた Pod の IP とポートへ `stdio` メッセージを直接転送します。ループバックアドレスから接続を引き渡すサイドカープロキシを使用すると、複数レプリカでの `stdio` 転送が正しく動作しなくなります。
+
+### エージェントホストがダウンしている場合にユーザーに表示される内容 [#what-users-see-when-the-agent-host-is-down]
+
+- **チャットターン:** Webプロセスは、`code: "SERVER_NOT_READY"`、`Retry-After: 1`、および`"Agent runs are unavailable right now."`を含むHTTP `503`を返します。
+- **チャットの再試行:** ブラウザは同じリクエストIDを使用して、最長2分間、1秒ごとに待機と再試行を行います。ホストがまだ利用できない場合は、メッセージの下に `"Agent runs are unavailable right now."` と表示され、ユーザーはメッセージを再送信できます。
+
+  v0.9.0以降のリリースでは、ツールの承認、エージェントからの質問への回答、およびツールへの入力は、同じ方法で最大2分間待機し、再試行されます。
+- **Agents API:** リクエストは HTTP `503` を返し、`code: "agent_host_unavailable"`、`Retry-After: 1`、および `"Agent runs are unavailable right now."` を含みます。
+- **スケジュール実行、イベント、キューに入ったメッセージ、バックグラウンドレスポンス:** 実行プロセスがその実行を引き受けなかったことが確実な場合(5秒以内に接続がない、準備ができていない、またはバージョンの不一致)、これらは再試行回数を消費せずに、`startWithinMinutes`(デフォルトは`60`分。先行するスケジュールまたは`events.runs`の期限によって上限が設けられます)まで待機します。
+
+  キューに入ったチャットメッセージには **「エージェントが利用可能になるまで待機しています」** と表示され、削除できます。スケジュールとイベントは実行履歴で **「待機中」** と表示され、オフまたは削除されている場合は開始されません。バックグラウンドの応答はキャンセルできます。
+
+  スケジュールやイベントは、制限時間を過ぎると **Missed**(**Not started in time**)として記録されます。これは失敗としてはカウントされません。また、バックグラウンドのレスポンスは、コード `not_started_in_time` を伴う `failed` として終了します。
+
+  webプロセスも停止していた場合、ウィンドウが終了してから5分以上経過した実行は、復帰時に中止されます。エージェントホストが復帰すると、待機中の実行は通常の同時実行数の制限内で、最大1分間に分散して開始されます。
+- **接続がハンドオーバー中に切断された場合（APIまたはリクエストIDなし）:** TCP接続の確立後に接続が切断された場合、Webプロセスは HTTP `502`（`agent_run_outcome_unknown`）を返し、リクエストを再送しません。メッセージは `"The connection to the agent run was lost. It may have started."` と表示されます。また、`x-should-retry: false` を設定します。
+- **接続がハンドオーバー中に切断された場合（リクエストID付きのチャット）:** クライアントリクエストIDを指定してチャットのターンを再試行すると、既存の実行に再参加するか、二重課金されることなく回答を返します。
+- **実行中のラン:** エージェントホストがラン実行の途中でクラッシュした場合、別のサーバーがその書き込みをフェンシングし、Redis のリースが期限切れになった時点でランを終了します。デフォルトでは、これに `ttlMs + recoverAfterMs`(40 秒、15 秒ごとに確認)かかります。最初のリースを取得する前にホストが停止した場合は、`startWithinMs`(2 分、さらに 15 秒のスイープ)かかります。
+- **クラッシュ後の部分的な回答:** 保存された部分的な回答は保持され、ユーザーに再試行を促します。詳しくは [`redisGenerationLease`](/docs/configuration/librechat_yaml/object_structure/agents#redisgenerationlease) を参照してください。
+- **`stdio` MCP servers:** エージェントホストに到達できない間、ツール呼び出しは失敗します。エージェントホストが再起動すると、その `stdio` プログラムは終了し、Web プロセスは自動的に再接続します。
+
+## アップデート、ローリングアップデート、混在バージョン、ロールバック [#updating-rolling-updates-mixed-versions-and-rollback]
+
+v0.9.0 以降のリリースでは、まずウェブプロセスを更新し、その後でエージェントホストを同じリリースに更新してください。両方が最新になるまでは、中断された実行によってクレジットが保留のまま残ったり、切り離されたアクションのフォローアップや、キューに入った **Steer** メッセージが遅延したりする可能性があります。v0.9.0 では、両方のプロセスを同時に更新してください。
+
+- **Docker Compose:** `LIBRECHAT_IMAGE_TAG` を設定し、`docker compose -f docker-compose.yml -f docker-compose.agent-host.yml pull` を実行します。同じ2つのファイルを使って `up -d api` を実行し、web プロセスが `/readyz` で `200` を返すまで待ってから、`up -d` を実行します。オーバーレイが待機するのは `api` の起動のみです。
+- **まず MongoDB の権限を更新する(Helm および外部 MongoDB):** リリースごとに `agent-host` ロールに必要な権限が異なる場合があります。新しいエージェントホストを起動する前に、新しいイメージで `node /app/config/agent-host-rights.js LibreChat > rights.json` を実行してください。その後、`mongosh` で `db.updateRole('agent-host', { privileges })` を実行します。
+- **作成ロールの更新:** Docker Compose(`docker-compose.agent-host.yml`)では、`up -d` を実行すると `mongodb-logins` が `agent-host` ロールを自動的に更新します。
+- **Helm:** 両方のDeploymentは`image.tag`を共有しており、順序を固定せずにロールアウトされます。webを先に更新するには、エージェントの実行を一時停止する計画を立ててください。新しいタグを指定し、`agentHost.replicaCount: 0`を付けて`helm upgrade`を実行します。webのロールアウトが完了したら、以前のエージェントホストのレプリカ数に戻し、再度`helm upgrade`を実行します。
+- **ローリングアップデート:** エージェントホストの Deployment は `maxSurge: 1` と `maxUnavailable: 0` を使用します。エージェントホストが先に起動し、`mcpServers` が変更されている場合、新しい web Pod が起動するまでは古いサーバーリストしか認識しません。
+- **引き継ぎバージョンの変更(アップデート時):** リリースによって実行の引き継ぎ形式が変わる場合があります。1つのプロセスだけが更新されている間、実行プロセスは新しい実行を開始や課金の前に拒否します。チャットのやり取りの場合、ブラウザは同じリクエストIDを使用して、最大2分間、1秒ごとに再試行します。
+- **バージョンがまだ一致していない場合:** 2分後に、再送信するメッセージの下に `"Agent runs are unavailable right now."` が表示されます。ツールの承認と質問は画面に残るため、再度送信できます。Agents API へのリクエストには、`Retry-After: 1` を伴う HTTP `503` が返されます。
+- **ローリングアップデート中のキュー済み実行:** キューに入ったスケジュール、イベント、チャットメッセージ、およびバックグラウンドの応答は、エージェントホストの再起動中や別のリリースの実行中、`startWithinMinutes`(デフォルトは `60` 分。`0` の場合は数秒後に破棄されます)まで待機します。
+- **ローリングアップデート時の `agentPlugins.requireGuards: true`:** いずれかのプロセスで `requireGuards: true` が設定されている場合、ローリングアップデート中に2つのプロセス間で plugins、hooks、`agentPlugins.onGuardFailure`、または `agentPlugins.hookTimeoutMs` が異なると、新たな実行は開始されません。直接の API 呼び出しには HTTP `503` が返され、新しいチャットメッセージは短時間リトライされ、スケジュール実行、イベント実行、キュー登録された作業、およびバックグラウンド作業は `startWithinMinutes` の範囲内でリトライされます。
+- **`librechat.yaml` を編集した後:** Compose では両方のプロセスを一緒に再起動するか、Helm では外部の `existingConfigYaml` ConfigMap を使用してください。これにより、Web プロセスがデータベースインデックスと `run_users` ビューを更新できるようになります。
+- **ウェブ再起動中の課金:** ウェブプロセスの再起動中、エージェントホストは最大 `chargeAwayMs`(デフォルトでは3分)の間、回答の課金を再試行します。確認されなかった金額は、再試行を断念した場合にログに記録されます。
+- **段階的にサービストークンをローテーションする:** `tokenFile` と `AGENT_HOST_TOKEN` は、1行に1つのトークンを受け付けます。両方のプロセスは、列挙されたいずれのトークンも受け入れ、先頭行のトークンを送信するため、認証の不一致を起こさずにローリング再起動が可能です(単一インスタンスの再起動では、サービスが短時間中断されます)。
+  1. 新しいトークンを2行目に追記し、両方のプロセスを再起動(またはロール)してください。
+  2. 新しいトークンを1行目に移動し(古いトークンは2行目に残したまま)、両方のプロセスを再起動(またはロール)してください。
+  3. 古いトークンを削除し、両方のプロセスを再起動(またはロールアウト)してください。
+- **ロールバック:** 両方のプロセスを同じ以前のリリースに一緒に戻すか、`endpoints.agents.host` を削除して、データ損失なしで単一プロセス構成に戻します。v0.9.0 より古いリリースにロールバックする前に、まずエージェントホストを停止し、`endpoints.agents.host` を削除してください。それらのリリースにはエージェントホストプロセスが含まれていません。
+
+## よくあるエラー [#common-errors]
+
+| メッセージ | 原因と対処 |
+| --- | --- |
+| `endpoints.agents.host needs USE_REDIS and USE_REDIS_STREAMS` | Redis Streams が有効になっていません。`USE_REDIS=true` を設定し、`REDIS_URI` を指定してください。また、両方のプロセスで `USE_REDIS_STREAMS` は未設定にするか `true` にしてください。 |
+| `endpoints.agents.host cannot be used with an in-memory checkpointer` | `endpoints.agents.checkpointer.type` が `memory` になっています。削除するか、`type: mongo` に設定してください。 |
+| `endpoints.agents.host.programIdleMs must be at least twice as long as programPingMs` | `programIdleMs` が `2 * programPingMs` を下回っています。`programIdleMs` を引き上げるか、`programPingMs` を引き下げてください。 |
+| `endpoints.agents.host needs AGENT_SIGNING_KEY, the same in both processes, with at least 32 characters` | `AGENT_SIGNING_KEY` が未設定であるか、短すぎます。`openssl rand -hex 32` で生成し、両方のプロセスに同じ値を設定してください。 |
+| `AGENT_SIGNING_KEY must differ from JWT_SECRET when endpoints.agents.host is set` | `AGENT_SIGNING_KEY` が `JWT_SECRET` と同じ値になっています。`AGENT_SIGNING_KEY` には別の値を生成してください。 |
+| `endpoints.agents.host.tokenFile holds no token`、`A service token needs at least 32 characters`、または `A service token may hold only visible ASCII characters` | サービストークンが空であるか、32 文字未満であるか、空白または非 ASCII 文字を含んでいます。`openssl rand -hex 32` を使って置き換えてください。 |
+| `The agent host must not have the web process's secrets ...` | Web プロセス専用のシークレットが、エージェントホストの環境変数または `.env.agent-host`（`LIBRECHAT_ENV_PATH`）に設定されています。削除してください（Helm の場合は、カスタムの `pairing.tokenEnv` を `librechat.configEnv` に含めないでください）。 |
+| HTTP `401`（`invalid_service_token`、`Unauthorized`） | Web プロセスとエージェントホストで、サービストークンが一致していません。両方のプロセスで `AGENT_HOST_TOKEN` または `tokenFile` の値が一致しているか確認してください（ローテーション中は、両方のトークンを別々の行に記載してください）。 |
+| `endpoints.agents.host is not configured` | `librechat.yaml` に `endpoints.agents.host` が記載されていない状態でエージェントホストが起動しました。同じ `librechat.yaml` を両方のプロセスにマウントしてください。 |
+| `[agent host] Not ready. The database lacks ...` | インデックス、`run_users` ビュー、または `listCollections` の権限が不足しているため、`/readyz` が `503` のままになっています。`librechat.yaml` を編集した後に web を再起動し、`run_users` で `collMod` が使えること、`agent-host` で `listCollections` が使えることを確認してください。 |
+| `[agent host] The database login of agent runs has no right for a command` | MongoDB がコマンド（`code: 13`）を拒否しました。実行中のイメージから `rights.json` を再生成し、`db.updateRole('agent-host', { privileges })` を適用して、カスタムのチェックポイント名を確認してください。 |
+| `The program of the MCP server "<name>" is not running: ...` | エージェントホスト上で `stdio` MCP サーバーの起動に失敗しました。到達性を確認し、両方のプロセスで `librechat.yaml` と参照されている環境変数が一致しているか確認して、エージェントホストのログを調べてください。 |
+| `MONGO_ROOT_PASSWORD is not the one that this database was set up with` | ボリュームに `root` がすでに存在する場合に `mongodb-logins` が出力します。`MONGO_ROOT_PASSWORD` に既存の `root` のパスワードを設定してください。 |
+| `... needs 16 or more letters, digits, "_" or "-"` または `Each MongoDB login needs a password of its own` | Compose で `mongodb-logins` が出力します。3 つの MongoDB ログインすべてに、`[A-Za-z0-9_-]` から成る 16 文字以上の有効で互いに異なるパスワードを設定してください。 |
+| Helm のレンダリングエラー（`agentHost.existingSecretName must not be global.librechat.existingSecretName`、`agentHost.sharedImageVolume needs librechat.imageVolume.accessModes: ReadWriteMany`、または `agentHost.enabled needs this in librechat.configYamlContent`） | `agentHost.existingSecretName` には別の Secret を使用してください。`sharedImageVolume` を `false` に設定するか、画像と `/app/uploads` 用に `ReadWriteMany` のボリュームをマウントしてください。また、`endpoints.agents.host` を追加し、`tokenFile: /etc/librechat/agent-host/token` を指定してください。 |
