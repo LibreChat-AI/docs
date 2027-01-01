@@ -12,8 +12,9 @@ import {
   isHeading,
   headingHasExplicitId,
   headingSlugText,
-  unescapeJsString,
-  escapeJsString,
+  readQuotedValue,
+  writeQuotedValue,
+  quotedValueParses,
   type Segment,
 } from './segment'
 import { validatePreservedText, validateTranslation } from './validate'
@@ -343,14 +344,14 @@ export async function runTranslation(opts: RunOptions): Promise<RunStats> {
             // counter and retry it. Returning without marking them would let prune
             // delete every block and give-up marker unique to this page, so that
             // retry would re-translate blocks that never changed. Mirrors exactly what
-            // the real translation path below hashes, jsQuote unescaping included.
+            // the real translation path below hashes, quoted value reading included.
             const quarantined = matter(source)
             for (const seg of segmentMarkdown(quarantined.content)) {
               if (seg.kind !== 'translatable') continue
-              const segText = seg.jsQuote ? unescapeJsString(seg.text, seg.jsQuote) : seg.text
+              const segText = seg.quoted ? readQuotedValue(seg.text, seg.quoted) : seg.text
               const segHash = hashText(segText)
               tm.markUsed(segHash)
-              tm.markUsed(giveUpKey(segHash, seg.jsQuote ? 'inline' : 'block'))
+              tm.markUsed(giveUpKey(segHash, seg.quoted ? 'inline' : 'block'))
             }
             for (const key of TRANSLATED_FRONTMATTER_KEYS) {
               const val = quarantined.data[key]
@@ -393,13 +394,22 @@ export async function runTranslation(opts: RunOptions): Promise<RunStats> {
               }
               continue
             }
-            // Values from quoted JS/JSX string literals: translate the unescaped
-            // text, then re-escape for the enclosing quote so a natural apostrophe
-            // in the translation can't break the generated MDX.
-            if (seg.jsQuote) {
-              const clean = unescapeJsString(seg.text, seg.jsQuote)
+            // Quoted values inside a JSX tag: translate the text they stand for, then
+            // escape it for the enclosing quote so a natural apostrophe or quotation
+            // mark in the translation can't break the generated MDX.
+            if (seg.quoted) {
+              const { quoted } = seg
+              const clean = readQuotedValue(seg.text, quoted)
               const t = await translateString(ctx, clean, 'inline', neighborContext(segs, i))
-              outSegs.push({ text: escapeJsString(t, seg.jsQuote) })
+              const written = writeQuotedValue(t.replaceAll(/^[\r\n]+|[\r\n]+$/g, ''), quoted)
+              // A value that still breaks the syntax stays English on its own, so it
+              // cannot take the whole page down with it.
+              if (quotedValueParses(written, quoted)) {
+                outSegs.push({ text: written })
+              } else {
+                progress.note(`${locale}: keeping source for a value that breaks ${rel}`)
+                outSegs.push({ text: seg.text })
+              }
               continue
             }
             let text = await translateString(ctx, seg.text, 'block', neighborContext(segs, i))

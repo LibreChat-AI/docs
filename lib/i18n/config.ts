@@ -36,7 +36,7 @@ export const PROMPT_VERSION = '2'
  * blocks without invalidating the (far larger) set of good translations that a
  * PROMPT_VERSION bump would discard.
  */
-export const VALIDATOR_VERSION = '1'
+export const VALIDATOR_VERSION = '2'
 
 /**
  * Model id used for translation. Validate CJK quality before changing the default.
