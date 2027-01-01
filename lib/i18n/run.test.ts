@@ -185,6 +185,72 @@ describe('runTranslation', () => {
     expect(out).toContain("l\\'utilisateur")
   })
 
+  /** Translates quoted values with `answers`, echoing every other string. */
+  const answering = (answers: Record<string, string>): TranslateModel => ({
+    generate: async (input) => {
+      const text = await stub.generate(input)
+      return answers[text] ?? text
+    },
+  })
+
+  /** Runs one page for `de` and returns the written body and the run's skips. */
+  const translatePage = async (body: string, answers: Record<string, string>) => {
+    await writeFile(join(content, 'index.mdx'), `---\ntitle: Hello\n---\n\n${body}\n`)
+    const stats = await runTranslation({
+      contentDir: content,
+      cacheDir: cache,
+      locales: ['de'],
+      model: answering(answers),
+    })
+    const out = await readFile(join(content, 'index.de.mdx'), 'utf8').catch(() => '')
+    return { skipped: stats.skipped, body: matter(out).content.trim() }
+  }
+
+  it('writes quotation marks in a plain attribute as character references', async () => {
+    const { skipped, body } = await translatePage('<Frame alt="The &quot;Save&quot; button" />', {
+      'The "Save" button': 'Der „Speichern"-Knopf',
+    })
+    expect(skipped).toEqual([])
+    expect(body).toBe('<Frame alt="Der „Speichern&quot;-Knopf" />')
+  })
+
+  it('keeps the other quote as it is in an expression string', async () => {
+    const { skipped, body } = await translatePage(`<Tabs items={['Welcome', "Alerts"]} />`, {
+      Welcome: 'Dire "Hallo"',
+      Alerts: "L'alerte",
+    })
+    expect(skipped).toEqual([])
+    expect(body).toBe(`<Tabs items={['Dire "Hallo"', "L'alerte"]} />`)
+  })
+
+  it('keeps a string in English when the answer runs over several lines', async () => {
+    const { skipped, body } = await translatePage(`<Tabs items={['Welcome', 'Alerts']} />`, {
+      Welcome: 'Willkommen\n\nNote: this is a tab label.',
+      Alerts: 'Warnungen\n',
+    })
+    expect(skipped).toEqual([])
+    expect(body).toBe(`<Tabs items={['Welcome', 'Warnungen']} />`)
+  })
+
+  it('keeps one string in English instead of the page when it breaks the syntax', async () => {
+    const { skipped, body } = await translatePage(`<Tabs items={['Welcome', 'Alerts']} />`, {
+      Welcome: 'Willkommen \\',
+      Alerts: 'Warnungen',
+    })
+    expect(skipped).toEqual([])
+    expect(body).toBe(`<Tabs items={['Welcome', 'Warnungen']} />`)
+  })
+
+  it('leaves the values inside an example cell alone', async () => {
+    const example = `'kinds: ["prompt", "skill", "agent"]'`
+    const { skipped, body } = await translatePage(
+      `<OptionTable options={[['kinds', 'Array', 'Which kinds.', ${example}]]} />`,
+      { 'Which kinds.': 'Welche Arten.', agent: "l'agent" },
+    )
+    expect(skipped).toEqual([])
+    expect(body).toBe(`<OptionTable options={[['kinds', 'Array', 'Welche Arten.', ${example}]]} />`)
+  })
+
   it('preserves a backslash escape inside a single-quoted OptionTable description', async () => {
     // The description carries a single-backslash \n (a documented template
     // separator). It must survive the unescape/translate/re-escape round-trip
