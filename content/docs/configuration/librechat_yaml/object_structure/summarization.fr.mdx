@@ -14,24 +14,38 @@ Cette référence est destinée aux administrateurs de LibreChat qui configurent
 
 Le bloc `summarization` de premier niveau contrôle globalement le résumé des conversations et l'élagage du contexte. Il remplace les champs `summarize` et `summaryModel` par point de terminaison, désormais supprimés, sur les points de terminaison OpenAI personnalisés et Azure OpenAI.
 
-Lorsqu'une conversation dépasse la fenêtre de contexte du modèle, LibreChat compresse les messages les plus anciens dans un résumé de point de contrôle. Les résumés sont avec perte et peuvent omettre des détails ; vérifiez donc la transcription originale lorsque la formulation exacte ou un résultat d'outil précédent est important.
+### Lorsqu'une longue conversation atteint la limite de contexte [#when-a-long-chat-reaches-the-context-limit]
 
-Ce bloc configure également le **pruning du contexte**, qui réduit ou vide les résultats volumineux d'outils dans les anciens messages avant l'exécution de la summarization.
+1. Les instructions, les définitions d'outils, le résumé précédent, les messages et les résultats d'outils comptent tous dans le budget d'entrée de l'agent.
+2. Avant un appel au modèle, la [compaction anticipée](#compaction) peut résumer les anciens messages une fois par exécution, à 85 % d'utilisation par défaut. Cette vérification est distincte de `trigger`.
+3. Pour respecter la requête, LibreChat réserve une part `reserveRatio` du budget. Il peut raccourcir les appels et résultats d'outils volumineux, puis omettre les messages plus anciens afin de faire de la place pour les plus récents.
+4. Seulement si des messages ont été omis, LibreChat vérifie [`trigger`](#trigger). S'il est satisfait, LibreChat peut résumer la partie plus ancienne de l'historique qui tient encore. [`retainRecent`](#retainrecent) conserve les tours récents en dehors du résumé. S'il ne reste plus rien de plus ancien, LibreChat ignore le résumé.
+5. Si le résumé échoue ou revient vide, le contexte précédent reste en place. Si un nouveau résumé laisse trop peu de place pour les messages, LibreChat tronque à nouveau la requête. Si aucun message ne tient dans le contexte même après une troncature plus stricte, l'exécution peut se terminer par une erreur.
+
+**Exemple.** Avec `compaction.threshold: false` et un budget d'entrée de 10 000 tokens, `reserveRatio: 0.1` laisse 9 000 tokens. Un `token_ratio` de `0.8` seul n'a aucun effet à 8 000 tokens si tout tient. À 9 200 tokens, si l'élagage exclut un message, le ratio est de 9 200 / 10 000 = 0,92, donc le déclencheur est activé.
+
+Les messages précédents restent dans la transcription. Les résumés peuvent omettre des détails, alors vérifiez le chat d'origine pour le libellé exact ou un résultat d'outil précédent.
 
 Après un tour de résumé, la jauge d'utilisation du contexte compte la base de résumé enregistrée ainsi que les tours postérieurs au résumé, au lieu de l'historique écarté. Les totaux cumulés d'utilisation et de coût incluent toujours l'ensemble des dépenses de la branche.
 
 ## Compactage manuel du contexte [#manual-context-compaction]
 
-Lorsque `summarization.enabled` n'est pas défini sur `false`, les conversations d'Agent exposent un **Contexte compact** à partir des contrôles de conversation. Cela démarre un tour de résumé uniquement au niveau de la feuille de branche actuelle : LibreChat résume l'historique éligible, stocke le nouveau point de contrôle de résumé et se termine sans demander à l'Agent principal ou à un sous-agent de produire une réponse.
+Sauf si `summarization.enabled` est défini sur `false`, **Compact context** dans les commandes de la conversation démarre un résumé à la fin de la branche actuelle. Cela ne demande de réponse ni à l'agent principal ni à aucun sous-agent. Pendant qu'une réponse est en cours de diffusion, la requête attend le prochain point de sécurité.
 
-Les messages précédents restent visibles dans la transcription, mais les appels de modèle ultérieurs utilisent le résumé compacté ainsi que le contenu conservé par [`retainRecent`](#retainrecent). Le marqueur obtenu identifie une compaction initiée par l'utilisateur et s'ouvre pour afficher le [résumé de la conversation](/docs/user_guides/chatting#conversation-summary). L'utilisation de jetons par le module de résumé est enregistrée séparément. La compaction n'est pas disponible pour une nouvelle conversation, une génération en cours, une branche sans rien d'éligible à résumer, ou un déploiement où le résumé est désactivé. Si le module de résumé échoue ou ne produit aucun résumé, LibreChat laisse le contexte précédent inchangé et indique la raison.
+Le marqueur ouvre le [résumé de la conversation](/docs/user_guides/chatting#conversation-summary) et indique que vous l'avez demandé. Les appels suivants utilisent le résumé enregistré et les messages conservés. LibreChat enregistre séparément l'utilisation de jetons du module de résumé.
+
+Une nouvelle conversation ou une branche sans historique éligible n'a rien à compacter. Si la compaction manuelle échoue ou ne produit aucun résumé, LibreChat signale la raison et laisse le contexte précédent inchangé.
 
 ## Exemple [#example]
+
+Une demande de résumé peut inclure les outils de l'agent. Avec l'API Chat Completions, [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) nécessite `reasoning_effort: 'none'` pour utiliser des outils.
 
 ```yaml filename="summarization"
 summarization:
   provider: 'openAI'
   model: 'gpt-6-luna'
+  parameters:
+    reasoning_effort: 'none'
   maxSummaryTokens: 4096
   reserveRatio: 0.05
   trigger:
@@ -40,12 +54,6 @@ summarization:
   retainRecent:
     turns: 2
     tokens: 2000
-  contextPruning:
-    enabled: true
-    keepLastAssistants: 3
-    softTrimRatio: 0.3
-    hardClearRatio: 0.5
-    minPrunableToolChars: 50000
 ```
 
 ## enabled
@@ -149,6 +157,8 @@ Les valeurs doivent être des chaînes de caractères, des nombres, des booléen
 
 ## prompt
 
+Le SDK Agents définit [les deux invites par défaut](https://github.com/danny-avila/agents/blob/v4.2.45/src/summarization/shared.ts#L36-L89).
+
 <OptionTable
   options={[
     [
@@ -197,7 +207,7 @@ Les valeurs doivent être des chaînes de caractères, des nombres, des booléen
     [
       'reserveRatio',
       'Number',
-      'Fraction du budget de jetons réservée en marge (de 0 à 1). Empêche le contexte d\'atteindre sa capacité maximale.',
+      'Fraction du budget d\'entrée réservée lors de l\'élagage. Les valeurs comprises entre 0 et 1 réservent de l\'espace. Les valeurs 0 et 1 ne réservent rien.',
       'reserveRatio: 0.05',
     ],
   ]}
@@ -212,7 +222,7 @@ Les valeurs doivent être des chaînes de caractères, des nombres, des booléen
     [
       'trigger',
       'Object',
-      'Définit le moment où la synthèse est activée. Si ce paramètre est omis, la synthèse se déclenche dès que l\'élagage des messages supprime des messages.',
+      'Vérification facultative après l\'élagage qui retire des messages de la requête. Omettez-la pour tenter un résumé chaque fois que cela se produit.',
       '',
     ],
   ]}
@@ -239,12 +249,14 @@ Les valeurs doivent être des chaînes de caractères, des nombres, des booléen
 
 ### Types de déclencheurs [#trigger-types]
 
-| Type | Valeur | Se déclenche quand |
-| -------------------- | ---------------- | ----------------------------------------------------------------------------- |
-| `token_ratio` | `0.0-1.0` | La fraction de tokens de contexte utilisés atteint ou dépasse la valeur |
-| `remaining_tokens` | Entier positif | Le nombre de tokens de contexte restants descend à ou en dessous de la valeur |
-| `messages_to_refine` | Entier positif | Le nombre de messages éligibles à la synthèse atteint ou dépasse la valeur |
-| _(non défini)_ | Aucune | Chaque fois que l'élagage supprime des messages (comportement par défaut) |
+Les deux vérifications de jetons utilisent l'estimation avant l'exclusion des messages et le budget d'entrée complet avant la soustraction de `reserveRatio`.
+
+| Type | Valeur | Lorsque la vérification réussit |
+| --- | --- | --- |
+| `token_ratio` | `0.0-1.0` | La fraction du budget utilisée atteint ou dépasse la valeur. |
+| `remaining_tokens` | Entier positif | Le nombre de tokens restants descend au niveau de la valeur ou en dessous. |
+| `messages_to_refine` | Entier positif | L'élagage exclut au moins ce nombre de messages. |
+| _(non défini)_ | Aucune | L'élagage exclut au moins un message. |
 
 **Exemple :**
 
@@ -283,7 +295,9 @@ summarization:
     tokens: 2000
 ```
 
-Les deux champs sont facultatifs. Omettez `retainRecent` pour utiliser le comportement de compaction par défaut du SDK des Agents.
+Les deux champs sont facultatifs. Omettez `retainRecent` pour conserver jusqu'à deux tours récents, avec une cible de 16 % du budget d'entrée ou de 16 000 tokens, selon la valeur la plus petite. Un tour commence par un message de l'utilisateur et comprend les réponses et les résultats d'outils qui suivent.
+
+Le tour le plus récent peut dépasser la cible. Lors d'un tour long, LibreChat peut résumer les appels d'outils précédents avec leurs résultats. La compaction anticipée et mise en file d'attente conserve au moins une partie du tour le plus récent, même avec `turns: 0`.
 
 ## compaction
 
@@ -313,11 +327,14 @@ summarization:
     overflowRecovery: true
 ```
 
+La compaction anticipée donne la priorité à une requête utilisateur en file d'attente. Elle ignore la tentative automatique lorsque les instructions et les définitions d'outils atteignent à eux seuls le seuil.
+
 Comment fonctionne `overflowRecovery` :
 
 - Certains fournisseurs, souvent des modèles derrière une passerelle compatible OpenAI, acceptent moins que la fenêtre de contexte attribuée par LibreChat. Ils peuvent renvoyer une erreur générique telle que `The provided request is not valid`.
 - La récupération en cas de dépassement s'applique lorsqu'un tel rejet survient à 80 % du budget de contexte ou au-delà. L'exécution compacte le contexte et réessaie une seule fois ; un second rejet est signalé normalement.
-- La même règle permet à la compaction à 100 % d'utilisation, y compris la commande manuelle **Compact context**, de réduire sa propre entrée jusqu'à ce qu'elle tienne. Elle tronque d'abord la sortie des outils, puis la fin conservée.
+
+Lorsque l'entrée du résumeur est trop volumineuse, LibreChat peut raccourcir les résultats des outils et exclure les tours de conversation récents de la demande de résumé. Ces tours restent accessibles à l'agent. La compaction anticipée et la compaction en file d'attente peuvent également omettre les messages les plus anciens. Si l'entrée ne peut toujours pas tenir, la tentative échoue.
 
 ## contextPruning
 
@@ -332,16 +349,16 @@ Comment fonctionne `overflowRecovery` :
   ]}
 />
 
-L'élagage du contexte est optionnel et fonctionne indépendamment de la résumation. Il cible les résultats volumineux d'outils dans les anciens messages, en deux étapes progressives :
+La taille de pruning basé sur la position ne s'applique que lorsque la synthèse est désactivée et que `contextPruning.enabled` est `true`. Il affecte les résultats d'outils volumineux dans les messages plus anciens en deux étapes.
 
 1. **Soft trim :** Ne conserve que le début et la fin d'un résultat d'outil, avec des points de suspension entre les deux.
 2. **Effacement complet :** Remplace l'intégralité du résultat de l'outil par un bref espace réservé.
 
 Les deux étapes sont basées sur la position, de sorte que les messages situés plus près du début de la conversation sont élagués en premier.
 
-Lorsque l'élimination du contexte des agents (Agent context pruning) est activée, LibreChat enregistre le niveau d'estompage adaptatif de chaque agent et l'injecte dans les exécutions suivantes. Cela permet de maintenir stable la projection réservée au fournisseur d'un tour à l'autre, lors des reprises avec intervention humaine, des arrêts, des branches et des transferts entre répliques, ce qui améliore la réutilisation du cache de prompts d'Anthropic.
+Par ailleurs, LibreChat peut raccourcir les résultats des outils lorsque l'espace disponible diminue, même si la synthèse est activée. Il peut enregistrer le niveau de réduction pour chaque agent et le réutiliser d'un tour à l'autre, lors des pauses d'approbation, des arrêts, des branches et des transferts entre serveurs. Cela permet à Anthropic de réutiliser les invites mises en cache.
 
-Les messages stockés et les résultats des outils restent complets ; LibreChat n'écrase jamais l'historique canonique avec la projection estompée.
+Ces modifications affectent ce que reçoit le modèle. Les messages et résultats d'outils stockés restent complets.
 
 ### Sous-clés contextPruning [#contextpruning-sub-keys]
 
@@ -383,6 +400,7 @@ Seules les clés listées ci-dessus sont acceptées ; les clés supplémentaires
 
 ```yaml filename="summarization / contextPruning"
 summarization:
+  enabled: false
   contextPruning:
     enabled: true
     keepLastAssistants: 5
@@ -400,6 +418,8 @@ cache: true
 summarization:
   provider: 'openAI'
   model: 'gpt-6-luna'
+  parameters:
+    reasoning_effort: 'none'
   maxSummaryTokens: 4096
   reserveRatio: 0.05
   trigger:
@@ -408,12 +428,6 @@ summarization:
   retainRecent:
     turns: 2
     tokens: 2000
-  contextPruning:
-    enabled: true
-    keepLastAssistants: 3
-    softTrimRatio: 0.3
-    hardClearRatio: 0.5
-    minPrunableToolChars: 50000
 ```
 
 ## Migration depuis les paramètres par endpoint [#migration-from-per-endpoint-settings]
@@ -434,12 +448,14 @@ Supprimez ces champs et déplacez-les vers le niveau supérieur `summarization` 
 summarization:
   provider: 'My Endpoint'
   model: 'gpt-6-luna'
+  parameters:
+    reasoning_effort: 'none'
 ```
 
 ## Notes [#notes]
 
 - **Portée globale :** `summarization` s'applique globalement plutôt que par endpoint. Redémarrez LibreChat après avoir modifié `librechat.yaml`.
 - **Tours protégés :** `keepLastAssistants` protège les tours récents de l'assistant contre l'élagage, indépendamment de `softTrimRatio` et `hardClearRatio`.
-- **Seuil minimal de taille des outils :** L'élagage du contexte ne concerne que les résultats d'outils dépassant `minPrunableToolChars` ; les résultats plus petits ne sont jamais élagués.
+- **Seuil minimal de taille des outils :** L'élagage basé sur la position s'applique aux résultats d'outils comptant au moins `minPrunableToolChars` caractères.
 - **Invites personnalisées :** `prompt` et `updatePrompt` remplacent entièrement les invites intégrées, testez donc soigneusement vos modèles personnalisés.
 - **Journalisation de débogage :** Définissez `AGENT_DEBUG_LOGGING=true` dans `.env` pour obtenir des diagnostics détaillés sur le nombre de tokens et l'élagage du contexte.

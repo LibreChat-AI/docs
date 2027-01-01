@@ -1,0 +1,191 @@
+---
+title: 使用企业账号登录的 MCP 服务器
+seoTitle: 以已登录用户身份使用 MCP Servers(Entra、Keycloak 及其他)
+icon: UserCheck
+description: >-
+  让 MCP 服务器以已登录 LibreChat 的用户身份执行操作,适用于聊天、计划任务、频道和 API 调用,支持 Microsoft Entra
+  ID、Keycloak 及其他身份提供商。
+---
+
+一个 MCP 服务器可以代表已登录 LibreChat 的用户进行操作，而无需该用户再单独登录该服务器。对于每一次工具调用，LibreChat 会用用户的 OpenID 访问令牌向您的身份提供商交换一个专为该 MCP 服务器签发的令牌。MCP 服务器永远不会收到 LibreChat 登录本身所使用的令牌。
+
+有两种形式的 `obo`:
+
+| 你的提供商 | 你需要设置的内容 | 设置方式 |
+| --- | --- | --- |
+| Microsoft Entra ID | `scopes` | 请参阅下方步骤 |
+| Keycloak、Okta 及其他支持标准令牌交换（RFC 8693）的提供商 | `grant_type: token-exchange` 和 `audience` | 请参阅 [Keycloak 及其他提供商](#keycloak-and-other-providers)，替代步骤 1 和 2 |
+
+本页介绍 LibreChat v0.9.0 及更高版本。第二种形式需要指定 v0.9.0 之后的版本。
+
+## 开始之前 [#before-you-start]
+
+- 使用您的提供商登录可以正常工作,例如[使用 Entra ID](/docs/configuration/authentication/OAuth2-OIDC/azure) 或 [使用 Keycloak](/docs/configuration/authentication/OAuth2-OIDC/keycloak)。
+- MCP 服务器使用 `streamable-http` 或 `sse`,并接受为其颁发的提供方访问令牌。
+- 你可以修改两个应用注册(Keycloak 中的 clients),或者找到有权限进行修改的管理员。
+
+## 1. 设置 Entra ID [#1-set-up-entra-id]
+
+<Callout type="info" title="在真实租户上完成测试">
+我们于 2026 年 12 月使用一个免费的 Entra 租户执行了以下步骤:登录、在聊天中调用工具、API 密钥以及计划任务。我们没有测试要求进行第二因素验证或在若干小时后重新登录的企业规则。另请参阅[Microsoft 对该流程的说明](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow)。
+</Callout>
+
+你需要两个应用注册:一个用于 LibreChat(您已经有了),另一个用于 MCP 服务器。如果您看不到它们,请在 **App registrations** 下打开 **All applications**。
+
+**在 LibreChat 的应用注册中**,为其设置一个专属的 API 范围(API scope)。Entra 仅会交换为 LibreChat 自身应用签发的令牌。
+
+1. 打开 **Expose an API**,并将 **Application ID URI** 设置为 `api://<librechat-client-id>`。
+2. 在 **Add a scope** 处点击选择,将其命名为 `access_as_user`,把 **Who can consent?** 设置为 **Admins and users**,然后保存。
+3. 打开 **API permissions**,选择 **Add a permission** > **APIs my organization uses**,搜索你的 LibreChat 应用,并添加 `access_as_user` 作为委托权限。
+
+**在 MCP 服务器的应用注册中**,公开其工具所需的权限范围(scope),例如 `api://<mcp-server-id>/Mcp.Tools.ReadWrite`。
+
+MCP 服务器必须接受其所收到令牌的颁发者（issuer）和受众（audience）。其应用注册清单（manifest）中的 `requestedAccessTokenVersion` 决定了具体的取值。
+
+| 值 | 颁发者 (Issuer) | 受众 (Audience) |
+| --- | --- | --- |
+| `2` | `https://login.microsoftonline.com/<directory-tenant-id>/v2.0` | `<mcp-server-id>` |
+| `null` 或 `1` | `https://sts.windows.net/<directory-tenant-id>/` | `api://<mcp-server-id>` |
+
+在更改之后,Entra 可能会在数分钟内同时签发两个版本的令牌。LibreChat 自身的应用注册对这两个取值都能正常工作。
+
+**允许 LibreChat 请求该权限。** 返回 LibreChat 的应用注册页面，在 **API 权限** 下添加 MCP 服务器的作用域，作为委托权限，然后选择 **授予管理员同意**。在工具调用期间无法向任何人请求同意，因此必须提前完成此步骤。
+
+## 2. 配置 LibreChat [#2-configure-librechat]
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email offline_access api://<librechat-client-id>/access_as_user"
+OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED=true
+```
+
+- `OPENID_REUSE_TOKENS` 会为会话保留用户的 OpenID 令牌。请参阅 [令牌复用](/docs/configuration/authentication/OAuth2-OIDC/token-reuse)。
+- `OPENID_SCOPE` 必须包含 LibreChat 自己的 scope。如果只使用 `openid profile email`，Entra 会签发用于 Microsoft Graph 的令牌，而该令牌无法进行交换。`offline_access` 允许 LibreChat 续期令牌。
+- `OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED` 是必需的，因为此时令牌对 userinfo 端点不再有效。
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      scopes: 'api://<mcp-server-id>/Mcp.Tools.ReadWrite'
+```
+
+每个服务器都有自己的 `scopes`,因此您可以添加多个。对于 Entra 而言,`scopes` 用于选择服务器而非权限:令牌会包含该服务器下已获同意的全部范围,无论您指定的是哪一个。若要授予更少的权限,请减少所同意的范围。请勿为使用 `obo` 的服务器添加 `oauth`:系统会使用 `obo`,因此不会要求任何人登录该服务器。参考文档请见 [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo)。
+
+重启 LibreChat。已登录的用户需要退出后重新登录一次,因为他们当前的令牌是在没有新权限范围(scope)的情况下签发的。
+
+## Keycloak 及其他提供商 [#keycloak-and-other-providers]
+
+<Callout type="info" title="已在 Keycloak 上测试">
+我们在 2026 年 12 月使用 Keycloak 26.8.4 进行了这次测试:包括聊天中的工具调用、API 密钥和计划任务,以及会话结束或用户被停用时的情况。该 realm 是从文件导入设置的,因此管理控制台中的按钮名称可能有所不同。我们尚未测试 Okta 或其他提供商。
+</Callout>
+
+**在 Keycloak 中**,你需要两个客户端(Client):一个是 LibreChat 用于登录用户的客户端,另一个是供 MCP 服务器使用的客户端。
+
+1. 在 LibreChat 的客户端中,开启 **Standard token exchange**。客户端必须启用客户端身份验证(client authentication)。
+2. 将 LibreChat 的客户端请求 MCP 服务器的客户端:为其专用客户端作用域添加一个类型为 **Audience** 的映射器,选择 MCP 服务器的客户端,并将其添加到访问令牌中。
+
+`audience` 只会从 LibreChat 客户端本来就可以请求的范围中选取。如果没有映射器(mapper),或没有产生相同效果的角色,Keycloak 会拒绝该请求。
+
+**在 LibreChat 中:**
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email"
+```
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      grant_type: token-exchange
+      audience: company-tools-mcp # the client ID of the MCP server in Keycloak
+```
+
+- `resource` 和 `scopes` 为可选项，适用于需要它们的提供商。参见 [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo)。
+- 仅当所有服务器都运行支持该参数的版本后,再设置 `grant_type`。
+- 使用 Keycloak 时,令牌会将 MCP 服务器的客户端标识为其 audience(受众),并将你的 realm 标识为其 issuer(签发者)。MCP 服务器必须同时校验这两项。
+
+I'm sorry, but I don't see any documentation content in your message. The text you sent is only "Then go on with step 3." with no Markdown/MDX block to translate.
+
+Please paste the LibreChat documentation you'd like translated, and I'll return the 简体中文 translation while preserving code, JSX/MDX components, URLs, frontmatter keys, and the protected terms exactly as written.
+
+## 3. 开启无人值守运行 [#3-turn-on-runs-without-the-person]
+
+在聊天中,令牌来自浏览器会话。定时任务、事件、Slack、Discord 和 API 密钥没有这样的会话。因此,每个人都需要单独完成一次[后台登录](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in),LibreChat 会以加密方式存储该登录凭据并自动续期。
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['channels', 'automations']
+```
+
+| 代理运行的位置 | 使用的登录身份 | 所需配置 |
+| --- | --- | --- |
+| 浏览器中的聊天，包括子代理 | 浏览器会话 | 无需额外配置 |
+| 在聊天中排队的后续消息 | 发送该消息时所用的浏览器会话 | 无需额外配置 |
+| [定时任务](/docs/features/scheduled_chats)和[事件](/docs/features/agents_api#agent-events) | 所有者的后台登录身份 | `runs` 中的 `automations` |
+| Slack 和 Discord，按用户账户 | 撰写消息者的后台登录身份 | `runs` 中的 `channels` |
+| 使用 API 密钥的 [Agents API](/docs/features/agents_api) | 密钥所有者的后台登录身份 | `runs` 中的 `apiKeys`（默认未开启） |
+| 使用调用方自身 OpenID 令牌的 Agents API | 调用方发送的令牌 | 无需额外配置。LibreChat 无法续期该令牌 |
+
+<Callout type="warning" title="每个列出的运行都需要一个">
+一旦启用 `backgroundSignIn`,每位 OpenID 用户都需要为 `runs` 中所列类型的运行保存一份登录信息,即使其智能体并未使用此类服务器。在启用之前,请务必提前告知用户。对于 `apiKeys`,在用户以此方式登录之前,该用户的所有 API 密钥都将无法使用。
+</Callout>
+
+用户在 **设置 > Integrations > Background sign-in** 中登录,并在其结束时再次登录:即超过 `maxAgeDays`(默认 30 天)之后,或在 `idleDays`(默认 14 天)内没有运行之后。
+
+## 提供商设置的限制 [#limits-your-provider-sets]
+
+- **贵公司的登录规则。** 如果某项策略要求用户在若干小时后重新登录，或使用第二因素进行确认，那么在没有该用户参与的情况下，运行将无法完成这些步骤。运行会失败，用户需要重新登录。
+- **删除后台登录**会在 LibreChat 中将其删除。Entra 无法同时在该处结束它,退出登录也是如此。
+- **在 Entra 中停止某人的运行:** 禁用该账户会立即阻止新令牌的签发。**撤销会话(Revoke sessions)**则会阻止令牌续期,因此运行可能会一直持续到当前访问令牌过期为止,最长约 90 分钟。无论采取哪种操作,该用户之后都可能需要重新完成一次后台登录。
+- **已签发的令牌**在到期之前,在 MCP 服务器上仍然有效。
+
+## 检查是否正常运行 [#check-that-it-works]
+
+1. 退出 LibreChat 后重新登录。
+2. 与使用该服务器的智能体开始一段对话,并要求它调用一个工具。
+3. 如果您已开启 `automations`,请保持后台登录状态,使用该智能体创建一个计划任务,然后选择**立即运行**。
+
+## 故障排除 [#troubleshooting]
+
+| 您看到的内容 | 常见原因 |
+| --- | --- |
+| "The identity provider rejected the OBO token exchange." | `OPENID_SCOPE` 中缺少 LibreChat 自身的 scope，您添加该 scope 后用户尚未重新登录，`obo.scopes` 配置有误，或 LibreChat 未获得 MCP 服务器 scope 的同意授权。Entra 的登录日志会说明具体原因 |
+| "Your sign-in session expired and could not be refreshed. Please sign in again." | 身份提供方已结束该会话，或 `OPENID_SCOPE` 中缺少 `offline_access` |
+| 后台登录"未保存" | 使用的账户与登录 LibreChat 的账户不一致，或身份提供方未返回刷新令牌（缺少 `offline_access`） |
+| 定时任务已关闭并要求重新登录 | 所有者没有后台登录，或后台登录已结束。所有者登录后，需要重新开启该定时任务 |
+| 定时任务提示管理员必须设置后台登录 | `backgroundSignIn` 未开启，或 `automations` 不在 `runs` 中 |
+| API 密钥返回 `401` 并附带 `background_sign_in_required` | `apiKeys` 在 `runs` 中，且该密钥的所有者没有已保存的登录信息 |
+| 令牌交换成功，但 MCP 服务器仍返回 `401` | 服务器不接受该令牌：请检查其期望的 audience 和 scopes |
+
+Entra 的登录日志会为每个被拒绝的请求显示一个编号:
+
+| 编号 | 含义 | 解决方法 |
+| --- | --- | --- |
+| `65001` | 缺少对该范围的同意，或其名称拼写错误。Entra 无法区分这两种情况 | 检查 `obo.scopes`，然后授予同意 |
+| `500011` | `obo.scopes` 中的 `api://` 地址在您的租户中不存在 | 更正该地址 |
+| `50013` | LibreChat 的令牌是为其他应用颁发的 | 将 `api://<librechat-client-id>/access_as_user` 添加到 `OPENID_SCOPE`，重启，然后重新登录 |
+| `50173` | 该用户的会话已被撤销 | 该用户重新登录 |
+| `50057` | 该账户已被禁用 | 启用该账户，然后该用户重新登录 |
+| `7000215` | 客户端密钥错误 | 使用密钥的**值（Value）**，而不是其 ID，然后重启 |
+
+使用 Keycloak 时,LibreChat 的日志会在 "Failed to exchange token" 或 "A run got no answer" 之后给出原因:
+
+| 原因 | 含义 | 解决方法 |
+| --- | --- | --- |
+| `invalid_client` | 没有客户端使用 `audience` 中的该 ID | 更正 `audience` |
+| `invalid_request` | LibreChat 的客户端可能无权请求此 audience，**Standard token exchange** 未为其开启，或用户的登录已结束 | Keycloak 对以上所有情况给出相同的响应。只有其自身的日志能说明具体原因。对于已结束的登录，用户需重新登录 |
+
+当您在 Keycloak 中结束用户的会话或停用该用户时,MCP 服务器已持有的令牌仍会保持有效,直到其过期。此后,该用户必须重新登录。
+
+如果智能体运行在[独立进程](/docs/configuration/agent_host)中,LibreChat 每分钟最多只会为用户续期一次登录状态。因此,在一次续期失败之后,运行过程可能在长达一分钟的时间里显示通用提示"身份提供方拒绝了 OBO 令牌交换。",而实际上用户只需要重新登录即可。
+
+## 用户自行添加的服务器 [#servers-that-people-add-themselves]
+
+默认情况下，只有管理员可以在应用中为其添加的服务器配置 `obo`。该权限为 [`CONFIGURE_OBO`](/docs/configuration/access_control)。LibreChat 会在每次使用时检查添加该服务器的人员是否仍拥有此权限。这些服务器只能使用 `scopes`。`grant_type` 和 `audience` 只能在 `librechat.yaml` 中设置。
