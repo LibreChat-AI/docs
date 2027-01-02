@@ -821,6 +821,31 @@ describe('product and version number preservation', () => {
         'block',
         /product version added \(docker-compose\)/i,
       ],
+      // Unrelated unversioned family mentions in another clause must not mask a swap
+      [
+        'Use MongoDB 5.0 and SDK v8.0; see the MongoDB documentation.',
+        'Use MongoDB 8.0 and SDK v5.0; see the MongoDB documentation.',
+        'block',
+        /product version changed \(mongodb\)/i,
+      ],
+      [
+        'Use MongoDB 5.0 and SDK v8.0 with the MongoDB driver.',
+        'Use MongoDB 8.0 and SDK v5.0 with the MongoDB driver.',
+        'block',
+        /product version changed \(mongodb\)/i,
+      ],
+      [
+        'See the MongoDB documentation and use MongoDB 5.0 with SDK v8.0.',
+        'See the MongoDB documentation and use MongoDB 8.0 with SDK v5.0.',
+        'block',
+        /product version changed \(mongodb\)/i,
+      ],
+      [
+        'Use Sonnet 4.6 and Opus 4.6.',
+        'Use Sonnet and Opus version 3.5.',
+        'block',
+        /product version changed \(opus\)/i,
+      ],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -972,6 +997,14 @@ describe('product and version number preservation', () => {
         'Kompatible Sonnet- und Opus-IDs ab Version 4.6 oder neuer.',
         'block',
       ],
+      ['Use Sonnet 4.6 and Opus 4.6.', 'Use Sonnet and Opus version 4.6.', 'block'],
+      [
+        'Use Claude Sonnet 4.6 and Claude Opus 4.6.',
+        'Use Claude Sonnet and Claude Opus version 4.6.',
+        'block',
+      ],
+      ['Use Sonnet and Opus version 4.6.', 'Use Sonnet 4.6 and Opus 4.6.', 'block'],
+      ['Use Node.js and Python version 3.12.', 'Verwende Node.js und Python 3.12.', 'block'],
       [
         'Requires v0.9.0-rc and Python 3.14.0-beta.',
         'Erfordert v0.9.0-rc und Python 3.14.0-beta.',
@@ -1022,6 +1055,12 @@ describe('product and version number preservation', () => {
         'Use GPT-5 and two and a half hours of compute.',
         'block',
       ],
+      [
+        'Use GPT-5 and 2.5 hours of compute.',
+        'Verwende GPT-5 und 2,5 Stunden Rechenzeit.',
+        'block',
+      ],
+      ['Use GPT-5 and 2,000 tokens.', 'Verwende GPT-5 und 2.000 Token.', 'block'],
       [
         'MongoDB 1.5 GB storage quota applies.',
         'Es gilt ein Speicherlimit von 1,5 GB für MongoDB.',
@@ -1134,6 +1173,8 @@ describe('product and version number preservation', () => {
       'sonnet:3.7',
     ])
     expect(collectProductVersions('Use GPT-5 and 2.5 hours of compute.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Verwende GPT-5 und 2,5 Stunden Rechenzeit.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Use GPT-5 and 2,000 tokens.')).toEqual(['gpt:5'])
     expect(collectProductVersions('使用 20 和 22 版本的 Node.js。')).toEqual(['node:20', 'node:22'])
   })
 

@@ -321,14 +321,14 @@ function escapeRegExp(s: string): string {
 }
 
 const NAME_TO_FAMILY = new Map<string, string>()
-const FAMILY_NAMES = new Map<string, readonly string[]>()
+const FAMILY_PARENT = new Map<string, string>()
 const subfamiliesByParent = new Map<string, string[]>()
 for (const { family, names, parentFamily } of VERSIONED_PRODUCT_FAMILIES) {
-  FAMILY_NAMES.set(family, names)
   for (const name of names) {
     NAME_TO_FAMILY.set(name.toLowerCase(), family)
   }
   if (parentFamily) {
+    FAMILY_PARENT.set(family, parentFamily)
     let list = subfamiliesByParent.get(parentFamily)
     if (!list) {
       list = []
@@ -339,6 +339,13 @@ for (const { family, names, parentFamily } of VERSIONED_PRODUCT_FAMILIES) {
 }
 
 const FAMILY_ALT = [...NAME_TO_FAMILY.keys()]
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegExp)
+  .join('|')
+
+const PARENT_FAMILY_ALT = [...NAME_TO_FAMILY.entries()]
+  .filter(([, fam]) => subfamiliesByParent.has(fam))
+  .map(([name]) => name)
   .sort((a, b) => b.length - a.length)
   .map(escapeRegExp)
   .join('|')
@@ -364,7 +371,7 @@ for (const [parent, names] of subfamiliesByParent) {
 const PRERELEASE_LABEL = '(?:rc|alpha|beta|preview)'
 const PRERELEASE_SUFFIX = `-(?:${PRERELEASE_LABEL})(?:[.-]?\\d+[a-z0-9]*)?(?![A-Za-z0-9])`
 const PRERELEASE = `(?:${PRERELEASE_SUFFIX})?`
-const VERSION_END = `(?![\\dA-Za-z]|\\.\\d|-${PRERELEASE_LABEL}(?![A-Za-z]))`
+const VERSION_END = `(?![\\dA-Za-z]|\\.\\d|,\\d|-${PRERELEASE_LABEL}(?![A-Za-z]))`
 
 // Bare 3-part semver (e.g. `8.0.2`, `3.2.4`, `0.4.0`, `2.24.4`, `24.24.0`).
 // Restricting minor/patch to 1-2 digits without leading zeros avoids matching
@@ -403,10 +410,30 @@ const PRE_PRODUCT_PREP =
 const PRE_PRODUCT_VERSION_ITEM = `(?:[vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE}|[rk]?\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)`
 const PRE_VERSION_SEP =
   `(?:[ \\t]*[\\/／・][ \\t]*` +
-  `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+` +
-  `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*` +
-  `|[ \\t]*[,、，][ \\t]*)`
+  `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+` +
+  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*` +
+  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*))`
 const PRE_PRODUCT_VERSION_LIST = `${PRE_PRODUCT_VERSION_ITEM}(?:${PRE_VERSION_SEP}${PRE_PRODUCT_VERSION_ITEM}){0,6}`
+
+// Conjunction-joined product families immediately preceding an explicit
+// version-connector match (e.g. `Sonnet and Opus version 4.6`, `Sonnet, Opus,
+// and Haiku version 4.6`) so shared-version wording reconciles with expanded
+// lists (`Sonnet 4.6 and Opus 4.6`) without over-binding unrelated products
+// (`Use Node.js and Python version 3.12.`).
+const FAMILY_LIST_SEP =
+  `(?:[ \\t]*[\\/／・][ \\t]*` +
+  `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+` +
+  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*` +
+  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*))`
+const PARENT_PREFIX = PARENT_FAMILY_ALT ? `(?:(?:${PARENT_FAMILY_ALT})[ \\t]+)?` : ''
+const LEADING_COORDINATED_FAMILIES_RE = new RegExp(
+  `(?<![A-Za-z0-9_])((?:${PARENT_PREFIX}(?:${FAMILY_ALT})${FAMILY_LIST_SEP}){1,4}${PARENT_PREFIX})$`,
+  'i',
+)
+const VERSION_CONNECTOR_RE = new RegExp(VERSION_CONNECTOR, 'i')
+const ALL_FAMILIES_RE = new RegExp(`(?<![A-Za-z0-9_])(${FAMILY_ALT})(?![A-Za-z0-9_])`, 'gi')
+const RIGHT_VERSION_LINK_RE =
+  /(?<![A-Za-z0-9_])(?:for|of|de|du|des|di|da|do|von|van|của|dari|version(?:en|es|i|s)?|wersj(?:i|ach)|versi[oó]n(?:es)?|vers(?:[aã]o|[oõ]es)|versione|versies?|versi|s[uü]r[uü]m)|(?:の|的|의|版本|バージョン|버전|以降|以前|以上|以下|之前|之后|이상|이하|이후|이전)/iu
 
 // Single-pass matcher so product-qualified versions (e.g. "Docker Compose v2.15.0",
 // "Node.js version 24", "MongoDB ab Version 5.0", "20 和 22 版本的 Node.js",
@@ -459,10 +486,10 @@ const QUANTITY_UNIT_CASE_RE = /^(?:[ \t-]+)(?:[KMGT]o|B|Tag)(?![\p{Script=Latin}
 const LIST_CONTINUATION_RE = new RegExp(
   `^(?:` +
     `[ \\t]*[\\/／・][ \\t]*(${PRODUCT_VERSION})` +
-    `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
-    `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*(${PRODUCT_VERSION})` +
-    `|[ \\t]*[,、，][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
-    `|[ \\t]*[,、，][ \\t]*(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
+    `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
+    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*(${PRODUCT_VERSION})` +
+    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
+    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
     `)${VERSION_END}`,
   'i',
 )
@@ -472,9 +499,9 @@ const DOTTED_RELEASE = `v?\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE}`
 const STANDALONE_DOTTED_CONTINUATION_RE = new RegExp(
   `^(?:` +
     `[ \\t]*[\\/／・][ \\t]*(${DOTTED_RELEASE})` +
-    `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${DOTTED_RELEASE})` +
-    `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*(${DOTTED_RELEASE})` +
-    `|[ \\t]*[,、，][ \\t]*(${DOTTED_RELEASE})` +
+    `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${DOTTED_RELEASE})` +
+    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*(${DOTTED_RELEASE})` +
+    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)(${DOTTED_RELEASE})` +
     `)${VERSION_END}`,
   'i',
 )
@@ -611,11 +638,86 @@ function extractPreProductVersions(rawList: string): string[] {
   return out
 }
 
-function hasFamilyMention(cleaned: string, family: string): boolean {
-  const names = FAMILY_NAMES.get(family)
-  if (!names) return false
-  const alt = names.map(escapeRegExp).join('|')
-  return new RegExp(`(?<![A-Za-z0-9_])(?:${alt})(?![A-Za-z0-9_])`, 'i').test(cleaned)
+function extractFamilyKeys(text: string): string[] {
+  const out: string[] = []
+  const re = new RegExp(ALL_FAMILIES_RE.source, ALL_FAMILIES_RE.flags)
+  let fm: RegExpExecArray | null
+  while ((fm = re.exec(text)) !== null) {
+    const fam = NAME_TO_FAMILY.get(fm[1].toLowerCase())
+    if (fam) out.push(fam)
+  }
+  return out
+}
+
+function isClauseBreakChar(text: string, idx: number): boolean {
+  const ch = text[idx]
+  if (
+    ch === ';' ||
+    ch === '!' ||
+    ch === '?' ||
+    ch === '\n' ||
+    ch === '。' ||
+    ch === '；' ||
+    ch === '！' ||
+    ch === '？'
+  ) {
+    return true
+  }
+  // A period ends a sentence only when followed by whitespace or end-of-string
+  // (leaving `Node.js` and decimal numbers intact).
+  return ch === '.' && (idx + 1 >= text.length || /\s/.test(text[idx + 1]))
+}
+
+function collectStandaloneFamilyMentions(
+  remainder: string,
+  consumed: Array<[number, number]>,
+  vSpans: Array<{ ver: string; start: number; end: number }>,
+): Map<string, Map<string, number>> {
+  const mentions = new Map<string, Map<string, number>>()
+  for (const { ver, start, end } of vSpans) {
+    let leftBound = 0
+    for (let i = start - 1; i >= 0; i--) {
+      if (isClauseBreakChar(remainder, i)) {
+        leftBound = i + 1
+        break
+      }
+    }
+    for (const [, ce] of consumed) {
+      if (ce <= start && ce > leftBound) leftBound = ce
+    }
+
+    let rightBound = remainder.length
+    for (let i = end; i < remainder.length; i++) {
+      if (isClauseBreakChar(remainder, i)) {
+        rightBound = i
+        break
+      }
+    }
+    for (const [cs] of consumed) {
+      if (cs >= end && cs < rightBound) rightBound = cs
+    }
+
+    const associated = new Set<string>(extractFamilyKeys(remainder.slice(leftBound, start)))
+    const rightSlice = remainder.slice(end, rightBound)
+    const re = new RegExp(ALL_FAMILIES_RE.source, ALL_FAMILIES_RE.flags)
+    let fm: RegExpExecArray | null
+    while ((fm = re.exec(rightSlice)) !== null) {
+      if (RIGHT_VERSION_LINK_RE.test(rightSlice.slice(0, fm.index))) {
+        const fam = NAME_TO_FAMILY.get(fm[1].toLowerCase())
+        if (fam) associated.add(fam)
+      }
+    }
+
+    if (associated.size > 0) {
+      let byFam = mentions.get(ver)
+      if (!byFam) {
+        byFam = new Map()
+        mentions.set(ver, byFam)
+      }
+      for (const fam of associated) byFam.set(fam, (byFam.get(fam) ?? 0) + 1)
+    }
+  }
+  return mentions
 }
 
 function matchSubfamiliesAfter(
@@ -636,9 +738,13 @@ function matchSubfamiliesAfter(
 function extractProductVersionsFromCleaned(cleaned: string): {
   tokens: string[]
   remainder: string
+  vMentions: Map<string, Map<string, number>>
+  coordinatedPeers: Map<string, Map<string, number>>
 } {
   const tokens: string[] = []
   const consumed: Array<[number, number]> = []
+  const vSpans: Array<{ ver: string; start: number; end: number }> = []
+  const coordinatedPeers = new Map<string, Map<string, number>>()
   const re = new RegExp(PRODUCT_OR_RELEASE_RE.source, PRODUCT_OR_RELEASE_RE.flags)
   let m: RegExpExecArray | null
   while ((m = re.exec(cleaned)) !== null) {
@@ -722,6 +828,27 @@ function extractProductVersionsFromCleaned(cleaned: string): {
         }
       }
 
+      // Record conjunction-joined preceding families when an explicit version
+      // connector binds them (`Use Sonnet and Opus version 4.6.`) so shared-version
+      // phrasing reconciles with `Use Sonnet 4.6 and Opus 4.6.` without inventing
+      // a version on unrelated products (`Use Node.js and Python version 3.12.`).
+      if (VERSION_CONNECTOR_RE.test(sep)) {
+        const lead = LEADING_COORDINATED_FAMILIES_RE.exec(cleaned.slice(0, start))
+        if (lead) {
+          const famSet = new Set(families)
+          const rawPeers = extractFamilyKeys(lead[1])
+          const childParents = new Set<string>()
+          for (const f of [...families, ...rawPeers]) {
+            const p = FAMILY_PARENT.get(f)
+            if (p) childParents.add(p)
+          }
+          for (const peer of new Set(rawPeers)) {
+            if (famSet.has(peer) || childParents.has(peer)) continue
+            for (const v of versions) addFamilyCount(coordinatedPeers, peer, v, 1)
+          }
+        }
+      }
+
       for (const v of versions) {
         for (const fam of families) tokens.push(`${fam}:${v}`)
       }
@@ -753,7 +880,9 @@ function extractProductVersionsFromCleaned(cleaned: string): {
     const releaseVer = m[9] ?? m[10] ?? m[11]
     if (releaseVer) {
       let cursor = re.lastIndex
-      tokens.push(`v:${normalizeVersionToken(releaseVer)}`)
+      const firstVer = normalizeVersionToken(releaseVer)
+      tokens.push(`v:${firstVer}`)
+      const spanVersions = [firstVer]
       // Expand coordinated dotted releases after explicit standalone version
       // phrases (`versions 4.6 and 4.7`) without swallowing decimal quantities.
       if (m[11]) {
@@ -763,11 +892,14 @@ function extractProductVersionsFromCleaned(cleaned: string): {
           const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4]
           const nextEnd = cursor + cont[0].length
           if (isQuantityNumber(nextRaw, cleaned.slice(nextEnd))) break
-          tokens.push(`v:${normalizeVersionToken(nextRaw)}`)
+          const nextVer = normalizeVersionToken(nextRaw)
+          tokens.push(`v:${nextVer}`)
+          spanVersions.push(nextVer)
           cursor = nextEnd
           re.lastIndex = cursor
         }
       }
+      for (const v of spanVersions) vSpans.push({ ver: v, start, end: cursor })
       consumed.push([start, cursor])
     }
   }
@@ -778,13 +910,15 @@ function extractProductVersionsFromCleaned(cleaned: string): {
     let pos = 0
     for (const [s, e] of consumed) {
       if (s > pos) out += cleaned.slice(pos, s)
-      out += ' '
+      const gapStart = Math.max(pos, s)
+      if (e > gapStart) out += ' '.repeat(e - gapStart)
       pos = Math.max(pos, e)
     }
     if (pos < cleaned.length) out += cleaned.slice(pos)
     remainder = out
   }
-  return { tokens: tokens.sort(), remainder }
+  const vMentions = collectStandaloneFamilyMentions(remainder, consumed, vSpans)
+  return { tokens: tokens.sort(), remainder, vMentions, coordinatedPeers }
 }
 
 /**
@@ -872,10 +1006,35 @@ function reconcileStandaloneVersionMoves(
   outByFam: Map<string, Map<string, number>>,
   srcRemainder: string,
   outRemainder: string,
+  srcVMentions: Map<string, Map<string, number>>,
+  outVMentions: Map<string, Map<string, number>>,
+  srcPeers: Map<string, Map<string, number>>,
+  outPeers: Map<string, Map<string, number>>,
 ): void {
   const productFamilies = [...new Set([...srcByFam.keys(), ...outByFam.keys()])]
     .filter((f) => f !== 'v')
     .sort()
+
+  // Reconcile conjunction-joined families sharing an explicit version connector
+  // (e.g. `Use Sonnet 4.6 and Opus 4.6.` <-> `Use Sonnet and Opus version 4.6.`).
+  for (const [fam, peerVers] of outPeers) {
+    for (const [ver, peerCount] of peerVers) {
+      const sFam = srcByFam.get(fam)?.get(ver) ?? 0
+      const oFam = outByFam.get(fam)?.get(ver) ?? 0
+      if (sFam > oFam) {
+        addFamilyCount(outByFam, fam, ver, Math.min(sFam - oFam, peerCount))
+      }
+    }
+  }
+  for (const [fam, peerVers] of srcPeers) {
+    for (const [ver, peerCount] of peerVers) {
+      const sFam = srcByFam.get(fam)?.get(ver) ?? 0
+      const oFam = outByFam.get(fam)?.get(ver) ?? 0
+      if (oFam > sFam) {
+        addFamilyCount(srcByFam, fam, ver, Math.min(oFam - sFam, peerCount))
+      }
+    }
+  }
 
   const vVersions = new Set([
     ...(srcByFam.get('v')?.keys() ?? []),
@@ -886,15 +1045,20 @@ function reconcileStandaloneVersionMoves(
     const sV = srcByFam.get('v')?.get(ver) ?? 0
     const oV = outByFam.get('v')?.get(ver) ?? 0
 
-    // Standalone `v:ver` in source moved onto one or more product families in output.
+    // Standalone `v:ver` in source moved onto one or more product families in
+    // output (bound to families associated in the same clause around that `v:ver`
+    // occurrence, or already carrying `ver`, so an unrelated mention in another
+    // clause cannot mask a swap).
     if (sV > oV) {
       const surplus = sV - oV
       let totalMoved = 0
       for (const fam of productFamilies) {
         const sFam = srcByFam.get(fam)?.get(ver) ?? 0
         const oFam = outByFam.get(fam)?.get(ver) ?? 0
-        if (oFam > sFam && (hasFamilyMention(srcRemainder, fam) || sFam > 0)) {
-          const moved = Math.min(surplus, oFam - sFam)
+        const associated = srcVMentions.get(ver)?.get(fam) ?? 0
+        const capacity = sFam > 0 ? surplus : associated
+        if (oFam > sFam && capacity > 0) {
+          const moved = Math.min(surplus, capacity, oFam - sFam)
           addFamilyCount(srcByFam, fam, ver, moved)
           totalMoved += moved
         }
@@ -908,8 +1072,10 @@ function reconcileStandaloneVersionMoves(
       for (const fam of productFamilies) {
         const sFam = srcByFam.get(fam)?.get(ver) ?? 0
         const oFam = outByFam.get(fam)?.get(ver) ?? 0
-        if (sFam > oFam && (hasFamilyMention(outRemainder, fam) || oFam > 0)) {
-          const moved = Math.min(surplus, sFam - oFam)
+        const associated = outVMentions.get(ver)?.get(fam) ?? 0
+        const capacity = oFam > 0 ? surplus : associated
+        if (sFam > oFam && capacity > 0) {
+          const moved = Math.min(surplus, capacity, sFam - oFam)
           addFamilyCount(outByFam, fam, ver, moved)
           totalMoved += moved
         }
@@ -956,15 +1122,32 @@ export function checkProductVersions(
 ): { ok: boolean; error?: string } {
   const cleanedSrc = stripNonProseForVersions(source)
   const cleanedOut = stripNonProseForVersions(output)
-  const { tokens: srcTokens, remainder: srcRemainder } =
-    extractProductVersionsFromCleaned(cleanedSrc)
-  const { tokens: outTokens, remainder: outRemainder } =
-    extractProductVersionsFromCleaned(cleanedOut)
+  const {
+    tokens: srcTokens,
+    remainder: srcRemainder,
+    vMentions: srcVMentions,
+    coordinatedPeers: srcPeers,
+  } = extractProductVersionsFromCleaned(cleanedSrc)
+  const {
+    tokens: outTokens,
+    remainder: outRemainder,
+    vMentions: outVMentions,
+    coordinatedPeers: outPeers,
+  } = extractProductVersionsFromCleaned(cleanedOut)
   if (sameMultiset(srcTokens, outTokens)) return { ok: true }
 
   const srcByFam = groupByFamily(srcTokens)
   const outByFam = groupByFamily(outTokens)
-  reconcileStandaloneVersionMoves(srcByFam, outByFam, srcRemainder, outRemainder)
+  reconcileStandaloneVersionMoves(
+    srcByFam,
+    outByFam,
+    srcRemainder,
+    outRemainder,
+    srcVMentions,
+    outVMentions,
+    srcPeers,
+    outPeers,
+  )
 
   const families = [...new Set([...srcByFam.keys(), ...outByFam.keys()])].sort()
 
