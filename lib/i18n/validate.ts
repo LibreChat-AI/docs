@@ -360,7 +360,9 @@ const PRODUCT_OR_RELEASE_RE = new RegExp(
     // Branch 2: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
     `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)` +
     // Branch 3: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
-    `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})(?![\\dA-Za-z]|\\.\\d)`,
+    `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})(?![\\dA-Za-z]|\\.\\d)` +
+    // Branch 4: explicit localized version phrase with a dotted release ("version 4.6")
+    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)`,
   'gi',
 )
 
@@ -427,11 +429,16 @@ function hasFamilyMention(cleaned: string, family: string): boolean {
   return new RegExp(`(?<![A-Za-z0-9_])(?:${alt})(?![A-Za-z0-9_])`, 'i').test(cleaned)
 }
 
-function collectProductVersionsFromCleaned(cleaned: string): string[] {
+function extractProductVersionsFromCleaned(cleaned: string): {
+  tokens: string[]
+  remainder: string
+} {
   const tokens: string[] = []
+  const consumed: Array<[number, number]> = []
   const re = new RegExp(PRODUCT_OR_RELEASE_RE.source, PRODUCT_OR_RELEASE_RE.flags)
   let m: RegExpExecArray | null
   while ((m = re.exec(cleaned)) !== null) {
+    const start = m.index
     if (m[1]) {
       const fam1 = NAME_TO_FAMILY.get(m[1].toLowerCase())
       if (!fam1) continue
@@ -469,15 +476,30 @@ function collectProductVersionsFromCleaned(cleaned: string): string[] {
         cursor = nextEnd
         re.lastIndex = cursor
       }
+      consumed.push([start, cursor])
       continue
     }
 
-    const releaseVer = m[5] ?? m[6]
+    const releaseVer = m[5] ?? m[6] ?? m[7]
     if (releaseVer) {
       tokens.push(`v:${normalizeVersionToken(releaseVer)}`)
+      consumed.push([start, re.lastIndex])
     }
   }
-  return tokens.sort()
+
+  let remainder = cleaned
+  if (consumed.length > 0) {
+    let out = ''
+    let pos = 0
+    for (const [s, e] of consumed) {
+      if (s > pos) out += cleaned.slice(pos, s)
+      out += ' '
+      pos = Math.max(pos, e)
+    }
+    if (pos < cleaned.length) out += cleaned.slice(pos)
+    remainder = out
+  }
+  return { tokens: tokens.sort(), remainder }
 }
 
 /**
@@ -487,7 +509,7 @@ function collectProductVersionsFromCleaned(cleaned: string): string[] {
  * first.
  */
 export function collectProductVersions(text: string): string[] {
-  return collectProductVersionsFromCleaned(stripNonProseForVersions(text))
+  return extractProductVersionsFromCleaned(stripNonProseForVersions(text)).tokens
 }
 
 function groupByFamily(tokens: string[]): Map<string, Map<string, number>> {
@@ -536,28 +558,35 @@ function addFamilyCount(
   }
 }
 
-function hasExplicitVersionPhrase(cleaned: string, version: string): boolean {
-  if (!version.includes('.')) return false
+function countUnconsumedDottedNumber(remainder: string, version: string): number {
+  if (!/^\d+\.\d+$/.test(version)) return 0
   const ver = escapeRegExp(version)
-  return new RegExp(`(?<![A-Za-z0-9_])versions?[ \\t]+v?${ver}(?![\\dA-Za-z]|\\.\\d)`, 'i').test(
-    cleaned,
-  )
+  const re = new RegExp(`(?<![\\d.A-Za-z_])${ver}(?![\\dA-Za-z]|\\.\\d)`, 'g')
+  let count = 0
+  while (re.exec(remainder) !== null) count++
+  return count
 }
 
 /**
  * Reconcile identical versions that moved between the standalone `v` family and
  * a named product family due to phrasing/word-order changes (e.g. "DocumentDB
  * versions before 8.0.2" emitting `v:8.0.2` vs "DocumentDB 8.0.2 之前的版本"
- * emitting `documentdb:8.0.2`, or "DeepSeek and Mistral connections in v0.9.0"
- * vs "połączeń z DeepSeek i Mistral w wersji v0.9.0"). Runs before per-family
- * replacement checks so two independent phrasing moves in the same block do not
- * look like one `v` version being replaced by another.
+ * emitting `documentdb:8.0.2`, or "Compatible Sonnet and Opus IDs at version 4.6"
+ * vs "Sonnet i Opus w wersji 4.6"), as well as standalone 2-part dotted version
+ * phrases whose "version" word sits after the number or is omitted on one side
+ * (e.g. "version 5.0 and above" vs "5.0 及以上版本", or "(4.4 or later)" vs
+ * "(versión 4.4 o posterior)"). Only unconsumed bare numbers outside product
+ * matches qualify, so another product's version (e.g. "Opus 4.6") cannot match.
+ * Runs before per-family replacement checks so independent phrasing moves in one
+ * block do not look like one `v` version being replaced by another.
  */
 function reconcileStandaloneVersionMoves(
   srcByFam: Map<string, Map<string, number>>,
   outByFam: Map<string, Map<string, number>>,
   cleanedSrc: string,
   cleanedOut: string,
+  srcRemainder: string,
+  outRemainder: string,
 ): void {
   const productFamilies = [...new Set([...srcByFam.keys(), ...outByFam.keys()])]
     .filter((f) => f !== 'v')
@@ -586,17 +615,25 @@ function reconcileStandaloneVersionMoves(
         addFamilyCount(outByFam, 'v', ver, -moved)
         addFamilyCount(outByFam, fam, ver, moved)
       }
-      // Source separated a product from its dotted 2-part version phrase (e.g.
-      // "Compatible Sonnet and Opus IDs at version 4.6") while translation put
-      // them adjacent ("Sonnet i Opus w wersji 4.6").
-      else if (
-        sFam === 0 &&
-        oFam > 0 &&
-        hasFamilyMention(cleanedSrc, fam) &&
-        hasExplicitVersionPhrase(cleanedSrc, ver)
-      ) {
-        addFamilyCount(srcByFam, fam, ver, oFam)
-      }
+    }
+  }
+
+  // Reconcile standalone 2-part dotted version phrases ("version 5.0",
+  // "versión 4.4") against unconsumed bare dotted numbers on the other side
+  // ("5.0 及以上版本", "(4.4 or later)").
+  const vVersions = new Set([
+    ...(srcByFam.get('v')?.keys() ?? []),
+    ...(outByFam.get('v')?.keys() ?? []),
+  ])
+  for (const ver of vVersions) {
+    const sV = srcByFam.get('v')?.get(ver) ?? 0
+    const oV = outByFam.get('v')?.get(ver) ?? 0
+    if (sV > oV) {
+      const bare = countUnconsumedDottedNumber(outRemainder, ver)
+      if (bare > 0) addFamilyCount(outByFam, 'v', ver, Math.min(sV - oV, bare))
+    } else if (oV > sV) {
+      const bare = countUnconsumedDottedNumber(srcRemainder, ver)
+      if (bare > 0) addFamilyCount(srcByFam, 'v', ver, Math.min(oV - sV, bare))
     }
   }
 }
@@ -619,13 +656,22 @@ export function checkProductVersions(
 ): { ok: boolean; error?: string } {
   const cleanedSrc = stripNonProseForVersions(source)
   const cleanedOut = stripNonProseForVersions(output)
-  const srcTokens = collectProductVersionsFromCleaned(cleanedSrc)
-  const outTokens = collectProductVersionsFromCleaned(cleanedOut)
+  const { tokens: srcTokens, remainder: srcRemainder } =
+    extractProductVersionsFromCleaned(cleanedSrc)
+  const { tokens: outTokens, remainder: outRemainder } =
+    extractProductVersionsFromCleaned(cleanedOut)
   if (sameMultiset(srcTokens, outTokens)) return { ok: true }
 
   const srcByFam = groupByFamily(srcTokens)
   const outByFam = groupByFamily(outTokens)
-  reconcileStandaloneVersionMoves(srcByFam, outByFam, cleanedSrc, cleanedOut)
+  reconcileStandaloneVersionMoves(
+    srcByFam,
+    outByFam,
+    cleanedSrc,
+    cleanedOut,
+    srcRemainder,
+    outRemainder,
+  )
 
   const families = [...new Set([...srcByFam.keys(), ...outByFam.keys()])].sort()
 

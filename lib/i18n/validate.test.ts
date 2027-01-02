@@ -705,7 +705,19 @@ describe('product and version number preservation', () => {
         'Compatible Sonnet and Opus IDs at version 4.6 or later.',
         'Kompatybilne identyfikatory Sonnet i Opus w wersji 3.5 lub nowszej.',
         'block',
-        /product version added \(opus\)/i,
+        /product version (?:added|missing)/i,
+      ],
+      [
+        'Compatible Sonnet and Opus IDs at version 4.6 or later.',
+        'Compatible Sonnet and Opus IDs at version 3.5 or later.',
+        'block',
+        /product version changed \(v\)/i,
+      ],
+      [
+        'Use Opus 4.6 (requires version 3.5).',
+        'Use Opus 4.6 (requires version 4.6).',
+        'block',
+        /product version changed \(v\)/i,
       ],
     ]
 
@@ -841,6 +853,16 @@ describe('product and version number preservation', () => {
       [
         'Compatible Sonnet and Opus IDs at version 4.6 or later.',
         'Kompatybilne identyfikatory Sonnet i Opus w wersji 4.6 lub nowszej.',
+        'block',
+      ],
+      [
+        'Compatible Sonnet and Opus IDs at version 4.6 or later.',
+        '4.6 veya sonraki sürümlerdeki uyumlu Sonnet ve Opus kimlikleri.',
+        'block',
+      ],
+      [
+        'Back up MongoDB (4.4 or later required).',
+        'Haz una copia de seguridad de MongoDB (versión 4.4 o posterior requerida).',
         'block',
       ],
       [
