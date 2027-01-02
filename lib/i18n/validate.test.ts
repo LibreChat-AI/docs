@@ -583,3 +583,280 @@ describe('model reply and structure guards', () => {
     ).toBe(false)
   })
 })
+
+describe('product and version number preservation', () => {
+  it('rejects changed, added, or missing product and release versions in blocks and inline strings', () => {
+    const badCases: Array<[string, string, 'block' | 'inline', RegExp]> = [
+      [
+        'Claude Sonnet 5 is available through direct Anthropic, Anthropic on Vertex AI, and AWS Bedrock.',
+        'Claude Sonnet 3.5 可通过直接使用 Anthropic、Vertex AI 上的 Anthropic 以及 AWS Bedrock 进行访问。',
+        'block',
+        /product version changed \(sonnet\)/i,
+      ],
+      [
+        'Switch to `global`, `us`, or `eu` for models newer than Sonnet 4.6',
+        'Chuyển sang `global`, `us`, hoặc `eu` cho các model mới hơn Sonnet 3.5',
+        'block',
+        /product version changed \(sonnet\)/i,
+      ],
+      [
+        'GPT-5.6 is faster than GPT-5.5.',
+        'GPT-5.5 ist schneller als GPT-5.5.',
+        'block',
+        /product version changed \(gpt\)/i,
+      ],
+      [
+        'Requires v0.9.0 or later.',
+        'Erfordert v0.8.9 oder neuer.',
+        'block',
+        /product version changed \(v\)/i,
+      ],
+      [
+        'Available since v0.9.0.',
+        'Verfügbar seit v0.9.0-rc1.',
+        'block',
+        /product version changed \(v\)/i,
+      ],
+      [
+        'Use GPT-4o for voice.',
+        'Verwende GPT-4 für Sprache.',
+        'block',
+        /product version changed \(gpt\)/i,
+      ],
+      [
+        'Use Opus 4.6 and 4.7 in global regions.',
+        'Verwende Opus 4.6 und 3.5 in globalen Regionen.',
+        'block',
+        /product version changed \(opus\)/i,
+      ],
+      [
+        'Claude Sonnet supports prompt caching.',
+        'Claude Sonnet 3.5 unterstützt Prompt-Caching.',
+        'block',
+        /product version added \(sonnet\)/i,
+      ],
+      [
+        'Available in newer releases.',
+        'Verfügbar in v0.8.0.',
+        'block',
+        /product version added \(v\)/i,
+      ],
+      [
+        'Use Claude Sonnet 5 for fast tasks.',
+        'Verwende Claude Sonnet für schnelle Aufgaben.',
+        'block',
+        /product version missing \(sonnet\)/i,
+      ],
+      [
+        'Claude Sonnet 5 setup',
+        'Einrichtung von Claude Sonnet 3.5',
+        'inline',
+        /product version changed \(sonnet\)/i,
+      ],
+      [
+        '<Optional>: Enable Claude Sonnet 5 routing.',
+        '<Optional>: Aktiviere Claude Sonnet 3.5 Routing.',
+        'inline',
+        /product version changed \(sonnet\)/i,
+      ],
+      [
+        'Claude Sonnet 5 is available through Anthropic.',
+        'Claude 3.5 Sonnet ist über Anthropic verfügbar.',
+        'block',
+        /product version (?:added|missing)/i,
+      ],
+    ]
+
+    for (const [src, out, kind, pattern] of badCases) {
+      const result = validatePreservedText(src, out, kind)
+      expect(result.ok, `${src} -> ${out}`).toBe(false)
+      expect(result.error).toMatch(pattern)
+    }
+  })
+
+  it('accepts CJK particles, Turkish suffixes, typographic variants, lists, quantities, and repetitions', () => {
+    const goodCases: Array<[string, string, 'block' | 'inline']> = [
+      // CJK particles directly after product names and release tags
+      ['Claude Sonnet 5 is available in v0.9.0.', 'Claude Sonnet 5可通过v0.9.0使用。', 'block'],
+      [
+        'Claude Sonnet 5 is available in v0.9.0.',
+        'Claude Sonnet 5はv0.9.0以降で利用可能です。',
+        'block',
+      ],
+      [
+        'Claude Sonnet 5 is available in v0.9.0.',
+        'Claude Sonnet 5은 v0.9.0에서 사용할 수 있습니다.',
+        'block',
+      ],
+      // Turkish and compound suffixes
+      [
+        'Available in releases after v0.9.0 for Claude Sonnet 5.',
+        "Claude Sonnet 5'i destekleyen v0.9.0'dan sonraki sürümlerde kullanılabilir.",
+        'block',
+      ],
+      ['Available since v0.9.0.', 'v0.9.0’dan beri kullanılabilir.', 'block'],
+      // Non-breaking spaces, non-breaking hyphens, and separator variants
+      [
+        'GPT-5.6 refuses tools on Chat Completions.',
+        'GPT\u20115.6 lehnt Tools bei Chat Completions ab.',
+        'block',
+      ],
+      [
+        'GPT-5.6 refuses tools on Chat Completions.',
+        'GPT\u00a05.6 lehnt Tools bei Chat Completions ab.',
+        'block',
+      ],
+      [
+        'GPT-5.6 refuses tools on Chat Completions.',
+        'GPT 5.6 lehnt Tools bei Chat Completions ab.',
+        'block',
+      ],
+      ['GPT-5.6 refuses tools on Chat Completions.', 'GPT5.6-Modelle lehnen Tools ab.', 'block'],
+      // Lists expanded or kept compact
+      [
+        'Use Opus 4.6 and 4.7 for long tasks.',
+        'Verwende Opus 4.6 und Opus 4.7 für lange Aufgaben.',
+        'block',
+      ],
+      [
+        'Use Opus 4.6 and Opus 4.7 for long tasks.',
+        'Opus 4.6 と 4.7 を長いタスクに使用します。',
+        'block',
+      ],
+      [
+        'Use Gemini 3.6/3.7/3.8 Flash and Fable/Mythos 5 or 5.1.',
+        'Verwende Gemini 3.6, 3.7 und 3.8 Flash sowie Fable 5, Fable 5.1, Mythos 5 und Mythos 5.1.',
+        'block',
+      ],
+      // Alias families normalized together
+      ['Requires Node.js 24 and PostgreSQL 16.', 'Erfordert Node 24 und Postgres 16.', 'block'],
+      // Legitimate repetition instead of a pronoun, and pronoun drop of a repeat
+      [
+        'Older than v0.8.9 stopped. Wait until you no longer roll back below v0.8.9. If you roll back that far, move the time forward.',
+        "v0.8.9'dan eski sunucu durdu. v0.8.9'dan eski sürüme dönmeyi planlamayana kadar bekleyin. v0.8.9'dan eski sürüme dönerseniz zamanı ileri alın.",
+        'block',
+      ],
+      [
+        'Blank `REDIS_URI=` stops startup on v0.9.0; ignored in releases after v0.9.0.',
+        'Una riga `REDIS_URI=` vuota interrompe nella v0.9.0; viene ignorata nelle release successive.',
+        'block',
+      ],
+      // Quantities adjacent to a product name are not version numbers
+      [
+        '**MongoDB 16 MB limit:** Each answer fits in one MongoDB document.',
+        '**Límite de 16 MB de MongoDB:** Cada respuesta cabe en un documento de MongoDB.',
+        'block',
+      ],
+      [
+        '**MongoDB 16 MB limit:** Each answer fits in one MongoDB document.',
+        '**MongoDB 16 MB制限:** 各回答は1つのMongoDBドキュメントに収まります。',
+        'block',
+      ],
+      [
+        'Retained receipts whose 90-day MongoDB TTL has elapsed.',
+        'Các biên nhận có TTL MongoDB 90 ngày đã hết hạn.',
+        'block',
+      ],
+      // Localized "version" phrasing between product name and dotted version
+      [
+        'On x86-64, MongoDB 5.0 and later require AVX.',
+        'Auf x86-64 setzt MongoDB ab Version 5.0 AVX voraus.',
+        'block',
+      ],
+      [
+        'Requires Docker Compose v2.15.0 or newer.',
+        'Wymaga Docker Compose w wersji v2.15.0 lub nowszej.',
+        'block',
+      ],
+      [
+        'Requires `@librechat/agents` v3.6.9 or later.',
+        'Nécessite `@librechat/agents` version 3.6.9 ou ultérieure.',
+        'block',
+      ],
+      [
+        'DocumentDB versions before 8.0.2 do not support retryable writes.',
+        'DocumentDB 8.0.2 之前的版本不支持可重试写入。',
+        'block',
+      ],
+      // Inline title
+      ['Claude Sonnet 5 guide', 'Claude Sonnet 5 指南', 'inline'],
+    ]
+
+    for (const [src, out, kind] of goodCases) {
+      expect(validatePreservedText(src, out, kind), `${src} -> ${out}`).toEqual({ ok: true })
+    }
+  })
+
+  it('ignores heading anchors in whole-file validation while catching version changes in body, headings, and frontmatter', () => {
+    const src = [
+      '---',
+      'title: Using Claude Sonnet 5',
+      'description: Setup for GPT-5.6 and v0.9.0',
+      '---',
+      '',
+      '### Tools on GPT-6 and GPT-5.6',
+      '',
+      'Claude Sonnet 5 is available through direct Anthropic.',
+      '',
+      '## GPT-5.6',
+      '',
+      'Older builds before v0.8.9 ignore this setting.',
+      '',
+    ].join('\n')
+
+    const good = [
+      '---',
+      'title: Claude Sonnet 5 使用指南',
+      'description: GPT‑5.6 和 v0.9.0 设置',
+      '---',
+      '',
+      '### Tools on GPT-6 和 GPT-5.6 [#tools-on-gpt-6-and-gpt-56]',
+      '',
+      'Claude Sonnet 5可通过直接 Anthropic 访问。',
+      '',
+      '## GPT-5.6',
+      '',
+      'v0.8.9之前的旧版本会忽略此设置。',
+      '',
+    ].join('\n')
+
+    expect(validateTranslation(src, good)).toEqual({ ok: true })
+
+    // Corrupted body version
+    expect(
+      validateTranslation(src, good.replace('Claude Sonnet 5可通过', 'Claude Sonnet 3.5可通过')).ok,
+    ).toBe(false)
+
+    // Corrupted frontmatter title
+    expect(
+      validateTranslation(src, good.replace('title: Claude Sonnet 5', 'title: Claude Sonnet 3.5'))
+        .ok,
+    ).toBe(false)
+
+    // Corrupted verbatim identifier heading
+    expect(validateTranslation(src, good.replace('## GPT-5.6', '## GPT-3.5')).ok).toBe(false)
+
+    // A repeated version in another paragraph must not mask a swap in paragraph 1
+    const multiSrc = [
+      '---',
+      'title: Models',
+      '---',
+      '',
+      'Claude Sonnet 5 is fast.',
+      '',
+      'Legacy Claude Sonnet 3.5 is retired.',
+      '',
+    ].join('\n')
+    const multiBad = [
+      '---',
+      'title: Modelle',
+      '---',
+      '',
+      'Claude Sonnet 3.5 ist schnell.',
+      '',
+      'Das ältere Claude Sonnet 3.5 ist veraltet.',
+      '',
+    ].join('\n')
+    expect(validateTranslation(multiSrc, multiBad).ok).toBe(false)
+  })
+})

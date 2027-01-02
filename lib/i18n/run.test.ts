@@ -1007,4 +1007,49 @@ describe('runTranslation', () => {
     expect(reloaded.get(hashText('**Prompt**'))).toBeUndefined()
     expect(reloaded.get(hashText('Then go on with step 3.'))).toBeUndefined()
   })
+
+  it('evicts a stored entry with a changed product version and re-translates it while keeping good entries', async () => {
+    const sonnetBlock = 'Claude Sonnet 5 is available through direct Anthropic.'
+    const goodBlock = 'Configure the API key in `.env`.'
+    await writeFile(
+      join(content, 'index.mdx'),
+      `---\ntitle: Anthropic\n---\n\n${sonnetBlock}\n\n${goodBlock}\n`,
+    )
+    const tm = await TM.load('de', cache)
+    tm.set(hashText('Anthropic'), 'Anthropic')
+    tm.set(hashText(sonnetBlock), 'Claude Sonnet 3.5 ist über direktes Anthropic verfügbar.')
+    tm.set(hashText(goodBlock), 'Konfiguriere den API-Schlüssel in `.env`.')
+    await tm.save()
+
+    const translated: string[] = []
+    const model: TranslateModel = {
+      generate: async ({ prompt }) => {
+        const src = extractSource(prompt)
+        translated.push(src)
+        if (src === sonnetBlock) return 'Claude Sonnet 5 ist über direktes Anthropic verfügbar.'
+        return src
+      },
+    }
+
+    const stats = await runTranslation({
+      contentDir: content,
+      cacheDir: cache,
+      locales: ['de'],
+      only: 'index.mdx',
+      model,
+    })
+    expect(stats.skipped).toEqual([])
+    expect(translated).toEqual([sonnetBlock])
+
+    const out = await readFile(join(content, 'index.de.mdx'), 'utf8')
+    expect(out).toContain('Claude Sonnet 5 ist über direktes Anthropic verfügbar.')
+    expect(out).toContain('Konfiguriere den API-Schlüssel in `.env`.')
+    expect(out).not.toContain('Sonnet 3.5')
+
+    const reloaded = await TM.load('de', cache)
+    expect(reloaded.get(hashText(sonnetBlock))).toBe(
+      'Claude Sonnet 5 ist über direktes Anthropic verfügbar.',
+    )
+    expect(reloaded.get(hashText(goodBlock))).toBe('Konfiguriere den API-Schlüssel in `.env`.')
+  })
 })

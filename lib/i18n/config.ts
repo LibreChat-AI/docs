@@ -36,7 +36,7 @@ export const PROMPT_VERSION = '2'
  * blocks without invalidating the (far larger) set of good translations that a
  * PROMPT_VERSION bump would discard.
  */
-export const VALIDATOR_VERSION = '3'
+export const VALIDATOR_VERSION = '4'
 
 /**
  * Model id used for translation. Validate CJK quality before changing the default.
@@ -61,4 +61,56 @@ export const GLOSSARY = [
   'OpenRouter',
   'endpoint',
   'Model Specs',
+]
+
+/**
+ * Product, model, and runtime families whose version numbers must stay exact
+ * across translations. Each entry maps a canonical family key to one or more
+ * spellings; add a new entry or alias here to cover another family.
+ * Standalone `vX.Y(.Z)` release tags (such as `v0.9.0` or `v0.9.0-rc1`) are
+ * checked alongside these families.
+ */
+export const VERSIONED_PRODUCT_FAMILIES: ReadonlyArray<{
+  readonly family: string
+  readonly names: readonly string[]
+}> = [
+  // AI model families
+  { family: 'claude', names: ['Claude'] },
+  { family: 'sonnet', names: ['Sonnet'] },
+  { family: 'opus', names: ['Opus'] },
+  { family: 'haiku', names: ['Haiku'] },
+  { family: 'fable', names: ['Fable'] },
+  { family: 'mythos', names: ['Mythos'] },
+  { family: 'gpt', names: ['GPT'] },
+  { family: 'chatgpt', names: ['ChatGPT'] },
+  { family: 'dall-e', names: ['DALL-E', 'DALL·E'] },
+  { family: 'gemini', names: ['Gemini'] },
+  { family: 'gemma', names: ['Gemma'] },
+  { family: 'imagen', names: ['Imagen'] },
+  { family: 'veo', names: ['Veo'] },
+  { family: 'llama', names: ['Llama'] },
+  { family: 'grok', names: ['Grok'] },
+  { family: 'deepseek', names: ['DeepSeek'] },
+  { family: 'qwen', names: ['Qwen'] },
+  { family: 'mistral', names: ['Mistral'] },
+  { family: 'mixtral', names: ['Mixtral'] },
+  { family: 'codestral', names: ['Codestral'] },
+  { family: 'pixtral', names: ['Pixtral'] },
+  { family: 'whisper', names: ['Whisper'] },
+  { family: 'nova', names: ['Nova'] },
+  { family: 'kimi', names: ['Kimi'] },
+  { family: 'glm', names: ['GLM'] },
+  { family: 'minimax', names: ['MiniMax'] },
+  { family: 'phi', names: ['Phi'] },
+  // Runtimes, databases, and tooling documented with versions
+  { family: 'node', names: ['Node.js', 'Node'] },
+  { family: 'mongodb', names: ['MongoDB'] },
+  { family: 'documentdb', names: ['DocumentDB'] },
+  { family: 'postgresql', names: ['PostgreSQL', 'Postgres'] },
+  { family: 'redis', names: ['Redis'] },
+  { family: 'python', names: ['Python'] },
+  { family: 'docker-compose', names: ['Docker Compose'] },
+  { family: 'kubernetes', names: ['Kubernetes'] },
+  { family: 'ubuntu', names: ['Ubuntu'] },
+  { family: 'zod', names: ['Zod'] },
 ]
