@@ -12,7 +12,8 @@ import {
 } from './engine'
 import { deferredKey, runTranslation } from './run'
 
-const echoSource = (prompt: string) => prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+const echoSource = (prompt: string) =>
+  prompt.match(/<translate_source>\n([\s\S]*?)\n<\/translate_source>/)?.[1] ?? ''
 
 function countingModel(): TranslateModel & { calls: number } {
   const m = {
@@ -513,5 +514,77 @@ describe('batch prefetch with runTranslation', () => {
     const next = await runTranslation({ ...opts, model: live })
     expect(next.deferredBlocks).toBe(0)
     expect(prompts).toContain('A paragraph.')
+  })
+
+  it('evicts a bad cached reply, prefetches it via batch, and keeps good cache entries', async () => {
+    const opts = { contentDir: content, cacheDir: cache, locales: ['de'] }
+    await runTranslation({ ...opts, model: countingModel() })
+
+    // Corrupt one stored entry with a model refusal while leaving the rest intact.
+    const cacheFile = join(cache, 'de.json')
+    const stored = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, string>
+    const badHash = deferredKey('de', 'A paragraph.').split(':')[1]
+    const goodHash = deferredKey('de', '# Hello').split(':')[1]
+    stored[badHash] =
+      'I need the text you\'d like translated. Your message only contains "A paragraph." Please paste the full Markdown/MDX block.'
+    await writeFile(cacheFile, `${JSON.stringify(stored, null, 2)}\n`)
+
+    const misses: TranslateInput[] = []
+    await runTranslation({
+      ...opts,
+      model: countingModel(),
+      dryRun: true,
+      onMiss: (input) => misses.push(input),
+    })
+    expect(misses.map((m) => m.text)).toContain('A paragraph.')
+    expect(misses.map((m) => m.text)).not.toContain('# Hello')
+
+    const api = echoBatchApi()
+    const { answers } = await prefetchMisses(misses, {
+      ...baseOpts,
+      ledgerPath: join(cache, 'batches.json'),
+      fetch: api.fakeFetch,
+    })
+    expect(api.submitted).toHaveLength(1)
+
+    const live = countingModel()
+    const stats = await runTranslation({ ...opts, model: createPrefetchedModel(answers, live) })
+    expect(live.calls).toBe(0)
+    expect(stats.skipped).toEqual([])
+    const updated = JSON.parse(await readFile(cacheFile, 'utf8')) as Record<string, string>
+    expect(updated[badHash]).toBe('A paragraph.')
+    expect(updated[goodHash]).toBe('# Hello')
+  })
+
+  it('sends a batch model reply to live retry instead of caching it', async () => {
+    const opts = { contentDir: content, cacheDir: cache, locales: ['de'] }
+    const r = buildTranslateRequest({
+      text: 'A paragraph.',
+      locale: 'de',
+      kind: 'block',
+      context: '# Hello',
+    })
+    const prefetched = new Map([
+      [
+        requestKey(r),
+        [
+          {
+            text: "I'm sorry, I need the text you'd like translated. Please paste the Markdown/MDX content.",
+            finishReason: 'stop',
+          },
+        ],
+      ],
+    ])
+    const live = countingModel()
+    const stats = await runTranslation({
+      ...opts,
+      only: 'index.mdx',
+      model: createPrefetchedModel(prefetched, live),
+    })
+    expect(stats.skipped).toEqual([])
+    expect(live.calls).toBeGreaterThan(0)
+    const out = await readFile(join(content, 'index.de.mdx'), 'utf8')
+    expect(out).toContain('A paragraph.')
+    expect(out).not.toContain("I'm sorry")
   })
 })

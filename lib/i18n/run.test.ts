@@ -8,9 +8,12 @@ import { TruncatedOutputError, type TranslateModel } from './engine'
 import { TM } from './tm'
 import { hashText } from './segment'
 
+const extractSource = (prompt: string) =>
+  prompt.match(/<translate_source>\n([\s\S]*?)\n<\/translate_source>/)?.[1] ?? ''
+
 // Stub model: echoes the source block back unchanged (valid MDX), no network call.
 const stub: TranslateModel = {
-  generate: async ({ prompt }) => prompt.split(/Translate the following[^\n]*:\n/).pop() ?? '',
+  generate: async ({ prompt }) => extractSource(prompt),
 }
 
 let content: string
@@ -130,7 +133,7 @@ describe('runTranslation', () => {
     // would ignore it and the same-page anchor would break.
     const trailingNewline: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text.startsWith('#') ? `${text}\n` : text
       },
     }
@@ -166,7 +169,7 @@ describe('runTranslation', () => {
     // unparseable and the page would be skipped/deleted.
     const apostrophe: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text.includes('Detect') ? "Detecte l'utilisateur." : text
       },
     }
@@ -278,7 +281,7 @@ describe('runTranslation', () => {
       '<Optional>: Das Attribut in der SAML-Assertion, das die Benutzer-E-Mail enthält. (default: email)'
     const optional: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text === source ? translated : text
       },
     }
@@ -304,7 +307,7 @@ describe('runTranslation', () => {
     let attempts = 0
     const fixesOnRetry: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text === 'Use `PORT` now.') {
           attempts++
           return attempts === 1 ? 'Nutze `ANSCHLUSS` jetzt.' : 'Nutze `PORT` jetzt.'
@@ -331,7 +334,7 @@ describe('runTranslation', () => {
   it('falls back to the source block instead of skipping a whole file', async () => {
     const corruptsOneBlock: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text === 'Good text.') return 'Guter Text.'
         if (text === 'Use `PORT` now.') return 'Nutze `ANSCHLUSS` jetzt.'
         return text
@@ -360,7 +363,7 @@ describe('runTranslation', () => {
   it('skips a file on empty model output without aborting the run or caching it', async () => {
     const emptyStub: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text.includes('A paragraph') ? '' : text
       },
     }
@@ -427,7 +430,7 @@ describe('runTranslation', () => {
     let thrown = false
     const flaky: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text.includes('A paragraph') && !thrown) {
           thrown = true
           throw Object.assign(new Error('429 Too Many Requests'), { statusCode: 429 })
@@ -453,7 +456,7 @@ describe('runTranslation', () => {
     // converge (it only succeeds if ALL blocks survive one uninterrupted pass).
     const rateLimited: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text.includes('A paragraph')) {
           throw Object.assign(new Error('429 Too Many Requests'), { statusCode: 429 })
         }
@@ -481,7 +484,7 @@ describe('runTranslation', () => {
 
     const failsBeforeParagraph: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text.startsWith('# Hello')) {
           throw Object.assign(new Error('429 Too Many Requests'), { statusCode: 429 })
         }
@@ -509,7 +512,7 @@ describe('runTranslation', () => {
     let paragraphThrown = false
     const model: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text.includes('A paragraph') && !paragraphThrown) {
           paragraphThrown = true
           throw Object.assign(new Error('429 Too Many Requests'), { statusCode: 429 })
@@ -544,7 +547,7 @@ describe('runTranslation', () => {
     // update the locale file rather than deleting it.
     const breaking: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text.startsWith('#') ? `${text}\n\n\`\`\`\nx\n\`\`\`` : text
       },
     }
@@ -572,7 +575,7 @@ describe('runTranslation', () => {
     const breaking: TranslateModel = {
       generate: async ({ prompt }) => {
         calls++
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text.startsWith('#') ? `${text}\n\n\`\`\`\nx\n\`\`\`` : text
       },
     }
@@ -651,7 +654,7 @@ describe('runTranslation', () => {
     // future run of a page that never converges.
     const model: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text.startsWith('#') ? `${text}\n\n\`\`\`\nx\n\`\`\`` : text
       },
     }
@@ -676,7 +679,7 @@ describe('runTranslation', () => {
     const model: TranslateModel = {
       generate: async ({ prompt }) => {
         calls++
-        return prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        return extractSource(prompt)
       },
     }
     await writeFile(join(content, 'index.mdx'), UNPARSEABLE_SOURCE)
@@ -729,7 +732,7 @@ describe('runTranslation', () => {
     await writeFile(join(content, 'index.mdx'), `---\ntitle: Hello\n---\n\nBody.\n`)
     const model: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         return text === 'Hello' ? '<Foo' : text
       },
     }
@@ -772,7 +775,7 @@ describe('runTranslation', () => {
     const shared = 'Shared.'
     const model: TranslateModel = {
       generate: async ({ system, prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (text !== shared) return text
         // Valid as an inline string, structurally broken as a block.
         return system.includes('short inline string') ? 'Geteilt.' : 'Geteilt.\n\n```\nx\n```'
@@ -879,7 +882,7 @@ describe('runTranslation', () => {
     let calls = 0
     const truncating: TranslateModel = {
       generate: async ({ prompt }) => {
-        const text = prompt.split(/Translate the following[^\n]*:\n/).pop() ?? ''
+        const text = extractSource(prompt)
         if (!text.startsWith('#')) return text
         calls++
         throw new TruncatedOutputError(512)
@@ -908,5 +911,100 @@ describe('runTranslation', () => {
     })
     // index.mdx + meta.json, per locale.
     expect(stats.attempted).toBe(4)
+  })
+
+  it('evicts a stored model reply from memory and re-translates it while reusing good entries', async () => {
+    await writeFile(
+      join(content, 'index.mdx'),
+      `---\ntitle: Input\n---\n\n# Hello\n\n**Prompt**\n\nA good paragraph.\n`,
+    )
+    const tm = await TM.load('de', cache)
+    tm.set(
+      hashText('Input'),
+      'I need the text you\'d like translated. Your message ends with "Input" and no content follows it.',
+    )
+    tm.set(
+      hashText('**Prompt**'),
+      'I notice your message contains only "**Prompt**". Please paste the Markdown/MDX block you want translated into German.',
+    )
+    tm.set(hashText('# Hello'), '# Hallo')
+    tm.set(hashText('A good paragraph.'), 'Ein guter Absatz.')
+    await tm.save()
+
+    const translated: string[] = []
+    const model: TranslateModel = {
+      generate: async ({ prompt }) => {
+        const src = extractSource(prompt)
+        translated.push(src)
+        if (src === 'Input') return 'Eingabe'
+        if (src === '**Prompt**') return '**Eingabeaufforderung**'
+        return src
+      },
+    }
+
+    const stats = await runTranslation({
+      contentDir: content,
+      cacheDir: cache,
+      locales: ['de'],
+      only: 'index.mdx',
+      model,
+    })
+    expect(stats.skipped).toEqual([])
+    expect(translated).toEqual(['**Prompt**', 'Input'])
+
+    const out = await readFile(join(content, 'index.de.mdx'), 'utf8')
+    expect(out).toContain('title: Eingabe')
+    expect(out).toContain('# Hallo [#hello]')
+    expect(out).toContain('**Eingabeaufforderung**')
+    expect(out).toContain('Ein guter Absatz.')
+    expect(out).not.toContain('Please paste')
+
+    const reloaded = await TM.load('de', cache)
+    expect(reloaded.get(hashText('Input'))).toBe('Eingabe')
+    expect(reloaded.get(hashText('**Prompt**'))).toBe('**Eingabeaufforderung**')
+    expect(reloaded.get(hashText('# Hello'))).toBe('# Hallo')
+  })
+
+  it('falls back to English instead of publishing a model reply or leaked markers', async () => {
+    await writeFile(
+      join(content, 'index.mdx'),
+      `---\ntitle: Voice\n---\n\n# Hello\n\n**Prompt**\n\nThen go on with step 3.\n`,
+    )
+    const misbehaving: TranslateModel = {
+      generate: async ({ prompt }) => {
+        const src = extractSource(prompt)
+        if (src === 'Voice') {
+          return 'The text to translate is missing. Please share the string you would like translated into German.'
+        }
+        if (src === '**Prompt**') {
+          return 'I need the text you\'d like translated. Your message only contains "**Prompt**".'
+        }
+        if (src === 'Then go on with step 3.') {
+          return 'Here is the translation:\n<translate_source>\nWeiter mit Schritt 3.\n</translate_source>'
+        }
+        return src === '# Hello' ? '# Hallo' : src
+      },
+    }
+
+    const stats = await runTranslation({
+      contentDir: content,
+      cacheDir: cache,
+      locales: ['de'],
+      only: 'index.mdx',
+      model: misbehaving,
+    })
+    expect(stats.skipped).toEqual([])
+    const out = await readFile(join(content, 'index.de.mdx'), 'utf8')
+    expect(out).toContain('title: Voice')
+    expect(out).toContain('# Hallo [#hello]')
+    expect(out).toContain('**Prompt**')
+    expect(out).toContain('Then go on with step 3.')
+    expect(out).not.toContain('Please share')
+    expect(out).not.toContain('<translate_source>')
+
+    const reloaded = await TM.load('de', cache)
+    expect(reloaded.get(hashText('Voice'))).toBeUndefined()
+    expect(reloaded.get(hashText('**Prompt**'))).toBeUndefined()
+    expect(reloaded.get(hashText('Then go on with step 3.'))).toBeUndefined()
   })
 })
