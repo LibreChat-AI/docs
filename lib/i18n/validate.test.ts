@@ -750,6 +750,12 @@ describe('product and version number preservation', () => {
         'block',
         /product version changed \(node\)/i,
       ],
+      [
+        'Supports Node.js 20 and 22 for local builds.',
+        'Supports Node.js 20 and 18 for local builds.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
       ['Use Node.js 24.', 'Use Node.js\n20.', 'block', /product version changed \(node\)/i],
       [
         'If the model is GPT-5, enable this setting.',
@@ -976,6 +982,14 @@ describe('product and version number preservation', () => {
         'In MongoDB 8.0 übernehmen zwei Replikate das Failover.',
         'block',
       ],
+      // Coordinated counts after a versioned product must not be treated as a second version
+      ['Use GPT-5 and 2 other models.', 'Verwende GPT-5 und zwei weitere Modelle.', 'block'],
+      ['Use GPT-5 and 10 other models.', 'Verwende GPT-5 und 10 weitere Modelle.', 'block'],
+      [
+        'Supports Node.js 20 and 22 for local builds.',
+        'Unterstützt Node.js 20 und Node.js 22 für lokale Builds.',
+        'block',
+      ],
       [
         'This includes direct DeepSeek and Mistral connections in v0.9.0.',
         'Dotyczy to także bezpośrednich połączeń z DeepSeek i Mistral w wersji v0.9.0.',
@@ -1061,6 +1075,9 @@ describe('product and version number preservation', () => {
       'python:3.14.0-beta',
       'v:0.9.0-rc',
     ])
+    expect(collectProductVersions('Use GPT-5 and 2 other models.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Use GPT-5 and 2-3 other models.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('GPT-5 및 2가지 방법')).toEqual(['gpt:5'])
   })
 
   it('ignores heading anchors in whole-file validation while catching version changes in body, headings, and frontmatter', () => {

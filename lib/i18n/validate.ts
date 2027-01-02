@@ -421,6 +421,13 @@ const LIST_CONTINUATION_RE = new RegExp(
   'i',
 )
 
+// Trailing context that confirms a bare integer after a conjunction (`and 5`,
+// `und 22`, `和 5`) is another version in a list rather than a coordinated
+// count modifying a following noun (e.g. `Use GPT-5 and 2 other models.`,
+// `Verwende GPT-5 und 2 weitere Modelle.`, `使用 GPT-5 和 2 个其他模型`).
+const BARE_INT_LIST_AFTER_RE =
+  /^\+?(?:$|[\r\n.,;:!?)\]}"'\u2019»」』）)】》、。/(]|[ \t]+(?:[.,;:!?)\]}"'\u2019»」』）)】》、。/(]|(?:and|or|for|in|on|with|without|to|from|at|by|via|through|as|than|if|when|while|before|after|since|until|above|below|under|over|only|also|still|not|are|is|was|were|be|will|would|can|could|may|might|must|should|do|does|did|have|has|had|supports?|requires?|uses?|works?|runs?|offers?|includes?|provides?|remains?|refuses?|rejects?|handles?|und|oder|für|auf|mit|ab|vor|nach|als|bei|über|unter|nur|nicht|sind|ist|werden|können|unterstützen|et|ou|pour|dans|sur|avec|de|à|par|avant|après|ne|sont|est|peuvent|y|o|para|en|con|por|antes|después|no|son|es|están|pueden|e|per|su|da|di|prima|dopo|non|sono|è|em|com|depois|não|são|é|of|voor|op|met|van|bij|niet|zijn|kunnen|i|lub|oraz|dla|w|na|z|do|od|przed|po|nie|są|jest|và|hoặc|cho|trong|với|trước|sau|không|được|là|có|dan|atau|untuk|pada|dengan|sebelum|setelah|tidak|adalah|dapat|tersedia|ve|veya|için|ile|öncesi|sonrası|üzerinde|tarafından|kullanılabilir|desteklenir|lts|flash|pro|mini|nano|turbo|ultra|lite|max|thinking|instant|fast|preview)(?![\p{Script=Latin}\d]))|[ \t]*(?:は|が|を|に|で|の|と|も|へ|から|まで|より|以降|以前|(?:은|는|이|가|을|를|의|에|로|도|만|와|과|일|에서|에게|으로|까지|부터|에는|에도|로는|이상|이하|이후|이전)(?![\p{Script=Hangul}])|的|在|可|是|均|都|支持|需要|适用|兼容|以上|以下|之前|之后|版本))/iu
+
 const BLOCKQUOTE_PREFIX_RE = /^([ \t]*(?:>[ \t]*)+)(.*)$/
 const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/
 const THEMATIC_BREAK_RE = /^(?:(?:[-*_][ \t]*){3,}|=+|-+)$/
@@ -585,8 +592,21 @@ function extractProductVersionsFromCleaned(cleaned: string): {
         if (cont[5] && !inList && !LIST_CONTINUATION_RE.test(cleaned.slice(nextEnd))) break
         const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4] ?? cont[5]
         const nextVer = normalizeVersionToken(nextRaw)
+        const after = cleaned.slice(nextEnd)
         // Ignore bare 3+-digit integers (such as years) or quantity-unit numbers.
-        if (/^\d{3,}$/.test(nextVer) || isQuantityInteger(nextVer, cleaned.slice(nextEnd))) break
+        if (/^\d{3,}$/.test(nextVer) || isQuantityInteger(nextVer, after)) break
+        // A bare integer after a conjunction (`Use GPT-5 and 2 other models.`) is
+        // often a coordinated count rather than a second version unless we are
+        // already in a numeric list or the trailing context confirms a version.
+        const isBareIntConjunction =
+          !inList && (cont[2] !== undefined || cont[3] !== undefined) && /^\d+$/.test(nextVer)
+        if (
+          isBareIntConjunction &&
+          !BARE_INT_LIST_AFTER_RE.test(after) &&
+          !LIST_CONTINUATION_RE.test(after)
+        ) {
+          break
+        }
         for (const fam of families) tokens.push(`${fam}:${nextVer}`)
         inList = true
         cursor = nextEnd
