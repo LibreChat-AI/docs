@@ -372,7 +372,7 @@ const PRE_PRODUCT_PREP =
 // a duplicate standalone release tag.
 const PRODUCT_OR_RELEASE_RE = new RegExp(
   // Branch 1: `<family>(/<family>)? <sep> <version>`
-  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*\\/[ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})${VERSION_END}` +
+  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*[\\/／・][ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})${VERSION_END}` +
     // Branch 2: pre-product `<version> <post-version-word> <family>` (CJK/Turkish)
     `|(?<![\\d.A-Za-z_])(${PRODUCT_VERSION})${POST_VERSION_MOD}[ \\t]*${POST_VERSION_WORD}[ \\t]*(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
     // Branch 3: pre-product `<version-connector> <version> <prep> <family>`
@@ -400,7 +400,7 @@ const HYPHEN_MINOR_RE = new RegExp(`^-(\\d{1,2}(?:${PRERELEASE_SUFFIX})?)${VERSI
 // (such as Korean copula `GPT-5일 경우` / `GPT-5일 때`) and compound nouns
 // (such as Japanese `GPT-5日本語` / `GPT-5分野`) never discard model versions.
 const QUANTITY_UNIT_RE =
-  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)b|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?|tokens?|chars?|characters?)(?![\p{Script=Latin}\d])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tagen?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|小时|時間|시간|分钟|分間|日間|天(?:(?![\p{Script=Han}])|[后後前以内的之間间期数數过過保到])|日(?:(?![\p{Script=Han}])|[間後前以内目分超未])|分(?:(?![\p{Script=Han}])|[钟鐘間间後后前以内])|秒(?:(?![\p{Script=Han}])|[間间後后前以内的])|일(?:(?:간|마다|부터|까지|씩|짜리|째|의|을|에|로|은|도|만|이|인)|과(?![\p{Script=Hangul}])|(?=$|[\r\n.,;:!?)\]}"'»」』）)】》、。/])|[ \t]+(?:TTL(?![\p{Script=Latin}\d])|동안|이내|이하|미만|초과|이후|이전|만에|정도|가량|보관|유지|만료|(?:후|뒤|전|내|간|이상)(?:(?![\p{Script=Hangul}])|에|의|부터|까지|으로|은|는|이|가|을|를|도|만))))/iu
+  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)b|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?|tokens?|chars?|characters?)(?![\p{Script=Latin}\d])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tagen?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|小时|時間|시간|分钟|分間|日間|天(?:(?![\p{Script=Han}])|[后後前以内的之間间期数數过過保到])|日(?:(?![\p{Script=Han}])|[間後前以内目分超未])|分(?:(?![\p{Script=Han}])|[钟鐘間间後后前以内])|秒(?:(?![\p{Script=Han}])|[間间後后前以内的])|일(?:(?:간|마다|부터|까지|씩|짜리|째|의|을|에|로|은|도|만|이|인)|과(?![\p{Script=Hangul}])|(?=$|[\r\n.,;:!?)\]}"'»」』）)】》、。，；：！？/])|[ \t]+(?:TTL(?![\p{Script=Latin}\d])|동안|이내|이하|미만|초과|이후|이전|만에|정도|가량|보관|유지|만료|(?:후|뒤|전|내|간|이상)(?:(?![\p{Script=Hangul}])|에|의|부터|까지|으로|은|는|이|가|을|를|도|만))))/iu
 
 // Case-sensitive quantity units whose lowercase spellings collide with ordinary
 // words (French `Mo`/`Go`/`Ko`/`To`, byte `B`, German singular `Tag`).
@@ -412,11 +412,11 @@ const QUANTITY_UNIT_CASE_RE = /^(?:[ \t-]+)(?:[KMGT]o|B|Tag)(?![\p{Script=Latin}
 const LIST_CONJUNCTION = '(?:and|or|und|oder|et|ou|y|e|o|en|of|i|lub|oraz|và|hoặc|dan|atau|ve|veya)'
 const LIST_CONTINUATION_RE = new RegExp(
   `^(?:` +
-    `[ \\t]*\\/[ \\t]*(${PRODUCT_VERSION})` +
-    `|(?:[ \\t]*[,、][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
+    `[ \\t]*[\\/／・][ \\t]*(${PRODUCT_VERSION})` +
+    `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
     `|[ \\t]*[,、，]?[ \\t]*(?:和|与|及|或|と|および|または|및|또는|와|과)[ \\t]*(${PRODUCT_VERSION})` +
-    `|[ \\t]*[,、][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
-    `|[ \\t]*[,、][ \\t]*(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
+    `|[ \\t]*[,、，][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
+    `|[ \\t]*[,、，][ \\t]*(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
     `)${VERSION_END}`,
   'i',
 )
@@ -426,7 +426,7 @@ const LIST_CONTINUATION_RE = new RegExp(
 // count modifying a following noun (e.g. `Use GPT-5 and 2 other models.`,
 // `Verwende GPT-5 und 2 weitere Modelle.`, `使用 GPT-5 和 2 个其他模型`).
 const BARE_INT_LIST_AFTER_RE =
-  /^\+?(?:$|[\r\n.,;:!?)\]}"'\u2019»」』）)】》、。/(]|[ \t]+(?:[.,;:!?)\]}"'\u2019»」』）)】》、。/(]|(?:and|or|for|in|on|with|without|to|from|at|by|via|through|as|than|if|when|while|before|after|since|until|above|below|under|over|only|also|still|not|are|is|was|were|be|will|would|can|could|may|might|must|should|do|does|did|have|has|had|supports?|requires?|uses?|works?|runs?|offers?|includes?|provides?|remains?|refuses?|rejects?|handles?|und|oder|für|auf|mit|ab|vor|nach|als|bei|über|unter|nur|nicht|sind|ist|werden|können|unterstützen|et|ou|pour|dans|sur|avec|de|à|par|avant|après|ne|sont|est|peuvent|y|o|para|en|con|por|antes|después|no|son|es|están|pueden|e|per|su|da|di|prima|dopo|non|sono|è|em|com|depois|não|são|é|of|voor|op|met|van|bij|niet|zijn|kunnen|i|lub|oraz|dla|w|na|z|do|od|przed|po|nie|są|jest|và|hoặc|cho|trong|với|trước|sau|không|được|là|có|dan|atau|untuk|pada|dengan|sebelum|setelah|tidak|adalah|dapat|tersedia|ve|veya|için|ile|öncesi|sonrası|üzerinde|tarafından|kullanılabilir|desteklenir|lts|flash|pro|mini|nano|turbo|ultra|lite|max|thinking|instant|fast|preview)(?![\p{Script=Latin}\d]))|[ \t]*(?:は|が|を|に|で|の|と|も|へ|から|まで|より|以降|以前|(?:은|는|이|가|을|를|의|에|로|도|만|와|과|일|에서|에게|으로|까지|부터|에는|에도|로는|이상|이하|이후|이전)(?![\p{Script=Hangul}])|的|在|可|是|均|都|支持|需要|适用|兼容|以上|以下|之前|之后|版本))/iu
+  /^[+＋]?(?:$|[\r\n.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|[ \t]+(?:[.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|(?:and|or|for|in|on|with|without|to|from|at|by|via|through|as|than|if|when|while|before|after|since|until|above|below|under|over|only|also|still|not|are|is|was|were|be|will|would|can|could|may|might|must|should|do|does|did|have|has|had|supports?|requires?|uses?|works?|runs?|offers?|includes?|provides?|remains?|refuses?|rejects?|handles?|und|oder|für|auf|mit|ab|vor|nach|als|bei|über|unter|nur|nicht|sind|ist|werden|können|unterstützen|et|ou|pour|dans|sur|avec|de|à|par|avant|après|ne|sont|est|peuvent|y|o|para|en|con|por|antes|después|no|son|es|están|pueden|e|per|su|da|di|prima|dopo|non|sono|è|em|com|depois|não|são|é|of|voor|op|met|van|bij|niet|zijn|kunnen|i|lub|oraz|dla|w|na|z|do|od|przed|po|nie|są|jest|và|hoặc|cho|trong|với|trước|sau|không|được|là|có|dan|atau|untuk|pada|dengan|sebelum|setelah|tidak|adalah|dapat|tersedia|ve|veya|için|ile|öncesi|sonrası|üzerinde|tarafından|kullanılabilir|desteklenir|lts|flash|pro|mini|nano|turbo|ultra|lite|max|thinking|instant|fast|preview)(?![\p{Script=Latin}\d]))|[ \t]*(?:は|が|を|に|で|の|と|も|へ|から|まで|より|以降|以前|(?:은|는|이|가|을|를|의|에|로|도|만|와|과|일|에서|에게|으로|까지|부터|에는|에도|로는|이상|이하|이후|이전)(?![\p{Script=Hangul}])|的|在|可|是|均|都|支持|需要|适用|兼容|以上|以下|之前|之后|版本))/iu
 
 const BLOCKQUOTE_PREFIX_RE = /^([ \t]*(?:>[ \t]*)+)(.*)$/
 const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/
@@ -519,9 +519,12 @@ function stripNonProseForVersions(text: string): string {
       // Flatten emphasis delimiters (`**Node.js** 24` -> `Node.js 24`) while
       // leaving interior underscores inside identifiers untouched.
       .replaceAll(/\*+/g, '')
-      .replaceAll(/(?<=^|[\s([{"'«「『])_+|_+(?=$|[\s.,;:!?)\]}"'»」』])/g, '')
-      // Normalize non-breaking/thin spaces, Unicode hyphens, and fullwidth digits.
-      .replaceAll(/[\u00a0\u202f\u2007\u2009]/g, ' ')
+      .replaceAll(
+        /(?<=^|[\s([{"'«「『（【])_+|_+(?=$|[\s.,;:!?)\]}"'»」』）】、。，；：！？])/g,
+        '',
+      )
+      // Normalize non-breaking/thin/ideographic spaces, Unicode hyphens, and fullwidth digits.
+      .replaceAll(/[\u00a0\u202f\u2007\u2009\u3000]/g, ' ')
       .replaceAll(/[\u2010\u2011\u2012\u2013\u2212\uff0d]/g, '-')
       .replaceAll(/[\uff10-\uff19]/g, (ch) => String(ch.charCodeAt(0) - 0xff10))
       .replaceAll(/(?<=\d)\uff0e(?=\d)/g, '.')

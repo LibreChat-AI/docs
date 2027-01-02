@@ -976,6 +976,9 @@ describe('product and version number preservation', () => {
         'Unterstützt Node.js 20, Node.js 22 und Node.js 24.',
         'block',
       ],
+      ['Supports Node.js 20, 22, and 24.', '支持 Node.js 20，22 和 24。', 'block'],
+      ['Supports Node.js 20, 22, 24.', '支持 Node.js 20，22，24。', 'block'],
+      ['Use Gemini 3.6/3.7/3.8 Flash.', 'Gemini 3.6・3.7・3.8 Flash を使用します。', 'block'],
       ['Supports Node.js 20, 22, 24.', 'Unterstützt Node.js 20, Node.js 22, Node.js 24.', 'block'],
       [
         'In MongoDB 8.0, 2 replicas handle failover.',
