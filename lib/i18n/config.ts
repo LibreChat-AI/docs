@@ -36,7 +36,7 @@ export const PROMPT_VERSION = '2'
  * blocks without invalidating the (far larger) set of good translations that a
  * PROMPT_VERSION bump would discard.
  */
-export const VALIDATOR_VERSION = '3'
+export const VALIDATOR_VERSION = '4'
 
 /**
  * Model id used for translation. Validate CJK quality before changing the default.
@@ -61,4 +61,54 @@ export const GLOSSARY = [
   'OpenRouter',
   'endpoint',
   'Model Specs',
+]
+
+/**
+ * Product, model, and runtime names whose version numbers must stay exact
+ * across translations. Standalone `vX.Y(.Z)` release tags (such as `v0.9.0`)
+ * are checked alongside these names.
+ */
+export const VERSIONED_PRODUCT_FAMILIES: readonly string[] = [
+  // AI models
+  'Claude',
+  'Sonnet',
+  'Opus',
+  'Haiku',
+  'Fable',
+  'Mythos',
+  'GPT',
+  'ChatGPT',
+  'DALL-E',
+  'DALL·E',
+  'Gemini',
+  'Gemma',
+  'Imagen',
+  'Veo',
+  'Llama',
+  'Grok',
+  'DeepSeek',
+  'Qwen',
+  'Mistral',
+  'Mixtral',
+  'Codestral',
+  'Pixtral',
+  'Whisper',
+  'Nova',
+  'Kimi',
+  'GLM',
+  'MiniMax',
+  'Phi',
+  // Runtimes, databases, and tooling
+  'Node.js',
+  'Node',
+  'MongoDB',
+  'DocumentDB',
+  'PostgreSQL',
+  'Postgres',
+  'Redis',
+  'Python',
+  'Docker Compose',
+  'Kubernetes',
+  'Ubuntu',
+  'Zod',
 ]

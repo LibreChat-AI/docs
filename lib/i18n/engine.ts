@@ -116,6 +116,7 @@ export function buildSystemPrompt(localeName: string, kind: 'block' | 'inline'):
     '- Short, fragmented, or context-free inputs are normal because pages are translated one block at a time. Never ask for more text, never apologize, never explain your choices, and never correct yourself in the output.',
     `- Translate prose, headings, list and table text, link text, and alt text into ${localeName}.`,
     '- Preserve EXACTLY, untranslated: code (fenced and inline), JSX/MDX tags and all their props/attributes, import/export statements, URLs and file paths, anchor ids, frontmatter keys, and HTML attributes.',
+    '- Keep product, model, and software names with their version numbers (such as Claude Sonnet 5, Opus 4.7, GPT-5.6, Gemini 4, or v0.9.0) exactly as written, even when a version looks unknown, unreleased, or too new; never replace or "correct" a version number.',
     '- Preserve all Markdown/MDX syntax and structure: same heading levels, same list markers, same number of paragraphs and code blocks, same components.',
     kind === 'inline'
       ? '- This is a short inline string (a title or label). Return a single line with no surrounding Markdown.'

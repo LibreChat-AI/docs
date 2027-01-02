@@ -1,5 +1,13 @@
 import { describe, it, expect, vi } from 'vitest'
-import { TARGET_LOCALES, DEFAULT_LOCALE, TRANSLATE_MODEL, GLOSSARY } from './config'
+import {
+  TARGET_LOCALES,
+  DEFAULT_LOCALE,
+  TRANSLATE_MODEL,
+  GLOSSARY,
+  PROMPT_VERSION,
+  VALIDATOR_VERSION,
+  VERSIONED_PRODUCT_FAMILIES,
+} from './config'
 import { MT_BANNER } from '../i18n'
 
 describe('i18n config', () => {
@@ -45,5 +53,20 @@ describe('i18n config', () => {
     for (const locale of TARGET_LOCALES) {
       expect(MT_BANNER[locale]?.notice).toBeTruthy()
     }
+  })
+
+  it('keeps PROMPT_VERSION at 2, bumps VALIDATOR_VERSION to 4, and lists unique product names', () => {
+    expect(PROMPT_VERSION).toBe('2')
+    expect(VALIDATOR_VERSION).toBe('4')
+    const seen = new Set<string>()
+    for (const name of VERSIONED_PRODUCT_FAMILIES) {
+      expect(name.length).toBeGreaterThan(0)
+      const key = name.toLowerCase()
+      expect(seen.has(key)).toBe(false)
+      seen.add(key)
+    }
+    expect(seen.has('sonnet')).toBe(true)
+    expect(seen.has('gpt')).toBe(true)
+    expect(seen.has('node.js')).toBe(true)
   })
 })

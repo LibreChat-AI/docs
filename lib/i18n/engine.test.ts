@@ -20,7 +20,7 @@ const extractSource = (prompt: string) =>
 const echo: TranslateModel = { generate: async ({ prompt }) => extractSource(prompt) }
 
 describe('engine', () => {
-  it('buildSystemPrompt names the target language, markers, and glossary terms', () => {
+  it('buildSystemPrompt names the target language, markers, glossary, and product version rule', () => {
     const sys = buildSystemPrompt('German', 'block')
     expect(sys).toContain('German')
     expect(sys).toContain('LibreChat')
@@ -28,6 +28,8 @@ describe('engine', () => {
     expect(sys).toContain(SOURCE_CLOSE)
     expect(sys).toMatch(/never a message/i)
     expect(sys).toMatch(/short/i)
+    expect(sys).toMatch(/version numbers.*exactly as written/i)
+    expect(sys).toMatch(/never replace or "correct"/i)
   })
 
   it('buildTranslateRequest wraps source and optional context in markers', () => {
