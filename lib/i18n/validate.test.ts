@@ -665,6 +665,30 @@ describe('product and version number preservation', () => {
         'block',
         /product version (?:added|missing)/i,
       ],
+      [
+        'DocumentDB versions before 8.0.2 do not support retryable writes.',
+        'DocumentDB versions before 7.0.2 do not support retryable writes.',
+        'block',
+        /product version changed \(v\)/i,
+      ],
+      [
+        'Use Opus 4.6 and Sonnet 4.6.',
+        'Use Opus and Sonnet 4.6.',
+        'block',
+        /product version missing \(opus\)/i,
+      ],
+      [
+        'Use Node.js 24.',
+        'Utilisez Node.js version 20.',
+        'block',
+        /product version missing \(node\)/i,
+      ],
+      [
+        'Use Node.js 24.',
+        'Utilisez Node.js version 24 hours.',
+        'block',
+        /product version missing \(node\)/i,
+      ],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -776,6 +800,19 @@ describe('product and version number preservation', () => {
       [
         'DocumentDB versions before 8.0.2 do not support retryable writes.',
         'DocumentDB 8.0.2 之前的版本不支持可重试写入。',
+        'block',
+      ],
+      ['Use Node.js 24.', 'Utilisez Node.js version 24.', 'block'],
+      ['Use Node.js 24.', 'Node.js のバージョン 24 を使用します。', 'block'],
+      [
+        'Requires Docker Compose 2.24.4 or later.',
+        'Wymaga Docker Compose w wersji 2.24.4 lub nowszej.',
+        'block',
+      ],
+      // European thousands-grouped millions are not bare 3-part semver tags
+      [
+        'Context window is 1,048,576 tokens and max limit is 16,777,216 bytes.',
+        'Das Kontextfenster beträgt 1.048.576 Token und das Limit ist 16.777.216 Bytes.',
         'block',
       ],
       // Inline title

@@ -336,6 +336,12 @@ const FAMILY_ALT = [...NAME_TO_FAMILY.keys()]
 
 const PRERELEASE = '(?:-(?:rc|alpha|beta|preview)\\.?\\d+)?'
 
+// Bare 3-part semver (e.g. `8.0.2`, `3.2.4`, `0.4.0`, `2.24.4`, `24.24.0`).
+// Restricting minor/patch to 1-2 digits without leading zeros avoids matching
+// European thousands-grouped millions (`1.048.576`, `16.777.216`), dates
+// (`01.01.1979`), and IPv4 addresses (`127.0.0.1`, blocked by lookaround).
+const BARE_SEMVER = `(?:0|[1-9]\\d?)\\.(?:0|[1-9]\\d?)\\.(?:0|[1-9]\\d?)${PRERELEASE}`
+
 // Single-pass matcher so product-qualified versions (e.g. "Docker Compose v2.15.0")
 // are consumed once under their product family instead of also emitting a duplicate
 // standalone release tag.
@@ -343,9 +349,18 @@ const PRODUCT_OR_RELEASE_RE = new RegExp(
   // Branch 1: `<family>(/<family>)? <sep> <version>`
   `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*\\/[ \\t]*(${FAMILY_ALT}))?([ \\t]*-[ \\t]*|[ \\t]+|)([vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?)(?![\\dA-Za-z]|\\.\\d)` +
     // Branch 2: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
-    `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)`,
+    `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)` +
+    // Branch 3: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
+    `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})(?![\\dA-Za-z]|\\.\\d)`,
   'gi',
 )
+
+// Explicit localized "version" connector phrases used only to verify that a
+// missing product version survived in localized phrasing (e.g. "Node.js version 24",
+// "MongoDB ab Version 5.0", "Docker Compose w wersji v2.15.0") tied directly to
+// that family, rather than matching another product's version elsewhere in the block.
+const VERSION_CONNECTOR =
+  '(?:(?:ab[ \\t]+)?version|w[ \\t]+wersji|versi[oó]n|vers[aã]o|versione|versie|phi[eê]n[ \\t]+b[aả]n|versi|s[uü]r[uü]m[uü]?|版本|バージョン|버전)'
 
 // Hyphenated minor version on bare model IDs (e.g. `claude-sonnet-4-6`,
 // `claude-haiku-4-5-20251001`) while ignoring 3+-digit dates (`-1106`, `-20251001`)
@@ -403,10 +418,34 @@ function isQuantityInteger(version: string, after: string): boolean {
   return /^\d+$/.test(version) && QUANTITY_UNIT_RE.test(after)
 }
 
-function hasStandaloneDottedVersion(cleaned: string, version: string): boolean {
-  if (!version.includes('.')) return false
-  const re = new RegExp(`(?<![\\d.])v?${escapeRegExp(version)}(?![\\dA-Za-z]|\\.\\d)`, 'i')
-  return re.test(cleaned)
+function hasFamilyMention(cleaned: string, family: string): boolean {
+  const names = FAMILY_NAMES.get(family)
+  if (!names) return false
+  const alt = names.map(escapeRegExp).join('|')
+  return new RegExp(`(?<![A-Za-z0-9_])(?:${alt})(?![A-Za-z0-9_])`, 'i').test(cleaned)
+}
+
+/**
+ * Check whether `cleaned` directly binds `version` to `family` through an
+ * explicit localized version phrase (e.g. "Node.js version 24", "MongoDB ab
+ * Version 5.0", "Docker Compose w wersji v2.15.0", "Node.js のバージョン 24").
+ * Requires the version connector right between that family and that version so
+ * another product's version elsewhere in the block cannot satisfy it, and still
+ * rejects plain integers followed by a quantity unit.
+ */
+function hasVersionedFamilyPhrase(cleaned: string, family: string, version: string): boolean {
+  const names = FAMILY_NAMES.get(family)
+  if (!names) return false
+  const alt = names.map(escapeRegExp).join('|')
+  const ver = escapeRegExp(version)
+  const re = new RegExp(
+    `(?<![A-Za-z0-9_])(?:${alt})(?:[ \\t]+(?:の[ \\t]*)?${VERSION_CONNECTOR}[ \\t]+|[ \\t]*(?:の)?(?:版本|バージョン|버전)[ \\t]*)v?${ver}(?![\\dA-Za-z]|\\.\\d)`,
+    'gi',
+  )
+  while (re.exec(cleaned) !== null) {
+    if (!isQuantityInteger(version, cleaned.slice(re.lastIndex))) return true
+  }
+  return false
 }
 
 function hasExplicitVTag(cleaned: string, version: string): boolean {
@@ -414,11 +453,14 @@ function hasExplicitVTag(cleaned: string, version: string): boolean {
   return re.test(cleaned)
 }
 
-function hasFamilyMention(cleaned: string, family: string): boolean {
-  const names = FAMILY_NAMES.get(family)
-  if (!names) return false
-  const alt = names.map(escapeRegExp).join('|')
-  return new RegExp(`(?<![A-Za-z0-9_])(?:${alt})(?![A-Za-z0-9_])`, 'i').test(cleaned)
+function hasStandaloneVersionPhrase(cleaned: string, version: string): boolean {
+  if (!version.includes('.')) return false
+  const ver = escapeRegExp(version)
+  const re = new RegExp(
+    `(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?${ver}(?![\\dA-Za-z]|\\.\\d)`,
+    'i',
+  )
+  return re.test(cleaned)
 }
 
 function collectProductVersionsFromCleaned(cleaned: string): string[] {
@@ -466,8 +508,9 @@ function collectProductVersionsFromCleaned(cleaned: string): string[] {
       continue
     }
 
-    if (m[5]) {
-      tokens.push(`v:${normalizeVersionToken(m[5])}`)
+    const releaseVer = m[5] ?? m[6]
+    if (releaseVer) {
+      tokens.push(`v:${normalizeVersionToken(releaseVer)}`)
     }
   }
   return tokens.sort()
@@ -568,17 +611,26 @@ export function checkProductVersions(
     if (addedNew.length > 0) {
       const unexplainable = addedNew.filter((ver) => {
         if (family === 'v') {
-          // A product-qualified `vX.Y.Z` in source (e.g. "Docker Compose v2.15.0")
-          // is consumed under its product family, whereas a translation that inserts
-          // words between the name and version ("Docker Compose w wersji v2.15.0")
-          // emits it as a standalone `v:` tag. Allow it when that exact `v<ver>`
-          // already appeared in source under another family.
-          const hasProductVersion = [...srcByFam.entries()].some(
-            ([fam, vers]) => fam !== 'v' && vers.has(ver),
+          // A product-qualified version in source (e.g. "Docker Compose v2.15.0" or
+          // "Docker Compose 2.24.4") is consumed under its product family, whereas a
+          // translation that inserts a version word ("Docker Compose w wersji v2.15.0"
+          // or "Docker Compose w wersji 2.24.4") emits it as a standalone `v:` tag.
+          // Allow it only when that exact version already appeared in source under a
+          // product family that still binds it via an explicit version phrase in output.
+          return ![...srcByFam.entries()].some(
+            ([fam, vers]) =>
+              fam !== 'v' &&
+              vers.has(ver) &&
+              (hasVersionedFamilyPhrase(cleanedOut, fam, ver) || hasExplicitVTag(cleanedSrc, ver)),
           )
-          return !(hasProductVersion && hasExplicitVTag(cleanedSrc, ver))
         }
-        return !hasFamilyMention(cleanedSrc, family) || !hasStandaloneDottedVersion(cleanedSrc, ver)
+        // Reordered phrasing like "DocumentDB versions before 8.0.2" (emits `v:8.0.2`)
+        // -> "DocumentDB 8.0.2 之前的版本" (emits `documentdb:8.0.2`), or "Node.js version 24"
+        // -> "Node.js 24": allow when source already had that exact version as a `v:` tag
+        // alongside `family`, or bound directly to `family` via a version phrase.
+        const fromSourceV =
+          (srcByFam.get('v')?.has(ver) ?? false) && hasFamilyMention(cleanedSrc, family)
+        return !(fromSourceV || hasVersionedFamilyPhrase(cleanedSrc, family, ver))
       })
       if (unexplainable.length > 0) {
         return {
@@ -588,11 +640,22 @@ export function checkProductVersions(
       }
     }
     if (missingAll.length > 0) {
-      const unexplainable = missingAll.filter((ver) =>
-        family === 'v'
-          ? !hasStandaloneDottedVersion(cleanedOut, ver)
-          : !hasFamilyMention(cleanedOut, family) || !hasStandaloneDottedVersion(cleanedOut, ver),
-      )
+      const unexplainable = missingAll.filter((ver) => {
+        if (family === 'v') {
+          // Allowed when output moved the same version under a product family that
+          // was already mentioned in source (e.g. "DocumentDB versions before 8.0.2"
+          // -> "DocumentDB 8.0.2 之前的版本") or wrote "version X.Y" for a 2-part `vX.Y`.
+          const movedToProduct = [...outByFam.entries()].some(
+            ([fam, vers]) => fam !== 'v' && vers.has(ver) && hasFamilyMention(cleanedSrc, fam),
+          )
+          return !(movedToProduct || hasStandaloneVersionPhrase(cleanedOut, ver))
+        }
+        // Allowed only when output still binds `ver` directly to `family` via an
+        // explicit localized version phrase (e.g. "Node.js version 24", "MongoDB ab
+        // Version 5.0", "Docker Compose w wersji 2.24.4"). Another product's version
+        // elsewhere in the block (e.g. "Opus and Sonnet 4.6") never qualifies.
+        return !hasVersionedFamilyPhrase(cleanedOut, family, ver)
+      })
       if (unexplainable.length > 0) {
         return {
           ok: false,
