@@ -64,54 +64,51 @@ export const GLOSSARY = [
 ]
 
 /**
- * Product, model, and runtime families whose version numbers must stay exact
- * across translations. Each entry maps a canonical family key to one or more
- * spellings; add a new entry or alias here to cover another family.
- * Standalone `vX.Y(.Z)` release tags (such as `v0.9.0` or `v0.9.0-rc1`) are
- * checked alongside these families.
+ * Product, model, and runtime names whose version numbers must stay exact
+ * across translations. Standalone `vX.Y(.Z)` release tags (such as `v0.9.0`)
+ * are checked alongside these names.
  */
-export const VERSIONED_PRODUCT_FAMILIES: ReadonlyArray<{
-  readonly family: string
-  readonly names: readonly string[]
-  readonly parentFamily?: string
-}> = [
-  // AI model families
-  { family: 'claude', names: ['Claude'] },
-  { family: 'sonnet', names: ['Sonnet'], parentFamily: 'claude' },
-  { family: 'opus', names: ['Opus'], parentFamily: 'claude' },
-  { family: 'haiku', names: ['Haiku'], parentFamily: 'claude' },
-  { family: 'fable', names: ['Fable'], parentFamily: 'claude' },
-  { family: 'mythos', names: ['Mythos'], parentFamily: 'claude' },
-  { family: 'gpt', names: ['GPT'] },
-  { family: 'chatgpt', names: ['ChatGPT'] },
-  { family: 'dall-e', names: ['DALL-E', 'DALL·E'] },
-  { family: 'gemini', names: ['Gemini'] },
-  { family: 'gemma', names: ['Gemma'] },
-  { family: 'imagen', names: ['Imagen'] },
-  { family: 'veo', names: ['Veo'] },
-  { family: 'llama', names: ['Llama'] },
-  { family: 'grok', names: ['Grok'] },
-  { family: 'deepseek', names: ['DeepSeek'] },
-  { family: 'qwen', names: ['Qwen'] },
-  { family: 'mistral', names: ['Mistral'] },
-  { family: 'mixtral', names: ['Mixtral'] },
-  { family: 'codestral', names: ['Codestral'] },
-  { family: 'pixtral', names: ['Pixtral'] },
-  { family: 'whisper', names: ['Whisper'] },
-  { family: 'nova', names: ['Nova'] },
-  { family: 'kimi', names: ['Kimi'] },
-  { family: 'glm', names: ['GLM'] },
-  { family: 'minimax', names: ['MiniMax'] },
-  { family: 'phi', names: ['Phi'] },
-  // Runtimes, databases, and tooling documented with versions
-  { family: 'node', names: ['Node.js', 'Node'] },
-  { family: 'mongodb', names: ['MongoDB'] },
-  { family: 'documentdb', names: ['DocumentDB'] },
-  { family: 'postgresql', names: ['PostgreSQL', 'Postgres'] },
-  { family: 'redis', names: ['Redis'] },
-  { family: 'python', names: ['Python'] },
-  { family: 'docker-compose', names: ['Docker Compose'] },
-  { family: 'kubernetes', names: ['Kubernetes'] },
-  { family: 'ubuntu', names: ['Ubuntu'] },
-  { family: 'zod', names: ['Zod'] },
+export const VERSIONED_PRODUCT_FAMILIES: readonly string[] = [
+  // AI models
+  'Claude',
+  'Sonnet',
+  'Opus',
+  'Haiku',
+  'Fable',
+  'Mythos',
+  'GPT',
+  'ChatGPT',
+  'DALL-E',
+  'DALL·E',
+  'Gemini',
+  'Gemma',
+  'Imagen',
+  'Veo',
+  'Llama',
+  'Grok',
+  'DeepSeek',
+  'Qwen',
+  'Mistral',
+  'Mixtral',
+  'Codestral',
+  'Pixtral',
+  'Whisper',
+  'Nova',
+  'Kimi',
+  'GLM',
+  'MiniMax',
+  'Phi',
+  // Runtimes, databases, and tooling
+  'Node.js',
+  'Node',
+  'MongoDB',
+  'DocumentDB',
+  'PostgreSQL',
+  'Postgres',
+  'Redis',
+  'Python',
+  'Docker Compose',
+  'Kubernetes',
+  'Ubuntu',
+  'Zod',
 ]

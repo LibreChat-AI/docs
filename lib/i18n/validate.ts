@@ -10,7 +10,6 @@ import {
   collectBlockStructure,
   segmentMarkdown,
   stripFencedBlocks,
-  readQuotedValue,
 } from './segment'
 
 /**
@@ -320,910 +319,69 @@ function escapeRegExp(s: string): string {
   return s.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-const NAME_TO_FAMILY = new Map<string, string>()
-const FAMILY_PARENT = new Map<string, string>()
-const subfamiliesByParent = new Map<string, string[]>()
-for (const { family, names, parentFamily } of VERSIONED_PRODUCT_FAMILIES) {
-  for (const name of names) {
-    NAME_TO_FAMILY.set(name.toLowerCase(), family)
-  }
-  if (parentFamily) {
-    FAMILY_PARENT.set(family, parentFamily)
-    let list = subfamiliesByParent.get(parentFamily)
-    if (!list) {
-      list = []
-      subfamiliesByParent.set(parentFamily, list)
-    }
-    for (const name of names) list.push(name.toLowerCase())
-  }
-}
-
-const FAMILY_ALT = [...NAME_TO_FAMILY.keys()]
+const PRODUCT_NAME_ALT = [...VERSIONED_PRODUCT_FAMILIES]
   .sort((a, b) => b.length - a.length)
   .map(escapeRegExp)
   .join('|')
 
-const PARENT_FAMILY_ALT = [...NAME_TO_FAMILY.entries()]
-  .filter(([, fam]) => subfamiliesByParent.has(fam))
-  .map(([name]) => name)
-  .sort((a, b) => b.length - a.length)
-  .map(escapeRegExp)
-  .join('|')
-
-// Matches a trailing subfamily name after a parent-brand version (e.g.
-// `Claude 3.5 Haiku`, `claude-3-5-sonnet`, `Claude 3.5 and 3.7 Sonnet`) so it
-// normalizes to the same specific family as `Claude Haiku 3.5`.
-const SUBFAMILY_AFTER_RE = new Map<string, RegExp>()
-for (const [parent, names] of subfamiliesByParent) {
-  const alt = names
-    .sort((a, b) => b.length - a.length)
-    .map(escapeRegExp)
-    .join('|')
-  SUBFAMILY_AFTER_RE.set(
-    parent,
-    new RegExp(
-      `^[ \\t-]+(${alt})(?:[ \\t]*[\\/／・][ \\t]*(${alt}))?(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)`,
-      'i',
-    ),
-  )
-}
-
-const PRERELEASE_LABEL = '(?:rc|alpha|beta|preview)'
-const PRERELEASE_SUFFIX = `-(?:${PRERELEASE_LABEL})(?:[.-]?\\d+[a-z0-9]*)?(?![A-Za-z0-9])`
-const PRERELEASE = `(?:${PRERELEASE_SUFFIX})?`
-const VERSION_END = `(?![\\dA-Za-z]|\\.\\d|,\\d|-${PRERELEASE_LABEL}(?![A-Za-z]))`
-
-// Bare 3-part semver (e.g. `8.0.2`, `3.2.4`, `0.4.0`, `2.24.4`, `24.24.0`).
-// Restricting minor/patch to 1-2 digits without leading zeros avoids matching
-// European thousands-grouped millions (`1.048.576`, `16.777.216`), dates
-// (`01.01.1979`), and IPv4 addresses (`127.0.0.1`, blocked by lookaround).
-const BARE_SEMVER = `(?:0|[1-9]\\d?)\\.(?:0|[1-9]\\d?)\\.(?:0|[1-9]\\d?)${PRERELEASE}`
-
-// Explicit localized "version" connector phrases that bind a product family to
-// its version (e.g. "Node.js version 24", "MongoDB ab Version 5.0", "Docker
-// Compose w wersji v2.15.0", "Node.js のバージョン 24") or introduce a standalone
-// dotted release ("version 4.6", "versions 4.6 and 4.7", "version 3.6.9").
-const VERSION_CONNECTOR =
-  '(?:(?:ab[ \\t]+)?version(?:en|es|i|s)?|w[ \\t]+wersj(?:i|ach)|versi[oó]n(?:es)?|vers(?:[aã]o|[oõ]es)|versies?|phi[eê]n[ \\t]+b[aả]n|versi|s[uü]r[uü]m(?:ler(?:i|ü)?|[uü])?|版本|バージョン|버전)'
-
-const PRODUCT_SEP = `(?:[ \\t]+(?:の[ \\t]*)?${VERSION_CONNECTOR}[ \\t]+|[ \\t]*(?:の)?(?:版本|バージョン|버전)[ \\t]*|[ \\t]*-[ \\t]*|[ \\t]+|)`
-
-const PRODUCT_VERSION = `[vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?`
-
-// Coordinated version list conjunctions shared by post-product and pre-product
-// version lists (e.g. "Opus 4.6 and 4.7", "使用 20 和 22 版本的 Node.js").
-const LIST_CONJUNCTION =
-  '(?:and|or|und|oder|sowie|et|ou|y|e|o|u|en|of|i|lub|oraz|albo|và|hoặc|hay|dan|atau|ve|veya|ya[ \\t]+da)'
-const CJK_LIST_CONJUNCTION =
-  '(?:以及|或者|或是|还是|還是|抑或|和|与|與|及|或|および|または|もしくは|あるいは|ならびに|や|と|그리고|또는|혹은|이나|및|와|과)'
-
-// Optional comparator words and particles when a language places the version
-// (or a coordinated version list) before the product name (e.g. "24 版本的
-// Node.js", "20 和 22 版本的 Node.js", "5.0 及以上版本的 MongoDB", "24 버전의
-// Node.js", "Versionen 20 und 22 von Node.js", "versions 20 et 22 de Node.js").
-const POST_VERSION_MOD =
-  '(?:[ \\t]*(?:及以上|以上|以下|之前|以前|之后|以後|以降|이상|이하|이전|이후|ve[ \\t]+üzeri|öncesi|sonrası))?'
-const POST_VERSION_WORD =
-  '(?:版本(?:的)?|バージョン(?:の)?|버전(?:의)?|sürüm(?:ler(?:i(?:nin|ndeki)?|lü)?|ü(?:nün|ndeki)?|lü)?)'
-const PRE_PRODUCT_PREP =
-  '(?:[ \\t]+(?:of|de|du|des|di|da|do|von|van|của|dari)[ \\t]+|[ \\t]*の[ \\t]*)'
-const PRE_PRODUCT_VERSION_ITEM = `(?:[vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE}|[rk]?\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)`
-const PRE_VERSION_SEP =
-  `(?:[ \\t]*[\\/／・][ \\t]*` +
-  `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+` +
-  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*` +
-  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*))`
-const PRE_PRODUCT_VERSION_LIST = `${PRE_PRODUCT_VERSION_ITEM}(?:${PRE_VERSION_SEP}${PRE_PRODUCT_VERSION_ITEM}){0,6}`
-
-// Conjunction-joined product families immediately preceding an explicit
-// version-connector match (e.g. `Sonnet and Opus version 4.6`, `Sonnet, Opus,
-// and Haiku version 4.6`) so shared-version wording reconciles with expanded
-// lists (`Sonnet 4.6 and Opus 4.6`) without over-binding unrelated products
-// (`Use Node.js and Python version 3.12.`).
-const FAMILY_LIST_SEP =
-  `(?:[ \\t]*[\\/／・][ \\t]*` +
-  `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+` +
-  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*` +
-  `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*))`
-const PARENT_PREFIX = PARENT_FAMILY_ALT ? `(?:(?:${PARENT_FAMILY_ALT})[ \\t]+)?` : ''
-const INLINE_CODE_FAMILY_RE = new RegExp(`^${PARENT_PREFIX}(?:${FAMILY_ALT})$`, 'i')
-const LEADING_COORDINATED_FAMILIES_RE = new RegExp(
-  `(?<![A-Za-z0-9_])((?:${PARENT_PREFIX}(?:${FAMILY_ALT})${FAMILY_LIST_SEP}){1,4}${PARENT_PREFIX})$`,
-  'i',
-)
-const VERSION_CONNECTOR_RE = new RegExp(VERSION_CONNECTOR, 'i')
-const ALL_FAMILIES_RE = new RegExp(`(?<![A-Za-z0-9_])(${FAMILY_ALT})(?![A-Za-z0-9_])`, 'gi')
-const RIGHT_VERSION_LINK_RE =
-  /(?<![A-Za-z0-9_])(?:for|of|de|du|des|di|da|do|von|van|của|dari|version(?:en|es|i|s)?|wersj(?:i|ach)|versi[oó]n(?:es)?|vers(?:[aã]o|[oõ]es)|versione|versies?|versi|s[uü]r[uü]m)|(?:の|的|의|版本|バージョン|버전|以降|以前|以上|以下|之前|之后|이상|이하|이후|이전)/iu
-
-// Single-pass matcher so product-qualified versions (e.g. "Docker Compose v2.15.0",
-// "Node.js version 24", "MongoDB ab Version 5.0", "20 和 22 版本的 Node.js",
-// "versions 20 and 22 of Node.js") are consumed once under their product family
-// instead of also emitting a duplicate standalone release tag.
-const PRODUCT_OR_RELEASE_RE = new RegExp(
-  // Branch 1: `<family>(/<family>)? <sep> <version>`
-  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*[\\/／・][ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})${VERSION_END}` +
-    // Branch 2: pre-product `<version-list> <post-version-word> <family>` (CJK/Turkish)
-    `|(?<![\\d.A-Za-z_])(${PRE_PRODUCT_VERSION_LIST})${POST_VERSION_MOD}[ \\t]*${POST_VERSION_WORD}[ \\t]*(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
-    // Branch 3: pre-product `<version-connector> <version-list> <prep> <family>`
-    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*(${PRE_PRODUCT_VERSION_LIST})${PRE_PRODUCT_PREP}(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
-    // Branch 4: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
-    `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})${VERSION_END}` +
-    // Branch 5: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
-    `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})${VERSION_END}` +
-    // Branch 6: explicit localized version phrase with a dotted release ("version 4.6")
-    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})${VERSION_END}`,
+const NAMED_VERSION_RE = new RegExp(
+  `(?<![A-Za-z0-9_])(?:${PRODUCT_NAME_ALT})[ -]?v?(\\d+(?:\\.\\d+)*)(?![\\d])`,
   'gi',
 )
+const RELEASE_TAG_RE = /(?<![A-Za-z0-9_])v(\d+\.\d+(?:\.\d+)*)(?![\d])/g
+const ANY_NUMBER_RE = /\d+(?:\.\d+)*/g
 
-const PRE_VERSION_ITEM_RE = new RegExp(
-  `(?<![A-Za-z0-9_.])${PRE_PRODUCT_VERSION_ITEM}${VERSION_END}`,
-  'gi',
-)
-
-// Hyphenated minor version on bare model IDs (e.g. `claude-sonnet-4-6`,
-// `claude-haiku-4-5-20251001`) while ignoring 3+-digit dates (`-1106`, `-20251001`)
-// and parameter-count suffixes (`-8B`).
-const HYPHEN_MINOR_RE = new RegExp(`^-(\\d{1,2}(?:${PRERELEASE_SUFFIX})?)${VERSION_END}`, 'i')
-
-// Measurement, size, or time units right after a plain integer mark a quantity
-// rather than a version (e.g. "MongoDB 16 MB limit", "MongoDB 16 MB制限",
-// "TTL MongoDB 90 ngày"). ASCII units use `(?![\p{Script=Latin}\d])` so CJK
-// characters immediately following an ASCII unit (like `16 MB制限`) still match
-// while accented Latin words (like Polish `Gemini 4 można`) do not. Single-char
-// CJK/Korean units require a unit-compatible context so grammatical suffixes
-// (such as Korean copula `GPT-5일 경우` / `GPT-5일 때`) and compound nouns
-// (such as Japanese `GPT-5日本語` / `GPT-5分野`) never discard model versions.
-const QUANTITY_UNIT_RE =
-  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)b|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?)(?![\p{Script=Latin}\d])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tagen?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|小时|時間|시간|分钟|分間|日間|天(?:(?![\p{Script=Han}])|[后後前以内的之間间期数數过過保到])|日(?:(?![\p{Script=Han}])|[間後前以内目分超未])|分(?:(?![\p{Script=Han}])|[钟鐘間间後后前以内])|秒(?:(?![\p{Script=Han}])|[間间後后前以内的])|일(?:(?:간|마다|부터|까지|씩|짜리|째|의|을|에|로|은|도|만|이|인)|과(?![\p{Script=Hangul}])|(?=$|[\r\n.,;:!?)\]}"'»」』）)】》、。，；：！？/])|[ \t]+(?:TTL(?![\p{Script=Latin}\d])|동안|이내|이하|미만|초과|이후|이전|만에|정도|가량|보관|유지|만료|(?:후|뒤|전|내|간|이상)(?:(?![\p{Script=Hangul}])|에|의|부터|까지|으로|은|는|이|가|을|를|도|만))))/iu
-
-// Case-sensitive quantity units whose lowercase spellings collide with ordinary
-// words (French `Mo`/`Go`/`Ko`/`To`, byte `B`, German singular `Tag`).
-const QUANTITY_UNIT_CASE_RE = /^(?:[ \t-]+)(?:[KMGT]o|B|Tag)(?![\p{Script=Latin}\d])/u
-
-// Coordinated version list continuation after a product+version match, so compact
-// lists ("Opus 4.6 and 4.7", "Gemini 3.6/3.7/3.8", "Fable/Mythos 5 or 5.1") match
-// translations that write the family out ("Opus 4.6 und Opus 4.7") and vice versa.
-const LIST_CONTINUATION_RE = new RegExp(
-  `^(?:` +
-    `[ \\t]*[\\/／・][ \\t]*(${PRODUCT_VERSION})` +
-    `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
-    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*(${PRODUCT_VERSION})` +
-    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
-    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
-    `)${VERSION_END}`,
-  'i',
-)
-
-// Dotted-only continuation for standalone version phrases ("versions 4.6 and 4.7").
-const DOTTED_RELEASE = `v?\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE}`
-const STANDALONE_DOTTED_CONTINUATION_RE = new RegExp(
-  `^(?:` +
-    `[ \\t]*[\\/／・][ \\t]*(${DOTTED_RELEASE})` +
-    `|(?:[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${DOTTED_RELEASE})` +
-    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*(${DOTTED_RELEASE})` +
-    `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)(${DOTTED_RELEASE})` +
-    `)${VERSION_END}`,
-  'i',
-)
-
-// Trailing context that confirms a bare integer after a conjunction (`and 5`,
-// `und 22`, `和 5`) is another version in a list rather than a coordinated
-// count modifying a following noun (e.g. `Use GPT-5 and 2 other models.`,
-// `Verwende GPT-5 und 2 weitere Modelle.`, `使用 GPT-5 和 2 个其他模型`).
-const BARE_INT_LIST_AFTER_RE =
-  /^[+＋]?(?:$|[\r\n.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|[ \t]+(?:[.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|(?:and|or|for|in|on|with|without|to|from|at|by|via|through|as|than|if|when|while|before|after|since|until|above|below|under|over|only|also|still|not|are|is|was|were|be|will|would|can|could|may|might|must|should|do|does|did|have|has|had|supports?|requires?|uses?|works?|runs?|offers?|includes?|provides?|remains?|refuses?|rejects?|handles?|versions?|releases?|builds?|runtimes?|editions?|series|branches?|generations?|variants?|tiers?|lineups?|und|oder|sowie|für|auf|mit|ab|vor|nach|als|bei|über|unter|nur|nicht|sind|ist|werden|können|unterstützen|versionen?|ausgaben?|generationen?|varianten?|laufzeiten?|serien?|et|ou|pour|dans|sur|avec|de|à|par|avant|après|ne|sont|est|peuvent|éditions?|générations?|séries?|y|o|u|para|en|con|por|antes|después|no|son|es|están|pueden|versi[oó]n(?:es)?|lanzamientos?|ediciones?|generaciones?|e|per|su|da|di|prima|dopo|non|sono|è|version[ei]|rilasci?|edizioni?|generazioni?|varianti?|serie|em|com|depois|não|são|é|vers(?:ão|ões)|lançamentos?|edições?|gerações?|of|voor|op|met|van|bij|niet|zijn|kunnen|versies?|uitgaven?|generaties?|i|lub|oraz|albo|dla|w|na|z|do|od|przed|po|nie|są|jest|wersj[aeięy]|wydani[ae]|generacj[aei]|wariant(?:y|ów)?|seri[aei]|và|hoặc|hay|cho|trong|với|trước|sau|không|được|là|có|phiên|bản|dan|atau|untuk|pada|dengan|sebelum|setelah|tidak|adalah|dapat|tersedia|versi|rilis|edisi|generasi|varian|seri|ve|veya|için|ile|öncesi|sonrası|üzerinde|tarafından|kullanılabilir|desteklenir|sürümleri?|sürüm|versiyonları?|versiyon|nesil|serisi?|lts|flash|pro|mini|nano|turbo|ultra|lite|max|thinking|instant|fast|preview)(?![\p{Script=Latin}\d]))|[ \t]*(?:は|が|を|に|で|の|と|も|へ|から|まで|より|以降|以前|バージョン|リリース|世代|(?:은|는|이|가|을|를|의|에|로|도|만|와|과|일|에서|에게|으로|까지|부터|에는|에도|로는|이상|이하|이후|이전)(?![\p{Script=Hangul}])|버전|릴리스|세대|的|在|可|是|均|都|支持|需要|适用|兼容|以上|以下|之前|之后|版本|发行版|系列|版))/iu
-
-const BLOCKQUOTE_PREFIX_RE = /^([ \t]*(?:>[ \t]*)+)(.*)$/
-const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/
-const THEMATIC_BREAK_RE = /^(?:(?:[-*_][ \t]*){3,}|=+|-+)$/
-const PURE_TAG_LINE_RE = /^<\/?[A-Za-z][^>]*>$/
-const UNORDERED_LIST_RE = /^[-*+][ \t]+/
-const ORDERED_LIST_RE = /^(\d+)[.)][ \t]+\S/
-
-/**
- * Collapse Markdown soft line breaks within the same prose run into single
- * spaces so wrapped pairs (`Use Node.js\n24.`, `> Use Node.js\n> 24.`) match
- * unwrapped prose without merging separate headings, list items, table rows,
- * thematic breaks, or JSX block tags.
- */
-function normalizeSoftLineBreaks(text: string): string {
-  const lines = text.split('\n')
-  const out: string[] = []
-  let canContinue = false
-  let prevQuoteDepth = 0
-  let prevHasPipe = false
-  let inListItem = false
-  let listIndent = 0
-
-  for (const raw of lines) {
-    const qm = BLOCKQUOTE_PREFIX_RE.exec(raw)
-    const quoteDepth = qm ? (qm[1].match(/>/g)?.length ?? 0) : 0
-    const body = qm ? qm[2] : raw
-    const indent = body.length - body.trimStart().length
-    const trimmed = body.trim()
-
-    const isBlank = trimmed.length === 0
-    const isHeading = ATX_HEADING_RE.test(trimmed)
-    const isBreak = THEMATIC_BREAK_RE.test(trimmed)
-    const isPureTag = PURE_TAG_LINE_RE.test(trimmed)
-    const isLeadingPipe = trimmed.startsWith('|')
-    const hasPipe = trimmed.includes('|')
-    const isUnorderedList = UNORDERED_LIST_RE.test(trimmed)
-    const orderedMatch = ORDERED_LIST_RE.exec(trimmed)
-    const isOrderedInterrupt =
-      orderedMatch !== null && (orderedMatch[1] === '1' || (inListItem && indent <= listIndent))
-
-    const startsNewBlock =
-      isBlank ||
-      isHeading ||
-      isBreak ||
-      isPureTag ||
-      isLeadingPipe ||
-      (prevHasPipe && hasPipe) ||
-      isUnorderedList ||
-      isOrderedInterrupt
-
-    if (canContinue && !startsNewBlock && quoteDepth === prevQuoteDepth) {
-      out[out.length - 1] = `${out[out.length - 1].trimEnd()} ${trimmed}`
-      prevHasPipe ||= hasPipe
-      continue
-    }
-
-    out.push(raw)
-    prevQuoteDepth = quoteDepth
-    prevHasPipe = hasPipe
-    canContinue = !isBlank && !isHeading && !isBreak && !isPureTag && !isLeadingPipe
-    if (isUnorderedList || orderedMatch !== null) {
-      inListItem = true
-      listIndent = indent
-    } else {
-      inListItem = false
-      listIndent = 0
-    }
-  }
-
-  return out.join('\n')
-}
-
-function stripNonProseForVersions(text: string): string {
-  const withoutNonProse = stripFencedBlocks(text.replaceAll('\r\n', '\n'))
-    // Inline code is already validated byte-for-byte by `collectInlineCode`,
-    // except a bare code-formatted product name (`Use \`Node.js\` 24.`) whose
-    // prose version sits outside the backticks and still needs family context.
-    .replaceAll(/`([^`\n]+)`/g, (_, inner: string) =>
-      INLINE_CODE_FAMILY_RE.test(inner.trim()) ? inner.trim() : ' ',
-    )
-    // Pinned Fumadocs heading anchors (`[#gpt-56-...]`, `[#gemini-4-output-limits]`)
-    // are slugs added to translated headings, not prose product names.
+function cleanProseForVersions(text: string): string {
+  return stripFencedBlocks(text.replaceAll('\r\n', '\n'))
+    .replaceAll(/`[^`\n]+`/g, ' ')
     .replaceAll(/\[#[^\]]+\]/g, ' ')
+    .replaceAll(/\]\([^)\n]*\)/g, ']')
+    .replaceAll(/^\s*\[[^\]]+\]:\s*\S+/gm, ' ')
+    .replaceAll(/\bhttps?:\/\/[^\s<>()[\]"'`]+/gi, ' ')
     .replaceAll(/\b(?:src|href)\s*=\s*(["'])[\s\S]*?\1/gi, ' ')
-    .replaceAll(/^\s*\[[^\]]+\]:\s*\S+/gm, '')
-  return (
-    normalizeSoftLineBreaks(withoutNonProse)
-      // Flatten Markdown links/images (`[Node.js](https://nodejs.org) 22.21+` ->
-      // `Node.js 22.21+`) so destinations are dropped (already checked by
-      // `collectUrls`) without leaving delimiters between a product name and version.
-      .replaceAll(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
-      .replaceAll(/\bhttps?:\/\/[^\s<>()[\]"'`]+/gi, ' ')
-      // Flatten emphasis delimiters (`**Node.js** 24` -> `Node.js 24`) while
-      // leaving interior underscores inside identifiers untouched.
-      .replaceAll(/\*+/g, '')
-      .replaceAll(
-        /(?<=^|[\s([{"'«「『（【])_+|_+(?=$|[\s.,;:!?)\]}"'»」』）】、。，；：！？])/g,
-        '',
-      )
-      // Normalize non-breaking/thin/ideographic spaces, Unicode hyphens, and fullwidth digits.
-      .replaceAll(/[\u00a0\u202f\u2007\u2009\u3000]/g, ' ')
-      .replaceAll(/[\u2010\u2011\u2012\u2013\u2212\uff0d]/g, '-')
-      .replaceAll(/[\uff10-\uff19]/g, (ch) => String(ch.charCodeAt(0) - 0xff10))
-      .replaceAll(/(?<=\d)\uff0e(?=\d)/g, '.')
-  )
+    .replaceAll(/[*[\]]/g, '')
+    .replaceAll(/[\u00a0\u202f\u2007\u2009\u3000\n]/g, ' ')
+    .replaceAll(/[\u2010\u2011\u2012\u2013\u2212\uff0d]/g, '-')
+    .replaceAll(/[\uff10-\uff19]/g, (ch) => String(ch.charCodeAt(0) - 0xff10))
+    .replaceAll(/(?<=\d)\uff0e(?=\d)/g, '.')
 }
 
-function normalizeVersionToken(raw: string): string {
-  const lower = raw.toLowerCase()
-  return lower.startsWith('v') ? lower.slice(1) : lower
-}
-
-// Additional nouns that mark a quantity in coordinated continuations
-// (`Use GPT-5 and 2.5 tokens.`) without discarding attributive model phrases
-// (`GPT-5 tokens are cheaper.`, `Sonnet 5 tokens`).
-const LIST_ONLY_QUANTITY_UNIT_RE =
-  /^(?:[ \t-]+)(?:tokens?|chars?|characters?)(?![\p{Script=Latin}\d])/iu
-
-// European thousands-grouped integers (`2.000`, `128.000`, `1.048.576`).
-const THOUSANDS_GROUPED_RE = /^\d{1,3}(?:\.\d{3})+$/
-
-function isQuantityNumber(rawVer: string, after: string, inContinuation = false): boolean {
-  if (!/^\d+(?:\.\d+)?$/.test(rawVer)) return false
-  return (
-    QUANTITY_UNIT_RE.test(after) ||
-    QUANTITY_UNIT_CASE_RE.test(after) ||
-    (inContinuation && LIST_ONLY_QUANTITY_UNIT_RE.test(after))
-  )
-}
-
-function extractPreProductVersions(rawList: string): string[] {
-  const out: string[] = []
-  const re = new RegExp(PRE_VERSION_ITEM_RE.source, PRE_VERSION_ITEM_RE.flags)
-  let vm: RegExpExecArray | null
-  while ((vm = re.exec(rawList)) !== null) {
-    out.push(normalizeVersionToken(vm[0]))
+function namedVersions(cleaned: string): Set<string> {
+  const out = new Set<string>()
+  for (const re of [NAMED_VERSION_RE, RELEASE_TAG_RE]) {
+    for (const m of cleaned.matchAll(re)) out.add(m[1])
   }
   return out
 }
 
-function extractFamilyKeys(text: string): string[] {
-  const out: string[] = []
-  const re = new RegExp(ALL_FAMILIES_RE.source, ALL_FAMILIES_RE.flags)
-  let fm: RegExpExecArray | null
-  while ((fm = re.exec(text)) !== null) {
-    const fam = NAME_TO_FAMILY.get(fm[1].toLowerCase())
-    if (fam) out.push(fam)
-  }
-  return out
-}
-
-function isClauseBreakChar(text: string, idx: number): boolean {
-  const ch = text[idx]
-  if (
-    ch === ';' ||
-    ch === '!' ||
-    ch === '?' ||
-    ch === '\n' ||
-    ch === '。' ||
-    ch === '；' ||
-    ch === '！' ||
-    ch === '？'
-  ) {
-    return true
-  }
-  // A period ends a sentence only when followed by whitespace or end-of-string
-  // (leaving `Node.js` and decimal numbers intact).
-  return ch === '.' && (idx + 1 >= text.length || /\s/.test(text[idx + 1]))
-}
-
-function collectStandaloneFamilyMentions(
-  remainder: string,
-  consumed: Array<[number, number]>,
-  vSpans: Array<{ ver: string; start: number; end: number }>,
-): Map<string, Map<string, number>> {
-  const mentions = new Map<string, Map<string, number>>()
-  for (const { ver, start, end } of vSpans) {
-    let leftBound = 0
-    for (let i = start - 1; i >= 0; i--) {
-      if (isClauseBreakChar(remainder, i)) {
-        leftBound = i + 1
-        break
-      }
-    }
-    for (const [, ce] of consumed) {
-      if (ce <= start && ce > leftBound) leftBound = ce
-    }
-
-    let rightBound = remainder.length
-    for (let i = end; i < remainder.length; i++) {
-      if (isClauseBreakChar(remainder, i)) {
-        rightBound = i
-        break
-      }
-    }
-    for (const [cs] of consumed) {
-      if (cs >= end && cs < rightBound) rightBound = cs
-    }
-
-    const associated = new Set<string>(extractFamilyKeys(remainder.slice(leftBound, start)))
-    const rightSlice = remainder.slice(end, rightBound)
-    const re = new RegExp(ALL_FAMILIES_RE.source, ALL_FAMILIES_RE.flags)
-    let fm: RegExpExecArray | null
-    while ((fm = re.exec(rightSlice)) !== null) {
-      if (RIGHT_VERSION_LINK_RE.test(rightSlice.slice(0, fm.index))) {
-        const fam = NAME_TO_FAMILY.get(fm[1].toLowerCase())
-        if (fam) associated.add(fam)
-      }
-    }
-
-    if (associated.size > 0) {
-      let byFam = mentions.get(ver)
-      if (!byFam) {
-        byFam = new Map()
-        mentions.set(ver, byFam)
-      }
-      for (const fam of associated) byFam.set(fam, (byFam.get(fam) ?? 0) + 1)
-    }
-  }
-  return mentions
-}
-
-function matchSubfamiliesAfter(
-  families: string[],
-  rest: string,
-): { families: string[]; length: number } | null {
-  if (families.length !== 1) return null
-  const subRe = SUBFAMILY_AFTER_RE.get(families[0])
-  if (!subRe) return null
-  const sub = subRe.exec(rest)
-  if (!sub) return null
-  const sub1 = NAME_TO_FAMILY.get(sub[1].toLowerCase())
-  if (!sub1) return null
-  const sub2 = sub[2] ? NAME_TO_FAMILY.get(sub[2].toLowerCase()) : undefined
-  return { families: sub2 && sub2 !== sub1 ? [sub1, sub2] : [sub1], length: sub[0].length }
-}
-
-function extractProductVersionsFromCleaned(cleaned: string): {
-  tokens: string[]
-  remainder: string
-  vMentions: Map<string, Map<string, number>>
-  coordinatedPeers: Map<string, Map<string, number>>
-} {
-  const tokens: string[] = []
-  const consumed: Array<[number, number]> = []
-  const vSpans: Array<{ ver: string; start: number; end: number }> = []
-  const coordinatedPeers = new Map<string, Map<string, number>>()
-  const re = new RegExp(PRODUCT_OR_RELEASE_RE.source, PRODUCT_OR_RELEASE_RE.flags)
-  let m: RegExpExecArray | null
-  while ((m = re.exec(cleaned)) !== null) {
-    const start = m.index
-    if (m[1]) {
-      const fam1 = NAME_TO_FAMILY.get(m[1].toLowerCase())
-      if (!fam1) continue
-      const fam2 = m[2] ? NAME_TO_FAMILY.get(m[2].toLowerCase()) : undefined
-      let families = fam2 && fam2 !== fam1 ? [fam1, fam2] : [fam1]
-      const sep = m[3]
-      let rawVer = m[4]
-      let cursor = re.lastIndex
-
-      // Absorb a hyphenated minor version on bare hyphenated IDs like `sonnet-4-6`.
-      if (sep === '-' && /^\d+$/.test(rawVer)) {
-        const minor = HYPHEN_MINOR_RE.exec(cleaned.slice(cursor))
-        if (minor) {
-          rawVer = `${rawVer}.${minor[1]}`
-          cursor += minor[0].length
-          re.lastIndex = cursor
-        }
-      }
-
-      const ver = normalizeVersionToken(rawVer)
-      // Tightly hyphenated or concatenated model names (`GPT-5`, `GPT5`) are
-      // explicit versions, not product-adjacent measurements (`MongoDB 16 MB`).
-      const tightModelSep = sep.trim() === '-' || sep === ''
-      if (
-        !tightModelSep &&
-        (THOUSANDS_GROUPED_RE.test(rawVer) || isQuantityNumber(rawVer, cleaned.slice(cursor)))
-      ) {
-        continue
-      }
-
-      // Rebind legacy parent+version+subfamily spellings (`Claude 3.5 Haiku`,
-      // `claude-3-5-sonnet`) to the named subfamily so they normalize identically
-      // to `Claude Haiku 3.5` and catch cross-subfamily swaps.
-      const subBefore = matchSubfamiliesAfter(families, cleaned.slice(cursor))
-      if (subBefore) {
-        families = subBefore.families
-        cursor += subBefore.length
-        re.lastIndex = cursor
-      }
-
-      const versions = [ver]
-
-      // Expand coordinated version lists (`Opus 4.6 and 4.7`, `Gemini 3.6/3.7/3.8`,
-      // `Fable/Mythos 5 or 5.1`, `Node.js 20, 22, and 24`) under the same family.
-      let inList = false
-      while (cursor < cleaned.length) {
-        const cont = LIST_CONTINUATION_RE.exec(cleaned.slice(cursor))
-        if (!cont) break
-        const nextEnd = cursor + cont[0].length
-        // A bare comma-only integer (`MongoDB 8.0, 2 replicas`) is only part of a
-        // version list when we are already in a list or another list item follows
-        // (e.g. `Node.js 20, 22, and 24` or `Node.js 20, 22, 24`).
-        if (cont[5] && !inList && !LIST_CONTINUATION_RE.test(cleaned.slice(nextEnd))) break
-        const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4] ?? cont[5]
-        const nextVer = normalizeVersionToken(nextRaw)
-        const after = cleaned.slice(nextEnd)
-        // Ignore bare 3+-digit integers (such as years), European thousands-grouped
-        // numbers (`2.000`, `128.000`), or quantity-unit numbers (`2.5 hours`).
-        if (
-          /^\d{3,}$/.test(nextVer) ||
-          THOUSANDS_GROUPED_RE.test(nextRaw) ||
-          isQuantityNumber(nextRaw, after, true)
-        ) {
-          break
-        }
-        // A bare integer after a conjunction (`Use GPT-5 and 2 other models.`) is
-        // often a coordinated count rather than a second version unless we are
-        // already in a numeric list or the trailing context confirms a version.
-        const isBareIntConjunction =
-          !inList && (cont[2] !== undefined || cont[3] !== undefined) && /^\d+$/.test(nextVer)
-        if (
-          isBareIntConjunction &&
-          !BARE_INT_LIST_AFTER_RE.test(after) &&
-          !LIST_CONTINUATION_RE.test(after)
-        ) {
-          break
-        }
-        versions.push(nextVer)
-        inList = true
-        cursor = nextEnd
-        re.lastIndex = cursor
-      }
-
-      // Also handle coordinated legacy lists (`Claude 3.5 and 3.7 Sonnet`).
-      if (!subBefore) {
-        const subAfter = matchSubfamiliesAfter(families, cleaned.slice(cursor))
-        if (subAfter) {
-          families = subAfter.families
-          cursor += subAfter.length
-          re.lastIndex = cursor
-        }
-      }
-
-      // Record conjunction-joined preceding families when an explicit version
-      // connector binds them (`Use Sonnet and Opus version 4.6.`) so shared-version
-      // phrasing reconciles with `Use Sonnet 4.6 and Opus 4.6.` without inventing
-      // a version on unrelated products (`Use Node.js and Python version 3.12.`).
-      if (VERSION_CONNECTOR_RE.test(sep)) {
-        const lead = LEADING_COORDINATED_FAMILIES_RE.exec(cleaned.slice(0, start))
-        if (lead) {
-          const famSet = new Set(families)
-          const rawPeers = extractFamilyKeys(lead[1])
-          const childParents = new Set<string>()
-          for (const f of [...families, ...rawPeers]) {
-            const p = FAMILY_PARENT.get(f)
-            if (p) childParents.add(p)
-          }
-          for (const peer of new Set(rawPeers)) {
-            if (famSet.has(peer) || childParents.has(peer)) continue
-            for (const v of versions) addFamilyCount(coordinatedPeers, peer, v, 1)
-          }
-        }
-      }
-
-      for (const v of versions) {
-        for (const fam of families) tokens.push(`${fam}:${v}`)
-      }
-      consumed.push([start, cursor])
-      continue
-    }
-
-    const preVerList = m[5] ?? m[7]
-    const preFamName = m[6] ?? m[8]
-    if (preVerList && preFamName) {
-      const fam = NAME_TO_FAMILY.get(preFamName.toLowerCase())
-      if (fam) {
-        let families = [fam]
-        let cursor = re.lastIndex
-        const subAfter = matchSubfamiliesAfter(families, cleaned.slice(cursor))
-        if (subAfter) {
-          families = subAfter.families
-          cursor += subAfter.length
-          re.lastIndex = cursor
-        }
-        for (const ver of extractPreProductVersions(preVerList)) {
-          for (const f of families) tokens.push(`${f}:${ver}`)
-        }
-        consumed.push([start, cursor])
-      }
-      continue
-    }
-
-    const releaseVer = m[9] ?? m[10] ?? m[11]
-    if (releaseVer) {
-      let cursor = re.lastIndex
-      const firstVer = normalizeVersionToken(releaseVer)
-      tokens.push(`v:${firstVer}`)
-      const spanVersions = [firstVer]
-      // Expand coordinated dotted releases after explicit standalone version
-      // phrases (`versions 4.6 and 4.7`) without swallowing decimal quantities.
-      if (m[11]) {
-        while (cursor < cleaned.length) {
-          const cont = STANDALONE_DOTTED_CONTINUATION_RE.exec(cleaned.slice(cursor))
-          if (!cont) break
-          const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4]
-          const nextEnd = cursor + cont[0].length
-          if (isQuantityNumber(nextRaw, cleaned.slice(nextEnd))) break
-          const nextVer = normalizeVersionToken(nextRaw)
-          tokens.push(`v:${nextVer}`)
-          spanVersions.push(nextVer)
-          cursor = nextEnd
-          re.lastIndex = cursor
-        }
-      }
-      for (const v of spanVersions) vSpans.push({ ver: v, start, end: cursor })
-      consumed.push([start, cursor])
-    }
-  }
-
-  let remainder = cleaned
-  if (consumed.length > 0) {
-    let out = ''
-    let pos = 0
-    for (const [s, e] of consumed) {
-      if (s > pos) out += cleaned.slice(pos, s)
-      const gapStart = Math.max(pos, s)
-      if (e > gapStart) out += ' '.repeat(e - gapStart)
-      pos = Math.max(pos, e)
-    }
-    if (pos < cleaned.length) out += cleaned.slice(pos)
-    remainder = out
-  }
-  const vMentions = collectStandaloneFamilyMentions(remainder, consumed, vSpans)
-  return { tokens: tokens.sort(), remainder, vMentions, coordinatedPeers }
-}
-
 /**
- * Collect versioned product, model, and release tokens from prose as a sorted
- * list of normalized `family:version` keys (e.g. `sonnet:5`, `gpt:5.6`,
- * `v:0.9.0`). Code blocks, inline code, URLs, and heading anchors are stripped
- * first.
- */
-export function collectProductVersions(text: string): string[] {
-  return extractProductVersionsFromCleaned(stripNonProseForVersions(text)).tokens
-}
-
-function groupByFamily(tokens: string[]): Map<string, Map<string, number>> {
-  const byFamily = new Map<string, Map<string, number>>()
-  for (const token of tokens) {
-    const idx = token.indexOf(':')
-    const family = token.slice(0, idx)
-    const version = token.slice(idx + 1)
-    let versions = byFamily.get(family)
-    if (!versions) {
-      versions = new Map()
-      byFamily.set(family, versions)
-    }
-    versions.set(version, (versions.get(version) ?? 0) + 1)
-  }
-  return byFamily
-}
-
-function formatFamilyVersions(versions: Map<string, number> | undefined): string {
-  if (!versions || versions.size === 0) return ''
-  const out: string[] = []
-  for (const [ver, count] of [...versions.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    for (let i = 0; i < count; i++) out.push(ver)
-  }
-  return out.join(', ')
-}
-
-function addFamilyCount(
-  byFamily: Map<string, Map<string, number>>,
-  family: string,
-  version: string,
-  delta: number,
-): void {
-  let versions = byFamily.get(family)
-  if (!versions) {
-    if (delta <= 0) return
-    versions = new Map()
-    byFamily.set(family, versions)
-  }
-  const next = (versions.get(version) ?? 0) + delta
-  if (next <= 0) {
-    versions.delete(version)
-    if (versions.size === 0) byFamily.delete(family)
-  } else {
-    versions.set(version, next)
-  }
-}
-
-function countUnconsumedDottedNumber(remainder: string, version: string): number {
-  if (!/^\d+\.\d+$/.test(version)) return 0
-  const ver = escapeRegExp(version)
-  const re = new RegExp(`(?<![\\d.A-Za-z_])${ver}${VERSION_END}`, 'gi')
-  let count = 0
-  while (re.exec(remainder) !== null) count++
-  return count
-}
-
-/**
- * Reconcile identical versions that moved between the standalone `v` family and
- * one or more named product families due to phrasing/word-order changes (e.g.
- * "DocumentDB versions before 8.0.2" emitting `v:8.0.2` vs "DocumentDB 8.0.2
- * 之前的版本" emitting `documentdb:8.0.2`, or "Compatible Sonnet and Opus IDs
- * at version 4.6" vs "Kompatibel mit Sonnet 4.6 und Opus 4.6"), as well as
- * standalone 2-part dotted version phrases whose "version" word sits after the
- * number or is omitted on one side (e.g. "version 5.0 and above" vs "5.0 及以上
- * 版本", or "(4.4 or later)" vs "(versión 4.4 o posterior)"). Only families
- * mentioned unversioned in the side's remainder (or already carrying that same
- * version) and unconsumed bare numbers outside product matches qualify, so an
- * already-versioned product cannot absorb another product's standalone version.
- * Runs before per-family replacement checks so independent phrasing moves in one
- * block do not look like one `v` version being replaced by another.
- */
-function reconcileStandaloneVersionMoves(
-  srcByFam: Map<string, Map<string, number>>,
-  outByFam: Map<string, Map<string, number>>,
-  srcRemainder: string,
-  outRemainder: string,
-  srcVMentions: Map<string, Map<string, number>>,
-  outVMentions: Map<string, Map<string, number>>,
-  srcPeers: Map<string, Map<string, number>>,
-  outPeers: Map<string, Map<string, number>>,
-): void {
-  const productFamilies = [...new Set([...srcByFam.keys(), ...outByFam.keys()])]
-    .filter((f) => f !== 'v')
-    .sort()
-
-  // Reconcile conjunction-joined families sharing an explicit version connector
-  // (e.g. `Use Sonnet 4.6 and Opus 4.6.` <-> `Use Sonnet and Opus version 4.6.`).
-  for (const [fam, peerVers] of outPeers) {
-    for (const [ver, peerCount] of peerVers) {
-      const sFam = srcByFam.get(fam)?.get(ver) ?? 0
-      const oFam = outByFam.get(fam)?.get(ver) ?? 0
-      if (sFam > oFam) {
-        addFamilyCount(outByFam, fam, ver, Math.min(sFam - oFam, peerCount))
-      }
-    }
-  }
-  for (const [fam, peerVers] of srcPeers) {
-    for (const [ver, peerCount] of peerVers) {
-      const sFam = srcByFam.get(fam)?.get(ver) ?? 0
-      const oFam = outByFam.get(fam)?.get(ver) ?? 0
-      if (oFam > sFam) {
-        addFamilyCount(srcByFam, fam, ver, Math.min(oFam - sFam, peerCount))
-      }
-    }
-  }
-
-  const vVersions = new Set([
-    ...(srcByFam.get('v')?.keys() ?? []),
-    ...(outByFam.get('v')?.keys() ?? []),
-  ])
-
-  for (const ver of vVersions) {
-    const sV = srcByFam.get('v')?.get(ver) ?? 0
-    const oV = outByFam.get('v')?.get(ver) ?? 0
-
-    // Standalone `v:ver` in source moved onto one or more product families in
-    // output (bound to families associated in the same clause around that `v:ver`
-    // occurrence, or already carrying `ver`, so an unrelated mention in another
-    // clause cannot mask a swap).
-    if (sV > oV) {
-      const surplus = sV - oV
-      let totalMoved = 0
-      for (const fam of productFamilies) {
-        const sFam = srcByFam.get(fam)?.get(ver) ?? 0
-        const oFam = outByFam.get(fam)?.get(ver) ?? 0
-        const associated = srcVMentions.get(ver)?.get(fam) ?? 0
-        const capacity = sFam > 0 ? surplus : associated
-        if (oFam > sFam && capacity > 0) {
-          const moved = Math.min(surplus, capacity, oFam - sFam)
-          addFamilyCount(srcByFam, fam, ver, moved)
-          totalMoved += moved
-        }
-      }
-      if (totalMoved > 0) addFamilyCount(srcByFam, 'v', ver, -Math.min(surplus, totalMoved))
-    }
-    // Product `fam:ver` in source moved onto standalone `v:ver` in output.
-    else if (oV > sV) {
-      const surplus = oV - sV
-      let totalMoved = 0
-      for (const fam of productFamilies) {
-        const sFam = srcByFam.get(fam)?.get(ver) ?? 0
-        const oFam = outByFam.get(fam)?.get(ver) ?? 0
-        const associated = outVMentions.get(ver)?.get(fam) ?? 0
-        const capacity = oFam > 0 ? surplus : associated
-        if (sFam > oFam && capacity > 0) {
-          const moved = Math.min(surplus, capacity, sFam - oFam)
-          addFamilyCount(outByFam, fam, ver, moved)
-          totalMoved += moved
-        }
-      }
-      if (totalMoved > 0) addFamilyCount(outByFam, 'v', ver, -Math.min(surplus, totalMoved))
-    }
-  }
-
-  // Reconcile standalone 2-part dotted version phrases ("version 5.0",
-  // "versión 4.4") against unconsumed bare dotted numbers on the other side
-  // ("5.0 及以上版本", "(4.4 or later)").
-  const remainingV = new Set([
-    ...(srcByFam.get('v')?.keys() ?? []),
-    ...(outByFam.get('v')?.keys() ?? []),
-  ])
-  for (const ver of remainingV) {
-    const sV = srcByFam.get('v')?.get(ver) ?? 0
-    const oV = outByFam.get('v')?.get(ver) ?? 0
-    if (sV > oV) {
-      const bare = countUnconsumedDottedNumber(outRemainder, ver)
-      if (bare > 0) addFamilyCount(outByFam, 'v', ver, Math.min(sV - oV, bare))
-    } else if (oV > sV) {
-      const bare = countUnconsumedDottedNumber(srcRemainder, ver)
-      if (bare > 0) addFamilyCount(srcByFam, 'v', ver, Math.min(oV - sV, bare))
-    }
-  }
-}
-
-/**
- * Verify that versioned product, model, and release names survive translation.
- * Compares normalized `(family, version)` multisets per family after reconciling
- * same-version moves between standalone `v` tags and named product families:
- * - Rejects any version change (one version's count drops while another version
- *   of the same family rises, including duplicating an existing version).
- * - Rejects any brand-new version added that did not appear in the source.
- * - Rejects any version that disappeared completely from the output.
- * - Allows a language to legitimately repeat an already-present version (instead
- *   of a pronoun) or drop a repeated copy into a pronoun when at least one copy
- *   remains and no other version of that family changes.
+ * Verify that product, model, and `vX.Y(.Z)` version numbers survive
+ * translation: every version named in the source must appear as a number in
+ * the translation, and every version named in the translation must appear as a
+ * number in the source. Looking for the number anywhere handles word order,
+ * particles, expanded lists, and repeated names without per-language rules.
+ * Known limit: two versions swapped within the same block are not noticed.
  */
 export function checkProductVersions(
   source: string,
   output: string,
 ): { ok: boolean; error?: string } {
-  const cleanedSrc = stripNonProseForVersions(source)
-  const cleanedOut = stripNonProseForVersions(output)
-  const {
-    tokens: srcTokens,
-    remainder: srcRemainder,
-    vMentions: srcVMentions,
-    coordinatedPeers: srcPeers,
-  } = extractProductVersionsFromCleaned(cleanedSrc)
-  const {
-    tokens: outTokens,
-    remainder: outRemainder,
-    vMentions: outVMentions,
-    coordinatedPeers: outPeers,
-  } = extractProductVersionsFromCleaned(cleanedOut)
-  if (sameMultiset(srcTokens, outTokens)) return { ok: true }
+  const cleanedSrc = cleanProseForVersions(source)
+  const cleanedOut = cleanProseForVersions(output)
+  const srcNamed = namedVersions(cleanedSrc)
+  const outNamed = namedVersions(cleanedOut)
+  if (srcNamed.size === 0 && outNamed.size === 0) return { ok: true }
 
-  const srcByFam = groupByFamily(srcTokens)
-  const outByFam = groupByFamily(outTokens)
-  reconcileStandaloneVersionMoves(
-    srcByFam,
-    outByFam,
-    srcRemainder,
-    outRemainder,
-    srcVMentions,
-    outVMentions,
-    srcPeers,
-    outPeers,
-  )
+  const srcNums = new Set(cleanedSrc.match(ANY_NUMBER_RE) ?? [])
+  const outNums = new Set(cleanedOut.match(ANY_NUMBER_RE) ?? [])
+  const missing = [...srcNamed].filter((v) => !outNums.has(v)).sort()
+  const added = [...outNamed].filter((v) => !srcNums.has(v)).sort()
+  if (missing.length === 0 && added.length === 0) return { ok: true }
 
-  const families = [...new Set([...srcByFam.keys(), ...outByFam.keys()])].sort()
-
-  for (const family of families) {
-    const srcFam = srcByFam.get(family) ?? new Map<string, number>()
-    const outFam = outByFam.get(family) ?? new Map<string, number>()
-    const versions = new Set([...srcFam.keys(), ...outFam.keys()])
-
-    let hasDecreased = false
-    let hasIncreased = false
-    let hasAddedNew = false
-    let hasMissingAll = false
-
-    for (const ver of versions) {
-      const s = srcFam.get(ver) ?? 0
-      const o = outFam.get(ver) ?? 0
-      if (o < s) {
-        hasDecreased = true
-        if (o === 0) hasMissingAll = true
-      } else if (o > s) {
-        hasIncreased = true
-        if (s === 0) hasAddedNew = true
-      }
-    }
-
-    if (hasDecreased && hasIncreased) {
-      return {
-        ok: false,
-        error: `product version changed (${family}): [${formatFamilyVersions(srcFam)}] -> [${formatFamilyVersions(outFam)}]`,
-      }
-    }
-    if (hasAddedNew) {
-      return {
-        ok: false,
-        error: `product version added (${family}): [${formatFamilyVersions(srcFam)}] -> [${formatFamilyVersions(outFam)}]`,
-      }
-    }
-    if (hasMissingAll) {
-      return {
-        ok: false,
-        error: `product version missing (${family}): [${formatFamilyVersions(srcFam)}] -> [${formatFamilyVersions(outFam)}]`,
-      }
-    }
-  }
-
-  return { ok: true }
+  const parts: string[] = []
+  if (missing.length > 0) parts.push(`missing [${missing.join(', ')}]`)
+  if (added.length > 0) parts.push(`added [${added.join(', ')}]`)
+  return { ok: false, error: `product version changed: ${parts.join(', ')}` }
 }
 
 /**
@@ -1488,8 +646,8 @@ export function validateTranslation(
   if (!structural.ok) return structural
 
   // Check frontmatter values and body segments against their own English source
-  // counterparts so a legitimate translation instruction or repeated version in
-  // one paragraph cannot exempt a reply or mask a version change in another.
+  // counterparts so a legitimate translation instruction in one paragraph cannot
+  // exempt a model reply in an unrelated paragraph of the same page.
   for (const key of TRANSLATED_FRONTMATTER_KEYS) {
     const srcVal = src.data[key]
     const outVal = out.data[key]
@@ -1501,46 +659,16 @@ export function validateTranslation(
     }
   }
 
-  const srcSegs = segmentMarkdown(src.content)
-  const outSegs = segmentMarkdown(out.content)
-  if (srcSegs.length === outSegs.length && srcSegs.every((s, i) => s.kind === outSegs[i].kind)) {
-    for (let i = 0; i < srcSegs.length; i++) {
-      const srcSeg = srcSegs[i]
-      const outSeg = outSegs[i]
-      const srcText =
-        srcSeg.kind === 'translatable' && srcSeg.quoted
-          ? readQuotedValue(srcSeg.text, srcSeg.quoted)
-          : srcSeg.text
-      const outText =
-        outSeg.kind === 'translatable' && outSeg.quoted
-          ? readQuotedValue(outSeg.text, outSeg.quoted)
-          : outSeg.text
-      if (srcSeg.kind === 'translatable') {
-        const segCheck = checkReplyGuards(srcSeg.text, outSeg.text, false)
-        if (!segCheck.ok) return segCheck
-      }
-      const verCheck = checkProductVersions(srcText, outText)
-      if (!verCheck.ok) return verCheck
-    }
-    return { ok: true }
-  }
-
-  const srcTrans = srcSegs.filter((s) => s.kind === 'translatable')
-  const outTrans = outSegs.filter((s) => s.kind === 'translatable')
+  const srcTrans = segmentMarkdown(src.content).filter((s) => s.kind === 'translatable')
+  const outTrans = segmentMarkdown(out.content).filter((s) => s.kind === 'translatable')
   if (srcTrans.length === outTrans.length) {
     for (let i = 0; i < srcTrans.length; i++) {
       const segCheck = checkReplyGuards(srcTrans[i].text, outTrans[i].text, false)
       if (!segCheck.ok) return segCheck
-      const srcText = srcTrans[i].quoted
-        ? readQuotedValue(srcTrans[i].text, srcTrans[i].quoted!)
-        : srcTrans[i].text
-      const outText = outTrans[i].quoted
-        ? readQuotedValue(outTrans[i].text, outTrans[i].quoted!)
-        : outTrans[i].text
-      const verCheck = checkProductVersions(srcText, outText)
+      const verCheck = checkProductVersions(srcTrans[i].text, outTrans[i].text)
       if (!verCheck.ok) return verCheck
     }
-    return { ok: true }
+    return checkProductVersions(srcCorpus, outCorpus)
   }
 
   const reply = checkReplyGuards(srcCorpus, outCorpus, false)

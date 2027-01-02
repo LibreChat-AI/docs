@@ -55,18 +55,15 @@ describe('i18n config', () => {
     }
   })
 
-  it('keeps PROMPT_VERSION at 2, bumps VALIDATOR_VERSION to 4, and lists unique product spellings', () => {
+  it('keeps PROMPT_VERSION at 2, bumps VALIDATOR_VERSION to 4, and lists unique product names', () => {
     expect(PROMPT_VERSION).toBe('2')
     expect(VALIDATOR_VERSION).toBe('4')
     const seen = new Set<string>()
-    for (const { family, names } of VERSIONED_PRODUCT_FAMILIES) {
-      expect(family.length).toBeGreaterThan(0)
-      expect(names.length).toBeGreaterThan(0)
-      for (const name of names) {
-        const key = name.toLowerCase()
-        expect(seen.has(key)).toBe(false)
-        seen.add(key)
-      }
+    for (const name of VERSIONED_PRODUCT_FAMILIES) {
+      expect(name.length).toBeGreaterThan(0)
+      const key = name.toLowerCase()
+      expect(seen.has(key)).toBe(false)
+      seen.add(key)
     }
     expect(seen.has('sonnet')).toBe(true)
     expect(seen.has('gpt')).toBe(true)
