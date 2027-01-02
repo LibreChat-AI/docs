@@ -727,6 +727,18 @@ describe('product and version number preservation', () => {
       ],
       ['Use Node.js 24.', '使用 20 版本的 Node.js。', 'block', /product version changed \(node\)/i],
       [
+        'Use Node.js 20 and 22.',
+        '使用 20 和 18 版本的 Node.js。',
+        'block',
+        /product version changed \(node\)/i,
+      ],
+      [
+        'Use Node.js 20 and 22.',
+        'Verwende die Versionen 20 und 18 von Node.js.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
+      [
         'Use Node.js 24.',
         'Utilisez la version 20 de Node.js.',
         'block',
@@ -972,6 +984,10 @@ describe('product and version number preservation', () => {
       ],
       // Pre-product version phrasing (CJK, Turkish, and European word orders)
       ['Use Node.js 24.', '使用 24 版本的 Node.js。', 'block'],
+      ['Use Node.js 20 and 22.', '使用 20 和 22 版本的 Node.js。', 'block'],
+      ['Supports Node.js 20, 22, and 24.', '支持 20、22 和 24 版本的 Node.js。', 'block'],
+      ['Use Node.js 20 and 22.', 'Verwende die Versionen 20 und 22 von Node.js.', 'block'],
+      ['Use Node.js 20 and 22.', 'Utilisez les versions 20 et 22 de Node.js.', 'block'],
       ['Use Node.js 24.', 'Verwende Version 24 von Node.js.', 'block'],
       ['Use Node.js 24.', 'Utilisez la version 24 de Node.js.', 'block'],
       ['Use MongoDB 5.0.', '5.0 버전의 MongoDB를 사용합니다.', 'block'],
@@ -1000,6 +1016,17 @@ describe('product and version number preservation', () => {
       // Coordinated counts after a versioned product must not be treated as a second version
       ['Use GPT-5 and 2 other models.', 'Verwende GPT-5 und zwei weitere Modelle.', 'block'],
       ['Use GPT-5 and 10 other models.', 'Verwende GPT-5 und 10 weitere Modelle.', 'block'],
+      // Decimal measurements after a product version are quantities, not versions
+      [
+        'Use GPT-5 and 2.5 hours of compute.',
+        'Use GPT-5 and two and a half hours of compute.',
+        'block',
+      ],
+      [
+        'MongoDB 1.5 GB storage quota applies.',
+        'Es gilt ein Speicherlimit von 1,5 GB für MongoDB.',
+        'block',
+      ],
       [
         'Supports Node.js 20 and 22 for local builds.',
         'Unterstützt Node.js 20 und Node.js 22 für lokale Builds.',
@@ -1106,6 +1133,8 @@ describe('product and version number preservation', () => {
       'haiku:3.5',
       'sonnet:3.7',
     ])
+    expect(collectProductVersions('Use GPT-5 and 2.5 hours of compute.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('使用 20 和 22 版本的 Node.js。')).toEqual(['node:20', 'node:22'])
   })
 
   it('ignores heading anchors in whole-file validation while catching version changes in body, headings, and frontmatter', () => {

@@ -375,41 +375,61 @@ const BARE_SEMVER = `(?:0|[1-9]\\d?)\\.(?:0|[1-9]\\d?)\\.(?:0|[1-9]\\d?)${PREREL
 // Explicit localized "version" connector phrases that bind a product family to
 // its version (e.g. "Node.js version 24", "MongoDB ab Version 5.0", "Docker
 // Compose w wersji v2.15.0", "Node.js のバージョン 24") or introduce a standalone
-// dotted release ("version 4.6", "version 3.6.9").
+// dotted release ("version 4.6", "versions 4.6 and 4.7", "version 3.6.9").
 const VERSION_CONNECTOR =
-  '(?:(?:ab[ \\t]+)?version|w[ \\t]+wersji|versi[oó]n|vers[aã]o|versione|versie|phi[eê]n[ \\t]+b[aả]n|versi|s[uü]r[uü]m[uü]?|版本|バージョン|버전)'
+  '(?:(?:ab[ \\t]+)?version(?:en|es|i|s)?|w[ \\t]+wersj(?:i|ach)|versi[oó]n(?:es)?|vers(?:[aã]o|[oõ]es)|versies?|phi[eê]n[ \\t]+b[aả]n|versi|s[uü]r[uü]m(?:ler(?:i|ü)?|[uü])?|版本|バージョン|버전)'
 
 const PRODUCT_SEP = `(?:[ \\t]+(?:の[ \\t]*)?${VERSION_CONNECTOR}[ \\t]+|[ \\t]*(?:の)?(?:版本|バージョン|버전)[ \\t]*|[ \\t]*-[ \\t]*|[ \\t]+|)`
 
 const PRODUCT_VERSION = `[vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?`
 
+// Coordinated version list conjunctions shared by post-product and pre-product
+// version lists (e.g. "Opus 4.6 and 4.7", "使用 20 和 22 版本的 Node.js").
+const LIST_CONJUNCTION =
+  '(?:and|or|und|oder|sowie|et|ou|y|e|o|u|en|of|i|lub|oraz|albo|và|hoặc|hay|dan|atau|ve|veya|ya[ \\t]+da)'
+const CJK_LIST_CONJUNCTION =
+  '(?:以及|或者|或是|还是|還是|抑或|和|与|與|及|或|および|または|もしくは|あるいは|ならびに|や|と|그리고|또는|혹은|이나|및|와|과)'
+
 // Optional comparator words and particles when a language places the version
-// before the product name (e.g. "24 版本的 Node.js", "5.0 及以上版本的 MongoDB",
-// "24 버전의 Node.js", "Version 24 von Node.js", "version 24 de Node.js").
+// (or a coordinated version list) before the product name (e.g. "24 版本的
+// Node.js", "20 和 22 版本的 Node.js", "5.0 及以上版本的 MongoDB", "24 버전의
+// Node.js", "Versionen 20 und 22 von Node.js", "versions 20 et 22 de Node.js").
 const POST_VERSION_MOD =
   '(?:[ \\t]*(?:及以上|以上|以下|之前|以前|之后|以後|以降|이상|이하|이전|이후|ve[ \\t]+üzeri|öncesi|sonrası))?'
 const POST_VERSION_WORD =
-  '(?:版本(?:的)?|バージョン(?:の)?|버전(?:의)?|sürüm(?:ü(?:nün|ndeki)?|lü)?)'
+  '(?:版本(?:的)?|バージョン(?:の)?|버전(?:의)?|sürüm(?:ler(?:i(?:nin|ndeki)?|lü)?|ü(?:nün|ndeki)?|lü)?)'
 const PRE_PRODUCT_PREP =
   '(?:[ \\t]+(?:of|de|du|des|di|da|do|von|van|của|dari)[ \\t]+|[ \\t]*の[ \\t]*)'
+const PRE_PRODUCT_VERSION_ITEM = `(?:[vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE}|[rk]?\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)`
+const PRE_VERSION_SEP =
+  `(?:[ \\t]*[\\/／・][ \\t]*` +
+  `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+` +
+  `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*` +
+  `|[ \\t]*[,、，][ \\t]*)`
+const PRE_PRODUCT_VERSION_LIST = `${PRE_PRODUCT_VERSION_ITEM}(?:${PRE_VERSION_SEP}${PRE_PRODUCT_VERSION_ITEM}){0,6}`
 
 // Single-pass matcher so product-qualified versions (e.g. "Docker Compose v2.15.0",
-// "Node.js version 24", "MongoDB ab Version 5.0", "24 版本的 Node.js", "version 24
-// of Node.js") are consumed once under their product family instead of also emitting
-// a duplicate standalone release tag.
+// "Node.js version 24", "MongoDB ab Version 5.0", "20 和 22 版本的 Node.js",
+// "versions 20 and 22 of Node.js") are consumed once under their product family
+// instead of also emitting a duplicate standalone release tag.
 const PRODUCT_OR_RELEASE_RE = new RegExp(
   // Branch 1: `<family>(/<family>)? <sep> <version>`
   `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*[\\/／・][ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})${VERSION_END}` +
-    // Branch 2: pre-product `<version> <post-version-word> <family>` (CJK/Turkish)
-    `|(?<![\\d.A-Za-z_])(${PRODUCT_VERSION})${POST_VERSION_MOD}[ \\t]*${POST_VERSION_WORD}[ \\t]*(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
-    // Branch 3: pre-product `<version-connector> <version> <prep> <family>`
-    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*(${PRODUCT_VERSION})${PRE_PRODUCT_PREP}(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
+    // Branch 2: pre-product `<version-list> <post-version-word> <family>` (CJK/Turkish)
+    `|(?<![\\d.A-Za-z_])(${PRE_PRODUCT_VERSION_LIST})${POST_VERSION_MOD}[ \\t]*${POST_VERSION_WORD}[ \\t]*(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
+    // Branch 3: pre-product `<version-connector> <version-list> <prep> <family>`
+    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*(${PRE_PRODUCT_VERSION_LIST})${PRE_PRODUCT_PREP}(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
     // Branch 4: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
     `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})${VERSION_END}` +
     // Branch 5: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
     `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})${VERSION_END}` +
     // Branch 6: explicit localized version phrase with a dotted release ("version 4.6")
     `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})${VERSION_END}`,
+  'gi',
+)
+
+const PRE_VERSION_ITEM_RE = new RegExp(
+  `(?<![A-Za-z0-9_.])${PRE_PRODUCT_VERSION_ITEM}${VERSION_END}`,
   'gi',
 )
 
@@ -436,10 +456,6 @@ const QUANTITY_UNIT_CASE_RE = /^(?:[ \t-]+)(?:[KMGT]o|B|Tag)(?![\p{Script=Latin}
 // Coordinated version list continuation after a product+version match, so compact
 // lists ("Opus 4.6 and 4.7", "Gemini 3.6/3.7/3.8", "Fable/Mythos 5 or 5.1") match
 // translations that write the family out ("Opus 4.6 und Opus 4.7") and vice versa.
-const LIST_CONJUNCTION =
-  '(?:and|or|und|oder|sowie|et|ou|y|e|o|u|en|of|i|lub|oraz|albo|và|hoặc|hay|dan|atau|ve|veya|ya[ \\t]+da)'
-const CJK_LIST_CONJUNCTION =
-  '(?:以及|或者|或是|还是|還是|抑或|和|与|與|及|或|および|または|もしくは|あるいは|ならびに|や|と|그리고|또는|혹은|이나|및|와|과)'
 const LIST_CONTINUATION_RE = new RegExp(
   `^(?:` +
     `[ \\t]*[\\/／・][ \\t]*(${PRODUCT_VERSION})` +
@@ -447,6 +463,18 @@ const LIST_CONTINUATION_RE = new RegExp(
     `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*(${PRODUCT_VERSION})` +
     `|[ \\t]*[,、，][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
     `|[ \\t]*[,、，][ \\t]*(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
+    `)${VERSION_END}`,
+  'i',
+)
+
+// Dotted-only continuation for standalone version phrases ("versions 4.6 and 4.7").
+const DOTTED_RELEASE = `v?\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE}`
+const STANDALONE_DOTTED_CONTINUATION_RE = new RegExp(
+  `^(?:` +
+    `[ \\t]*[\\/／・][ \\t]*(${DOTTED_RELEASE})` +
+    `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${DOTTED_RELEASE})` +
+    `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*(${DOTTED_RELEASE})` +
+    `|[ \\t]*[,、，][ \\t]*(${DOTTED_RELEASE})` +
     `)${VERSION_END}`,
   'i',
 )
@@ -566,10 +594,21 @@ function normalizeVersionToken(raw: string): string {
   return lower.startsWith('v') ? lower.slice(1) : lower
 }
 
-function isQuantityInteger(version: string, after: string): boolean {
+function isQuantityNumber(rawVer: string, after: string): boolean {
   return (
-    /^\d+$/.test(version) && (QUANTITY_UNIT_RE.test(after) || QUANTITY_UNIT_CASE_RE.test(after))
+    /^\d+(?:\.\d+)?$/.test(rawVer) &&
+    (QUANTITY_UNIT_RE.test(after) || QUANTITY_UNIT_CASE_RE.test(after))
   )
+}
+
+function extractPreProductVersions(rawList: string): string[] {
+  const out: string[] = []
+  const re = new RegExp(PRE_VERSION_ITEM_RE.source, PRE_VERSION_ITEM_RE.flags)
+  let vm: RegExpExecArray | null
+  while ((vm = re.exec(rawList)) !== null) {
+    out.push(normalizeVersionToken(vm[0]))
+  }
+  return out
 }
 
 function hasFamilyMention(cleaned: string, family: string): boolean {
@@ -624,7 +663,7 @@ function extractProductVersionsFromCleaned(cleaned: string): {
       }
 
       const ver = normalizeVersionToken(rawVer)
-      if (isQuantityInteger(ver, cleaned.slice(cursor))) continue
+      if (isQuantityNumber(rawVer, cleaned.slice(cursor))) continue
 
       // Rebind legacy parent+version+subfamily spellings (`Claude 3.5 Haiku`,
       // `claude-3-5-sonnet`) to the named subfamily so they normalize identically
@@ -652,8 +691,9 @@ function extractProductVersionsFromCleaned(cleaned: string): {
         const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4] ?? cont[5]
         const nextVer = normalizeVersionToken(nextRaw)
         const after = cleaned.slice(nextEnd)
-        // Ignore bare 3+-digit integers (such as years) or quantity-unit numbers.
-        if (/^\d{3,}$/.test(nextVer) || isQuantityInteger(nextVer, after)) break
+        // Ignore bare 3+-digit integers (such as years) or quantity-unit numbers
+        // (both integer and decimal, e.g. `Use GPT-5 and 2.5 hours of compute.`).
+        if (/^\d{3,}$/.test(nextVer) || isQuantityNumber(nextRaw, after)) break
         // A bare integer after a conjunction (`Use GPT-5 and 2 other models.`) is
         // often a coordinated count rather than a second version unless we are
         // already in a numeric list or the trailing context confirms a version.
@@ -689,9 +729,9 @@ function extractProductVersionsFromCleaned(cleaned: string): {
       continue
     }
 
-    const preVer = m[5] ?? m[7]
+    const preVerList = m[5] ?? m[7]
     const preFamName = m[6] ?? m[8]
-    if (preVer && preFamName) {
+    if (preVerList && preFamName) {
       const fam = NAME_TO_FAMILY.get(preFamName.toLowerCase())
       if (fam) {
         let families = [fam]
@@ -702,8 +742,9 @@ function extractProductVersionsFromCleaned(cleaned: string): {
           cursor += subAfter.length
           re.lastIndex = cursor
         }
-        const ver = normalizeVersionToken(preVer)
-        for (const f of families) tokens.push(`${f}:${ver}`)
+        for (const ver of extractPreProductVersions(preVerList)) {
+          for (const f of families) tokens.push(`${f}:${ver}`)
+        }
         consumed.push([start, cursor])
       }
       continue
@@ -711,8 +752,23 @@ function extractProductVersionsFromCleaned(cleaned: string): {
 
     const releaseVer = m[9] ?? m[10] ?? m[11]
     if (releaseVer) {
+      let cursor = re.lastIndex
       tokens.push(`v:${normalizeVersionToken(releaseVer)}`)
-      consumed.push([start, re.lastIndex])
+      // Expand coordinated dotted releases after explicit standalone version
+      // phrases (`versions 4.6 and 4.7`) without swallowing decimal quantities.
+      if (m[11]) {
+        while (cursor < cleaned.length) {
+          const cont = STANDALONE_DOTTED_CONTINUATION_RE.exec(cleaned.slice(cursor))
+          if (!cont) break
+          const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4]
+          const nextEnd = cursor + cont[0].length
+          if (isQuantityNumber(nextRaw, cleaned.slice(nextEnd))) break
+          tokens.push(`v:${normalizeVersionToken(nextRaw)}`)
+          cursor = nextEnd
+          re.lastIndex = cursor
+        }
+      }
+      consumed.push([start, cursor])
     }
   }
 
