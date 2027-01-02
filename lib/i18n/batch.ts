@@ -315,6 +315,22 @@ export interface MissPrefetch {
 }
 
 /**
+ * Fingerprint of the request prompt template. Mixed into the batch ledger key so
+ * a prompt format update submits fresh batch requests instead of re-harvesting
+ * answers from an earlier prompt still sitting in the 48h batch ledger, without
+ * bumping PROMPT_VERSION and invalidating good entries in the translation memory.
+ */
+const PROMPT_TEMPLATE_FINGERPRINT = createHash('sha256')
+  .update(
+    JSON.stringify([
+      buildTranslateRequest({ text: '', locale: 'en', kind: 'block', context: 'ctx' }),
+      buildTranslateRequest({ text: '', locale: 'en', kind: 'inline' }),
+    ]),
+  )
+  .digest('hex')
+  .slice(0, 12)
+
+/**
  * Prefetch the misses a dry run reported, buying one answer per string per locale
  * and serving it to every occurrence. Two files processed at once can both miss
  * the same text before either commits it to the TM, and their requests differ by
@@ -325,11 +341,14 @@ export async function prefetchMisses(
   misses: TranslateInput[],
   opts: PrefetchOptions,
 ): Promise<MissPrefetch> {
-  // Keyed by locale and text, not by the request: which occurrence comes first can
-  // change between runs (`--only`, edited pages), and the ledger must still match a
-  // batch already paid for to the string it answers.
+  // Keyed by prompt template, locale, and text (not by occurrence context): which
+  // occurrence comes first can change between runs (`--only`, edited pages), and
+  // the ledger must still match a batch already paid for to the string it answers.
   const textId = (input: TranslateInput) =>
-    createHash('sha256').update(deferredKey(input.locale, input.text)).digest('hex').slice(0, 32)
+    createHash('sha256')
+      .update(`${PROMPT_TEMPLATE_FINGERPRINT}\n${deferredKey(input.locale, input.text)}`)
+      .digest('hex')
+      .slice(0, 32)
   const first = new Map<string, TranslateRequest>()
   const texts = new Map<string, string>()
   for (const input of misses) {
