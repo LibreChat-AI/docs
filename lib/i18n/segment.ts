@@ -368,7 +368,7 @@ export function countCodeFences(body: string): number {
 // code/links/placeholders in that span from validation. Under-stripping a fence
 // indented past 3 spaces (inside a list) is harmless: its content is verbatim and
 // therefore identical across source and translation, so it can't cause a mismatch.
-function stripFencedBlocks(body: string): string {
+export function stripFencedBlocks(body: string): string {
   return body
     .replaceAll(/^ {0,3}```[^\n]*\n[\s\S]*?\n {0,3}```[^\n]*$/gm, '')
     .replaceAll(/^ {0,3}~~~[^\n]*\n[\s\S]*?\n {0,3}~~~[^\n]*$/gm, '')

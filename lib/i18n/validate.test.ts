@@ -583,3 +583,64 @@ describe('model reply and structure guards', () => {
     ).toBe(false)
   })
 })
+
+describe('product and version number preservation', () => {
+  it('rejects changed, added, or lost product and release versions', () => {
+    const badCases: Array<[string, string, 'block' | 'inline']> = [
+      [
+        'Claude Sonnet 5 is available through direct Anthropic.',
+        'Claude Sonnet 3.5 可通过直接使用 Anthropic 进行访问。',
+        'block',
+      ],
+      [
+        'Switch to `global` for models newer than Sonnet 4.6.',
+        'Chuyển sang `global` cho các model mới hơn Sonnet 3.5.',
+        'block',
+      ],
+      [
+        'Use Claude Sonnet 5 for fast tasks.',
+        'Verwende Claude Sonnet für schnelle Aufgaben.',
+        'block',
+      ],
+      ['Requires v0.9.0 or later.', 'Erfordert v0.8.9 oder neuer.', 'block'],
+      ['Claude Sonnet 5 setup', 'Einrichtung von Claude Sonnet 3.5', 'inline'],
+    ]
+    for (const [src, out, kind] of badCases) {
+      const res = validatePreservedText(src, out, kind)
+      expect(res.ok, `${src} -> ${out}`).toBe(false)
+      expect(res.error).toMatch(/product version/i)
+    }
+
+    const pageSrc = '---\ntitle: Claude Sonnet 5\n---\n\nClaude Sonnet 5 is fast.\n'
+    const pageBad = '---\ntitle: Claude Sonnet 3.5\n---\n\nClaude Sonnet 5 ist schnell.\n'
+    expect(validateTranslation(pageSrc, pageBad).ok).toBe(false)
+  })
+
+  it('accepts reordered CJK, expanded lists, separator variants, Turkish suffixes, and code-only versions', () => {
+    const goodCases: Array<[string, string, 'block' | 'inline']> = [
+      [
+        'Use Node.js 24 and Claude Sonnet 5.',
+        'Claude Sonnet 5可通过 24 版本的 Node.js 使用。',
+        'block',
+      ],
+      [
+        'Use Opus 4.6 and 4.7 for long tasks.',
+        'Verwende Opus 4.6 und Opus 4.7 für lange Aufgaben.',
+        'block',
+      ],
+      ['GPT-5.6 refuses tools.', 'GPT\u20115.6 lehnt Tools ab.', 'block'],
+      ['GPT-5.6 refuses tools.', 'GPT 5.6 lehnt Tools ab.', 'block'],
+      ['Available after v0.9.0.', "v0.9.0'dan sonra kullanılabilir.", 'block'],
+      ['MongoDB 16 MB limit.', 'MongoDB hat ein Limit von sechzehn MB.', 'block'],
+      ['### GPT-5.6', '### GPT-5.6 [#gpt-56]', 'block'],
+      [
+        'Use `claude-sonnet-4-6` for reasoning.',
+        'Verwende `claude-sonnet-4-6` zum Nachdenken.',
+        'block',
+      ],
+    ]
+    for (const [src, out, kind] of goodCases) {
+      expect(validatePreservedText(src, out, kind), `${src} -> ${out}`).toEqual({ ok: true })
+    }
+  })
+})

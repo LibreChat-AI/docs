@@ -1,5 +1,5 @@
 import matter from 'gray-matter'
-import { TRANSLATED_FRONTMATTER_KEYS } from './config'
+import { TRANSLATED_FRONTMATTER_KEYS, VERSIONED_PRODUCT_FAMILIES } from './config'
 import { PROMPT_MARKERS } from './engine'
 import {
   countCodeFences,
@@ -9,6 +9,7 @@ import {
   collectPlaceholders,
   collectBlockStructure,
   segmentMarkdown,
+  stripFencedBlocks,
 } from './segment'
 
 /**
@@ -314,6 +315,75 @@ function checkReplyGuards(
   return { ok: true }
 }
 
+function escapeRegExp(s: string): string {
+  return s.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const PRODUCT_NAME_ALT = [...VERSIONED_PRODUCT_FAMILIES]
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegExp)
+  .join('|')
+
+const NAMED_VERSION_RE = new RegExp(
+  `(?<![A-Za-z0-9_])(?:${PRODUCT_NAME_ALT})[ -]?v?(\\d+(?:\\.\\d+)*)(?!\\d|\\.\\d|[ -]?[KMGT]i?B(?![\\p{Script=Latin}\\d])| ?%)`,
+  'giu',
+)
+const RELEASE_TAG_RE = /(?<![A-Za-z0-9_])v(\d+\.\d+(?:\.\d+)*)(?![\d])/g
+const ANY_NUMBER_RE = /\d+(?:\.\d+)*/g
+
+function cleanProseForVersions(text: string): string {
+  return stripFencedBlocks(text.replaceAll('\r\n', '\n'))
+    .replaceAll(/`[^`\n]+`/g, ' ')
+    .replaceAll(/\[#[^\]]+\]/g, ' ')
+    .replaceAll(/\]\([^)\n]*\)/g, ']')
+    .replaceAll(/^\s*\[[^\]]+\]:\s*\S+/gm, ' ')
+    .replaceAll(/\bhttps?:\/\/[^\s<>()[\]"'`]+/gi, ' ')
+    .replaceAll(/\b(?:src|href)\s*=\s*(["'])[\s\S]*?\1/gi, ' ')
+    .replaceAll(/[*[\]]/g, '')
+    .replaceAll(/[\u00a0\u202f\u2007\u2009\u3000\n]/g, ' ')
+    .replaceAll(/[\u2010\u2011\u2012\u2013\u2212\uff0d]/g, '-')
+    .replaceAll(/[\uff10-\uff19]/g, (ch) => String(ch.charCodeAt(0) - 0xff10))
+    .replaceAll(/(?<=\d)\uff0e(?=\d)/g, '.')
+}
+
+function namedVersions(cleaned: string): Set<string> {
+  const out = new Set<string>()
+  for (const re of [NAMED_VERSION_RE, RELEASE_TAG_RE]) {
+    for (const m of cleaned.matchAll(re)) out.add(m[1])
+  }
+  return out
+}
+
+/**
+ * Verify that product, model, and `vX.Y(.Z)` version numbers survive
+ * translation: every version named in the source must appear as a number in
+ * the translation, and every version named in the translation must appear as a
+ * number in the source. Looking for the number anywhere handles word order,
+ * particles, expanded lists, and repeated names without per-language rules.
+ * Known limit: two versions swapped within the same block are not noticed.
+ */
+export function checkProductVersions(
+  source: string,
+  output: string,
+): { ok: boolean; error?: string } {
+  const cleanedSrc = cleanProseForVersions(source)
+  const cleanedOut = cleanProseForVersions(output)
+  const srcNamed = namedVersions(cleanedSrc)
+  const outNamed = namedVersions(cleanedOut)
+  if (srcNamed.size === 0 && outNamed.size === 0) return { ok: true }
+
+  const srcNums = new Set(cleanedSrc.match(ANY_NUMBER_RE) ?? [])
+  const outNums = new Set(cleanedOut.match(ANY_NUMBER_RE) ?? [])
+  const missing = [...srcNamed].filter((v) => !outNums.has(v)).sort()
+  const added = [...outNamed].filter((v) => !srcNums.has(v)).sort()
+  if (missing.length === 0 && added.length === 0) return { ok: true }
+
+  const parts: string[] = []
+  if (missing.length > 0) parts.push(`missing [${missing.join(', ')}]`)
+  if (added.length > 0) parts.push(`added [${added.join(', ')}]`)
+  return { ok: false, error: `product version changed: ${parts.join(', ')}` }
+}
+
 /**
  * Body content plus translatable frontmatter values, so
  * tokens inside frontmatter are checked too — those values are sent to the model
@@ -506,7 +576,9 @@ function validatePreservedInlineParts(
     }
     const structural = validatePreservedParts(source, output, source, output, false)
     if (!structural.ok) return structural
-    return checkReplyGuards(source, output, true)
+    const reply = checkReplyGuards(source, output, true)
+    if (!reply.ok) return reply
+    return checkProductVersions(source, output)
   }
 
   const srcTokens = preservedInlineTokens(source)
@@ -521,7 +593,9 @@ function validatePreservedInlineParts(
     }
   }
 
-  return checkReplyGuards(source, output, true)
+  const reply = checkReplyGuards(source, output, true)
+  if (!reply.ok) return reply
+  return checkProductVersions(source, output)
 }
 
 /**
@@ -538,7 +612,9 @@ export function validatePreservedText(
   if (kind === 'inline') return validatePreservedInlineParts(source, output)
   const structural = validatePreservedParts(source, output, source, output, true)
   if (!structural.ok) return structural
-  return checkReplyGuards(source, output, true)
+  const reply = checkReplyGuards(source, output, true)
+  if (!reply.ok) return reply
+  return checkProductVersions(source, output)
 }
 
 export function validateTranslation(
@@ -578,6 +654,8 @@ export function validateTranslation(
     if (typeof srcVal === 'string' && typeof outVal === 'string') {
       const fmCheck = checkReplyGuards(srcVal, outVal, false)
       if (!fmCheck.ok) return fmCheck
+      const verCheck = checkProductVersions(srcVal, outVal)
+      if (!verCheck.ok) return verCheck
     }
   }
 
@@ -587,9 +665,13 @@ export function validateTranslation(
     for (let i = 0; i < srcTrans.length; i++) {
       const segCheck = checkReplyGuards(srcTrans[i].text, outTrans[i].text, false)
       if (!segCheck.ok) return segCheck
+      const verCheck = checkProductVersions(srcTrans[i].text, outTrans[i].text)
+      if (!verCheck.ok) return verCheck
     }
-    return { ok: true }
+    return checkProductVersions(srcCorpus, outCorpus)
   }
 
-  return checkReplyGuards(srcCorpus, outCorpus, false)
+  const reply = checkReplyGuards(srcCorpus, outCorpus, false)
+  if (!reply.ok) return reply
+  return checkProductVersions(srcCorpus, outCorpus)
 }
