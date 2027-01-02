@@ -332,3 +332,254 @@ describe('validateTranslation', () => {
     expect(result.error).toMatch(/link target/i)
   })
 })
+
+describe('model reply and structure guards', () => {
+  it('rejects chat replies returned instead of a translation', () => {
+    const cases: Array<[string, string, 'block' | 'inline']> = [
+      [
+        '**Prompt**',
+        'I notice your message contains only "**Prompt**" with no content following it. Could you please share the LibreChat documentation text you\'d like me to translate into French?',
+        'block',
+      ],
+      [
+        'Input',
+        'Input is empty. Please provide the text you want translated into 日本語.',
+        'inline',
+      ],
+      [
+        'Voice',
+        'The text to translate is missing. Please share the string you would like translated into Italian.',
+        'inline',
+      ],
+      [
+        "Monthly boundaries follow the anchor's own calendar, and an anchor day a month lacks falls back to that month's last day. The offset is fixed, so a local-time anchor moves by an hour when daylight saving time changes.",
+        "The text you wanted translated was not included in your message; only the instruction appeared. Please paste the Markdown/MDX content you'd like translated into 简体中文, and I'll return the translation.",
+        'block',
+      ],
+      [
+        'Be nonempty after trimming.',
+        'The text you\'ve provided, "Be nonempty after trimming.", appears to be a fragment rather than a complete documentation passage. Could you paste the full LibreChat documentation text you\'d like translated into Polish?',
+        'block',
+      ],
+    ]
+    for (const [src, out, kind] of cases) {
+      expect(validatePreservedText(src, out, kind).ok).toBe(false)
+    }
+  })
+
+  it('rejects commentary or notes added after a good translation', () => {
+    const src =
+      '**Removing an assignment:** Select a bound channel, select **Remove assignment**, and confirm **Remove assignment?**.'
+    const out = [
+      '**移除分配:** 选择一个已绑定的频道,点击 **Remove assignment**(移除分配),然后确认 **Remove assignment?**。',
+      '',
+      'Note: Per the terminology rules, I kept the UI labels "Remove assignment" and "Remove assignment?" untranslated.',
+    ].join('\n')
+    expect(validatePreservedText(src, out, 'block').ok).toBe(false)
+
+    const inlineSrc = 'Wolfram|Alpha Tool for LibreChat Agents'
+    const inlineEcho =
+      'Wolfram|Alpha Tool for LibreChat Agents → LibreChat Agents 向け Wolfram|Alpha ツール'
+    expect(validatePreservedText(inlineSrc, inlineEcho, 'inline').ok).toBe(false)
+    expect(validatePreservedText('**Prompt**', '**Prompt** → **プロンプト**', 'block').ok).toBe(
+      false,
+    )
+  })
+
+  it('rejects self-corrections that include a draft and a correction', () => {
+    const cases: Array<[string, string]> = [
+      [
+        '**A form:** Fill in the fields and select **Send**.',
+        '**A 表单:** 填写字段并选择 **Send**。\n\nWait, I need to correct this. Here is the corrected translation:\n\n**表单:** 填写字段并选择 **Send**。',
+      ],
+      [
+        'Dictate messages, send them automatically, have replies read aloud, and choose the engine, language, voice and speed',
+        'Detta mensaggi, inviali automaticamente.\n\nWait, I must correct that: the requested language is Italian, not Swedish. Here is the correct translation:\n\nDetta i messaggi, inviali automaticamente, fai leggere ad alta voce le risposte e scegli il motore, la lingua, la voce e la velocità',
+      ],
+      [
+        'With Redis enabled, pending SAML sign-ins are shared across replicas.',
+        'Dengan Redis diaktifkan, proses登录 SAML yang tertunda dibagikan.\n\nWait, I made an error above: I should not have used the Chinese word "登录". Corrected translation:\n\nDengan Redis diaktifkan, proses masuk SAML yang tertunda dibagikan di antara replika.',
+      ],
+    ]
+    for (const [src, out] of cases) {
+      expect(validatePreservedText(src, out, 'block').ok).toBe(false)
+    }
+  })
+
+  it('rejects replies written in the target language', () => {
+    const cases: Array<[string, string, 'block' | 'inline']> = [
+      [
+        'Example:',
+        'Ich sehe, dass der Inhalt, den Sie übersetzen möchten, nur das Wort „Example:" ist. Bitte fügen Sie den vollständigen Markdown- oder MDX-Text ein.',
+        'block',
+      ],
+      [
+        '**Context, not instructions:** Thread messages are marked as content from other participants. The agent follows your request.',
+        'Se han eliminado las instrucciones de la solicitud original. Por favor, envía el texto que deseas traducir al español para que pueda ayudarte.',
+        'block',
+      ],
+      [
+        'Input',
+        "Vous n'avez pas encore fourni le texte à traduire. Merci de coller le titre ou le libellé à traduire en français.",
+        'inline',
+      ],
+      [
+        'Then go on with step 3.',
+        '죄송하지만 번역할 문서 내용이 포함되어 있지 않습니다. 번역을 원하시는 Markdown 또는 MDX 내용을 붙여 주시면 한국어로 번역해 드리겠습니다.',
+        'block',
+      ],
+      [
+        'Consider the translation key `com_ui_completed_action`. The original English text is:',
+        'Bạn chưa cung cấp nội dung cần dịch. Vui lòng gửi giá trị chuỗi gốc tiếng Anh của khóa `com_ui_completed_action` để tôi dịch sang tiếng Việt.',
+        'block',
+      ],
+      [
+        'Select **Insert field** next to **Prompt** to add a value.',
+        '次の文章を日本語に翻訳します。\n\n**Prompt** の横にある **Insert field** を選択して値を追加します。',
+        'block',
+      ],
+      [
+        'Input',
+        'Input metni verilmedi. Lütfen çevrilecek kısa metni (başlık veya etiket) paylaşın.',
+        'inline',
+      ],
+      [
+        'In `handleTools.js`, find `loadTools` and add your tool.',
+        'No loadTools ou handleTools.js são termos listados como proibidos de tradução, então mantenho inalterados. Em `handleTools.js`, localize `loadTools` e adicione sua ferramenta.',
+        'block',
+      ],
+    ]
+    for (const [src, out, kind] of cases) {
+      expect(validatePreservedText(src, out, kind).ok).toBe(false)
+    }
+  })
+
+  it('rejects leaked prompt markers', () => {
+    expect(validatePreservedText('Hello', '<translate_source>\nHallo', 'block').ok).toBe(false)
+    expect(validatePreservedText('Hello', 'Hallo\n</translate_source>', 'block').ok).toBe(false)
+    expect(
+      validatePreservedText('Hello', '<translate_context>ctx</translate_context>\nHallo', 'block')
+        .ok,
+    ).toBe(false)
+    expect(validatePreservedText('Input', '<translate_source>Eingabe', 'inline').ok).toBe(false)
+  })
+
+  it('rejects whole-file translations carrying a reply even inside a long page', () => {
+    const src = [
+      '---',
+      'title: Kubernetes',
+      '---',
+      '',
+      '# Deployment',
+      '',
+      'Configure the agent pod settings carefully before starting the workload in production.',
+      '',
+      '- Be nonempty after trimming.',
+      '',
+    ].join('\n')
+    const bad = src.replace(
+      '- Be nonempty after trimming.',
+      '- The text you\'ve provided, "Be nonempty after trimming.", appears to be a fragment rather than a complete documentation passage. Could you paste the full LibreChat documentation text you\'d like translated into Polish?',
+    )
+    expect(validateTranslation(src, bad).ok).toBe(false)
+
+    // A legitimate translation instruction in one paragraph must not exempt a
+    // model reply replacing an unrelated paragraph on the same page.
+    const mixedSrc = [
+      '---',
+      'title: Guide',
+      '---',
+      '',
+      'Paste the text you want to translate into Spanish.',
+      '',
+      'Configure Redis.',
+      '',
+    ].join('\n')
+    const mixedBad = [
+      '---',
+      'title: Guía',
+      '---',
+      '',
+      'Pega el texto que deseas traducir al español.',
+      '',
+      'Pega el texto que deseas traducir al español.',
+      '',
+    ].join('\n')
+    expect(validateTranslation(mixedSrc, mixedBad).ok).toBe(false)
+  })
+
+  it('accepts short labels and naturally verbose translations across target languages', () => {
+    const validCases: Array<[string, string, 'block' | 'inline']> = [
+      ['Tip', 'Suggerimento', 'inline'],
+      ['Pin', 'Vastzetten', 'inline'],
+      ['Voice', 'Sprachausgabe', 'inline'],
+      ['Input', 'Eingabe', 'inline'],
+      ['Email setup', 'Configuración de correo electrónico', 'inline'],
+      ['Agentic AI', 'Agentowa sztuczna inteligencja', 'inline'],
+      ['Use the + menu', '+ 메뉴 사용하기', 'inline'],
+      ['**Prompt**', '**Eingabeaufforderung**', 'block'],
+      ['### Preview a prompt', '### Eine Eingabeaufforderung in der Vorschau anzeigen', 'block'],
+      [
+        'Implement proper query invalidation on mutations.',
+        'Triển khai cơ chế vô hiệu hóa truy vấn (query invalidation) phù hợp cho các thao tác thay đổi dữ liệu (mutations).',
+        'block',
+      ],
+      [
+        'Always provide meaningful fallback text for new localization keys.',
+        '新しいローカライゼーションキーには、常に意味のあるフォールバックテキストを提供してください。',
+        'block',
+      ],
+      [
+        'Select **+** (**New prompt**), give the new prompt a name, and paste the text into **Text**.',
+        'Wybierz **+** (**Nowy prompt**), nadaj nowemu promptowi nazwę i wklej tekst do pola **Tekst**.',
+        'block',
+      ],
+      [
+        'If you sent only files and none could be read, upload them directly or paste the text into your message.',
+        'Se você enviou apenas arquivos e nenhum pôde ser lido, envie-os diretamente ou cole o texto na sua mensagem.',
+        'block',
+      ],
+      [
+        '**Enter Your Translation:**\nType your translated text into the input field provided next to the original text.',
+        '**翻訳を入力してください:**\n提供された入力フィールドに、元のテキストの横で翻訳したテキストを入力してください。',
+        'block',
+      ],
+      [
+        'Paste the text you want to translate into Spanish.',
+        'Pega el texto que deseas traducir al español.',
+        'block',
+      ],
+      ['Paste your text and select Translate.', 'Pega el texto y selecciona Traducir.', 'block'],
+      [
+        'Translate text by pasting it below.',
+        'Pega el texto a continuación para traducirlo.',
+        'block',
+      ],
+      ['Please send the French text.', 'Veuillez envoyer le texte français.', 'block'],
+      [
+        'Please provide the Markdown text to translate into German.',
+        'Bitte geben Sie den Markdown-Text ein, den Sie ins Deutsche übersetzen möchten.',
+        'block',
+      ],
+      ['Here is the translation: Hello.', 'Aquí está la traducción: Hola.', 'block'],
+      [
+        'It is not clear which model is selected.',
+        'Het is niet duidelijk welk model is geselecteerd.',
+        'block',
+      ],
+      ['Your message only contains files.', 'Votre message ne contient que des fichiers.', 'block'],
+      ['Your message only contains files.', 'Il tuo messaggio contiene solo file.', 'block'],
+    ]
+    for (const [src, out, kind] of validCases) {
+      expect(validatePreservedText(src, out, kind)).toEqual({ ok: true })
+    }
+    // A refusal on a source about pasting text to translate is still rejected.
+    expect(
+      validatePreservedText(
+        'Paste the text you want to translate into Spanish.',
+        'No hay ningún texto para traducir.',
+        'block',
+      ).ok,
+    ).toBe(false)
+  })
+})
