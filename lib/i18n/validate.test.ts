@@ -631,6 +631,7 @@ describe('product and version number preservation', () => {
       ['GPT-5.6 refuses tools.', 'GPT\u20115.6 lehnt Tools ab.', 'block'],
       ['GPT-5.6 refuses tools.', 'GPT 5.6 lehnt Tools ab.', 'block'],
       ['Available after v0.9.0.', "v0.9.0'dan sonra kullanılabilir.", 'block'],
+      ['MongoDB 16 MB limit.', 'MongoDB hat ein Limit von sechzehn MB.', 'block'],
       ['### GPT-5.6', '### GPT-5.6 [#gpt-56]', 'block'],
       [
         'Use `claude-sonnet-4-6` for reasoning.',

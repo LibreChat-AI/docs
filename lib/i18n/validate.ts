@@ -325,8 +325,8 @@ const PRODUCT_NAME_ALT = [...VERSIONED_PRODUCT_FAMILIES]
   .join('|')
 
 const NAMED_VERSION_RE = new RegExp(
-  `(?<![A-Za-z0-9_])(?:${PRODUCT_NAME_ALT})[ -]?v?(\\d+(?:\\.\\d+)*)(?![\\d])`,
-  'gi',
+  `(?<![A-Za-z0-9_])(?:${PRODUCT_NAME_ALT})[ -]?v?(\\d+(?:\\.\\d+)*)(?!\\d|\\.\\d|[ -]?[KMGT]i?B(?![\\p{Script=Latin}\\d])| ?%)`,
+  'giu',
 )
 const RELEASE_TAG_RE = /(?<![A-Za-z0-9_])v(\d+\.\d+(?:\.\d+)*)(?![\d])/g
 const ANY_NUMBER_RE = /\d+(?:\.\d+)*/g
