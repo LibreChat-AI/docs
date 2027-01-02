@@ -482,6 +482,30 @@ describe('model reply and structure guards', () => {
       '- The text you\'ve provided, "Be nonempty after trimming.", appears to be a fragment rather than a complete documentation passage. Could you paste the full LibreChat documentation text you\'d like translated into Polish?',
     )
     expect(validateTranslation(src, bad).ok).toBe(false)
+
+    // A legitimate translation instruction in one paragraph must not exempt a
+    // model reply replacing an unrelated paragraph on the same page.
+    const mixedSrc = [
+      '---',
+      'title: Guide',
+      '---',
+      '',
+      'Paste the text you want to translate into Spanish.',
+      '',
+      'Configure Redis.',
+      '',
+    ].join('\n')
+    const mixedBad = [
+      '---',
+      'title: Guía',
+      '---',
+      '',
+      'Pega el texto que deseas traducir al español.',
+      '',
+      'Pega el texto que deseas traducir al español.',
+      '',
+    ].join('\n')
+    expect(validateTranslation(mixedSrc, mixedBad).ok).toBe(false)
   })
 
   it('accepts short labels and naturally verbose translations across target languages', () => {
@@ -520,9 +544,42 @@ describe('model reply and structure guards', () => {
         '**翻訳を入力してください:**\n提供された入力フィールドに、元のテキストの横で翻訳したテキストを入力してください。',
         'block',
       ],
+      [
+        'Paste the text you want to translate into Spanish.',
+        'Pega el texto que deseas traducir al español.',
+        'block',
+      ],
+      ['Paste your text and select Translate.', 'Pega el texto y selecciona Traducir.', 'block'],
+      [
+        'Translate text by pasting it below.',
+        'Pega el texto a continuación para traducirlo.',
+        'block',
+      ],
+      ['Please send the French text.', 'Veuillez envoyer le texte français.', 'block'],
+      [
+        'Please provide the Markdown text to translate into German.',
+        'Bitte geben Sie den Markdown-Text ein, den Sie ins Deutsche übersetzen möchten.',
+        'block',
+      ],
+      ['Here is the translation: Hello.', 'Aquí está la traducción: Hola.', 'block'],
+      [
+        'It is not clear which model is selected.',
+        'Het is niet duidelijk welk model is geselecteerd.',
+        'block',
+      ],
+      ['Your message only contains files.', 'Votre message ne contient que des fichiers.', 'block'],
+      ['Your message only contains files.', 'Il tuo messaggio contiene solo file.', 'block'],
     ]
     for (const [src, out, kind] of validCases) {
       expect(validatePreservedText(src, out, kind)).toEqual({ ok: true })
     }
+    // A refusal on a source about pasting text to translate is still rejected.
+    expect(
+      validatePreservedText(
+        'Paste the text you want to translate into Spanish.',
+        'No hay ningún texto para traducir.',
+        'block',
+      ).ok,
+    ).toBe(false)
   })
 })

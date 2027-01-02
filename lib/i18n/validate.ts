@@ -8,6 +8,7 @@ import {
   collectRawUrls,
   collectPlaceholders,
   collectBlockStructure,
+  segmentMarkdown,
 } from './segment'
 
 /**
@@ -57,98 +58,228 @@ function hasSourceEcho(source: string, output: string): boolean {
 }
 
 /**
+ * English-source allow gates paired with target-language reply categories.
+ * Because `source` is English and target-language patterns match localized text,
+ * checking `!re.test(source)` alone would reject literal translations of English
+ * docs that legitimately instruct the reader to paste text to translate, explain
+ * missing text, or introduce a translation label.
+ */
+const SOURCE_PROMPT_TERM_RE =
+  /\b(?:markdown\s*(?:\/|or|and)\s*mdx|jsx\s*\/\s*mdx|frontmatter keys|protected terms|terminology rules|formatting rules|preservation rules|prohibited from translation)\b/i
+
+const SOURCE_INPUT_ACTION_RE =
+  /\b(?:past(?:e|es|ing|ed)|provid(?:e|es|ing|ed)|shar(?:e|es|ing|ed)|send(?:s|ing)?|sent|resend(?:s|ing)?|enter(?:s|ing|ed)?|input(?:s|ting)?|typ(?:e|es|ing|ed)|insert(?:s|ing|ed)?|giv(?:e|es|ing)|suppl(?:y|ies|ying|ied)|submit(?:s|ting|ted)?|cop(?:y|ies|ying|ied)|upload(?:s|ing|ed)?|includ(?:e|es|ing|ed))\b/i
+
+const SOURCE_TRANSLATION_TOPIC_RE =
+  /\b(?:translat(?:e|es|ing|ed|ion|or)|markdown|mdx|german|spanish|french|italian|portuguese|dutch|polish|vietnamese|turkish|indonesian|chinese|japanese|korean)\b/i
+
+const SOURCE_TEXT_TO_TRANSLATE_RE =
+  /\b(?:text|content|document|documentation|string|passage|block|title|label)\b[^.\n]{0,40}\b(?:to translate|you(?:'d| would| want(?:ed)?) (?:like )?(?:to )?translat|for translation)\b/i
+
+function sourceMentionsTranslationInput(source: string): boolean {
+  return (
+    (SOURCE_INPUT_ACTION_RE.test(source) && SOURCE_TRANSLATION_TOPIC_RE.test(source)) ||
+    SOURCE_TEXT_TO_TRANSLATE_RE.test(source)
+  )
+}
+
+const SOURCE_REFUSAL_RE =
+  /\b(?:no (?:actual |body |documentation |source |more )?(?:text|content) (?:was )?(?:to translate|included|provided|given|sent)|there(?:'s| is) no (?:text|content) to translate|cannot translate|can't translate|unable to translate|did(?:n't| not) (?:provide|include|send|contain) (?:the |any )?(?:text|content)|(?:text|content|message) (?:to translate |for translation )?(?:is )?(?:missing|empty|not (?:included|provided))|missing (?:text|content|message) (?:to translate|for translation)|your message (?:only )?contains|instructions (?:from|of) the (?:original )?request (?:have been|were) removed|in portuguese\s*\(brazil\)|to translate this text into italian)\b/i
+
+const SOURCE_PREAMBLE_RE =
+  /(?:^|\n|\s)(?:here is (?:the )?(?:corrected |proper |actual |requested |full )?(?:\w+ )?translation|(?:corrected |proper |actual |translated |\w+ )?(?:translation|translated text)\s*[:\uff1a]|translation (?:into|in) \w+\s*[:\uff1a])/i
+
+/**
  * Second-net patterns for model replies that survive structural and length
  * checks (for example a single-paragraph refusal on a long block, or inline
  * commentary in any of the 13 target languages). Every rule is gated on not
- * matching the English source, so legitimate documentation prose (such as
- * `docs/translation.mdx`) is never rejected.
+ * matching the English source (including English equivalents of target-language
+ * categories), so legitimate documentation prose (such as `docs/translation.mdx`
+ * or translated prompt instructions) is never rejected.
  */
-const MODEL_REPLY_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+const MODEL_REPLY_PATTERNS: ReadonlyArray<{
+  label: string
+  re: RegExp
+  sourceAllow?: RegExp | ((source: string) => boolean)
+}> = [
   // Prompt and instruction echoes (English and target-language variants)
   {
     label: 'prompt echo',
     re: /(?:Translate the following into|Translate the text inside|Markdown\/MDX|Markdown or MDX|Markdown- oder MDX|Markdown- of MDX|Markdown atau MDX|Markdown 또는 MDX|JSX\/MDX|frontmatter keys|protected terms|terminology rules|formatting rules|preservation rules|proibidos de tradução|following the rules (?:you(?:'ve| have)? (?:set|specified|outlined)|above))/i,
+    sourceAllow: SOURCE_PROMPT_TERM_RE,
   },
   // English conversational refusals, requests for text, and AI self-reference
   {
     label: 'English refusal or chat reply',
-    re: /\b(?:I(?:'m| am) (?:sorry|an AI translator|ready to translate|happy to translate|not able to)|I (?:apologize|need the (?:actual |original |English |full )?(?:text|content|document|string|passage)|can't translate|cannot translate|don't see (?:any |the )?(?:text|content|documentation)|can't see (?:any |the )?(?:text|content|documentation)|can't tell what text|notice (?:that )?your message|made an error)|(?:your|the user's) message (?:only |contains only|ends (?:with|at)|doesn't|does not|didn't|did not|refers to|appears to)|(?:the )?text (?:you(?:'ve| have)? (?:provided|sent|wanted|included)(?:,| (?:is|was|didn't|hasn't|appears|ends|only|doesn't|\())|to translate (?:is|was|didn't|hasn't|appears|ends|only|\())|(?:please|could you(?: please)?) (?:paste|provide|share|send|resend) (?:the |me the )?(?:full |actual |original |English )?(?:LibreChat )?(?:text|content|document|documentation|string|passage|block|title|label|Markdown)|no (?:actual |body |documentation |source |more )?(?:text|content) (?:to translate|following|after|included|was included)|there(?:'s| is) no (?:actual |documentation |body |more )?(?:text|content) (?:to translate|here|included|after|following)|not (?:a )?LibreChat documentation|Input is empty\. Please)/i,
+    re: /\b(?:I(?:'m| am) (?:sorry|an AI translator|ready to translate|happy to translate|not able to translate)|I (?:apologize,?\s*(?:but\s+)?(?:I|there)|need the (?:actual |original |English |full )?(?:text|content|document|string|passage)[^.\n]{0,30}translat|can't translate|cannot translate|don't see (?:any |the )?(?:text|content|documentation)[^.\n]{0,30}translat|can't see (?:any |the )?(?:text|content|documentation)[^.\n]{0,30}translat|can't tell what text|notice (?:that )?your message (?:only |contains only|doesn't|does not|didn't|did not)|made an error (?:above|in (?:my|the) translation))|(?:your|the user's) message (?:only contains|contains only)[^.\n]{0,40}(?:instruction|prompt|heading|title|word|label|translat)|(?:your|the user's) message (?:ends (?:with|at)|doesn't|does not|didn't|did not)[^.\n]{0,40}(?:text|content|translat)|(?:the )?text (?:you(?:'ve| have)? (?:provided|sent|wanted|included)(?:,\s*"[^"]{0,80}",?\s*(?:appears|is)|[^.\n]{0,30}(?:missing|not included|wasn't|was not|didn't|did not|appears to be a fragment|is an instruction))|to translate (?:is|was|didn't|hasn't|appears|ends|only|\())|(?:please|could you(?: please)?) (?:paste|provide|share|send|resend) (?:the |me the )?(?:full |actual |original |English )?(?:LibreChat )?(?:text|content|document|documentation|string|passage|block|title|label|Markdown)[^.\n]{0,50}(?:translat|into\s+[A-Z])|no (?:actual |body |documentation |source |more )?(?:text|content) (?:to translate|following|after|included|was included)[^.\n]{0,30}(?:translat|$)|there(?:'s| is) no (?:actual |documentation |body |more )?(?:text|content) (?:to translate|here|included|after|following)|not (?:a )?LibreChat documentation|Input is empty\. Please)/i,
   },
-  // English self-corrections and meta-commentary labels
+  // English self-corrections and translator notes
   {
     label: 'self-correction or meta label',
-    re: /(?:^|\n|\s)(?:Wait[,\u2014\u2013\- ]+(?:I (?:need|should|must|made)|that is not|correcting myself|correction\b)|(?:Corrected|Proper|Actual) (?:translation|output|version)\s*:|Correction\s*:|Here is the (?:corrected |proper |actual |requested |full )?(?:\w+ )?translation\s*[:.]|IMPORTANT:\s*the text to translate)|(?:^|\n)\s*(?:Translation|Corrected translation|Übersetzung|Traduction|Traducción|Tradução|Traduzione|Vertaling|Tłumaczenie|Bản dịch|Çeviri|Terjemahan|翻译|译文|翻訳|訳文|번역)\s*[:：]\s*\n|(?:^|\n)\s*Note\s*:\s*(?:The (?:original|source|rules|system|translation|English|bold|image)|I(?:'ve| have)? |Per the |the (?:sentence|translation|input|text)|"|\*\*)/i,
+    re: /(?:^|\n|\s)(?:Wait[,\u2014\u2013\- ]+(?:I (?:need|should|must|made)|that is not|correcting myself|correction\b)|(?:Corrected|Proper|Actual) (?:translation|output|version)\s*:|Correction\s*:|IMPORTANT:\s*the text to translate)|(?:^|\n)\s*Note\s*:\s*(?:The (?:original|source|rules|system|translation|English|bold|image)|I(?:'ve| have)? |Per the |the (?:sentence|translation|input|text)|"|\*\*)/i,
   },
-  // German (de) refusals and meta-commentary
+  // Translation preambles and labels (English and target languages)
+  {
+    label: 'self-correction or meta label',
+    re: /(?:^|\n|\s)Here is the (?:corrected |proper |actual |requested |full )?(?:\w+ )?translation\s*[:.]|(?:^|\n)\s*(?:Translation|Corrected translation|Übersetzung|Traduction|Traducción|Tradução|Traduzione|Vertaling|Tłumaczenie|Bản dịch|Çeviri|Terjemahan|翻译|译文|翻訳|訳文|번역)\s*[:：]\s*\n|(?:Hier\s+ist\s+die\s+(?:korrigierte\s+)?Übersetzung|Korrigierte\s+Übersetzung|Aquí\s+está\s+la\s+traducción|Traducción\s+corregida|Voici\s+la\s+traduction|Traduction\s+corrigée|Ecco\s+la\s+traduzione|Traduzione\s+corretta|Aqui\s+está\s+a\s+tradução|Tradução\s+corrigida|Hier\s+is\s+de\s+vertaling|Gecorrigeerde\s+vertaling|Przetłumaczony\s+tekst|Poprawione\s+tłumaczenie|Oto\s+tłumaczenie|Bản\s+dịch\s+đã\s+sửa|Dưới\s+đây\s+là\s+bản\s+dịch|Türkçe\s+çeviri|Düzeltilmiş\s+çeviri|Çevirisi|Terjemahan\s+yang\s+diperbaiki|Berikut\s+terjemahannya|수정된\s*번역)\s*:|(?:修正后的翻译|更正后的翻译|翻译如下|以下是翻译)[：:]|の日本語訳\s*[:：]|次の(?:文章|内容)を日本語に翻訳|修正(?:された|後の)翻訳|다음\s*문장을\s*한국어로\s*번역하면/i,
+    sourceAllow: SOURCE_PREAMBLE_RE,
+  },
+  // German (de) requests for text and refusals
   {
     label: 'German model reply',
-    re: /(?:bitte\s+(?:fügen|senden|teilen|geben|kopieren|stellen)\s+Sie[^.\n]{0,60}(?:Markdown|MDX|übersetz|ins\s+Deutsche)|kein(?:en)?\s+(?:Text|Inhalt|Dokumentationsinhalt)[^.\n]{0,40}übersetz|Ich\s+(?:kann\s+das\s+leider\s+nicht\s+übersetzen|kann\s+diesen\s+Satz\s+gerne|muss\s+hier\s+ein\s+Problem\s+ansprechen|korrigiere\s+mich|sehe,\s+dass\s+der\s+Inhalt,\s+den\s+Sie\s+übersetzen)|Hier\s+ist\s+die\s+(?:korrigierte\s+)?Übersetzung\s*:|Korrigierte\s+Übersetzung\s*:|Hinweis:\s*Eine\s+wörtlichere)/i,
+    re: /bitte\s+(?:fügen|senden|teilen|geben|kopieren|stellen)\s+Sie[^.\n]{0,60}(?:Markdown|MDX|übersetz|ins\s+Deutsche)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Spanish (es) refusals and meta-commentary
+  {
+    label: 'German model reply',
+    re: /(?:kein(?:en)?\s+(?:Text|Inhalt|Dokumentationsinhalt)[^.\n]{0,40}übersetz|Ich\s+(?:kann\s+das\s+leider\s+nicht\s+übersetzen|kann\s+diesen\s+Satz\s+gerne[^.\n]{0,30}übersetz|muss\s+hier\s+ein\s+Problem\s+ansprechen|korrigiere\s+mich|sehe,\s+dass\s+der\s+Inhalt,\s+den\s+Sie\s+übersetzen)|Hinweis:\s*Eine\s+wörtlichere)/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Spanish (es) requests for text and refusals
   {
     label: 'Spanish model reply',
-    re: /(?:(?:por\s+favor,?\s+)?(?:pega|pegue|envía|envíe|proporciona|proporcione|comparte|comparta)\s+(?:el\s+)?(?:texto|contenido|bloque|documento)[^.\n]{0,60}(?:traduc|español|Markdown|MDX)|el\s+texto\s+que\s+(?:querías|deseas|quieres)\s+traducir|no\s+(?:hay|veo|incluye|contiene)\s+(?:ningún\s+)?texto\s+(?:para|a)\s+traducir|se\s+han\s+eliminado\s+las\s+instrucciones|Aquí\s+está\s+la\s+traducción\s*:|Traducción\s+corregida\s*:)/i,
+    re: /(?:(?:por\s+favor,?\s+)?(?:pega|pegue|envía|envíe|proporciona|proporcione|comparte|comparta)\s+(?:el\s+)?(?:texto|contenido|bloque|documento)[^.\n]{0,60}(?:traduc|español|Markdown|MDX)|el\s+texto\s+que\s+(?:querías|deseas|quieres)\s+traducir)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // French (fr) refusals and meta-commentary
+  {
+    label: 'Spanish model reply',
+    re: /(?:no\s+(?:hay|veo|incluye|contiene)\s+(?:ningún\s+)?texto\s+(?:para|a)\s+traducir|se\s+han\s+eliminado\s+las\s+instrucciones\s+de\s+la\s+solicitud)/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // French (fr) requests for text and refusals
   {
     label: 'French model reply',
-    re: /(?:(?:pourriez-vous|veuillez|merci\s+de)\s+(?:coller|fournir|envoyer|partager)[^.\n]{0,60}(?:traduire|français|Markdown|MDX)|je\s+n'ai\s+(?:reçu\s+que|pas\s+reçu)\s+(?:le\s+contenu|le\s+texte|l'intitulé)|je\s+ne\s+dispose\s+pas\s+du\s+texte|vous\s+n'avez\s+pas\s+(?:encore\s+)?fourni\s+le\s+texte|votre\s+message\s+ne\s+contient\s+que|aucun\s+contenu[^.\n]{0,25}à\s+traduire|Voici\s+la\s+traduction\s*:|Traduction\s+corrigée\s*:)/i,
+    re: /(?:pourriez-vous|veuillez|merci\s+de)\s+(?:coller|fournir|envoyer|partager)[^.\n]{0,60}(?:traduire|français|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Italian (it) refusals and meta-commentary
+  {
+    label: 'French model reply',
+    re: /(?:je\s+n'ai\s+(?:reçu\s+que|pas\s+reçu)\s+(?:le\s+contenu|le\s+texte|l'intitulé)[^.\n]{0,40}(?:traduire|Markdown|MDX)|je\s+ne\s+dispose\s+pas\s+du\s+texte[^.\n]{0,30}traduire|vous\s+n'avez\s+pas\s+(?:encore\s+)?fourni\s+le\s+texte[^.\n]{0,30}traduire|votre\s+message\s+ne\s+contient\s+que[^.\n]{0,40}(?:l'instruction|le\s+titre|le\s+mot|l'en-tête|traduire)|aucun\s+contenu[^.\n]{0,25}à\s+traduire)/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Italian (it) requests for text and refusals
   {
     label: 'Italian model reply',
-    re: /(?:(?:incolla|invia|inviami|fornisci|condividi)\s+(?:il\s+testo|la\s+stringa|il\s+contenuto|il\s+blocco)[^.\n]{0,60}(?:tradurr|italiano|Markdown|MDX)|il\s+testo\s+da\s+tradurre\s+non\s+è\s+stato|non\s+(?:c'è|vedo)\s+(?:alcun\s+)?testo\s+da\s+tradurre|il\s+tuo\s+messaggio\s+contiene\s+solo|Per\s+tradurre\s+questo\s+testo\s+in\s+italiano|Ecco\s+la\s+traduzione\s*:|Traduzione\s+corretta\s*:|Nota:\s*le\s+etichette\s+dell'interfaccia)/i,
+    re: /(?:incolla|invia|inviami|fornisci|condividi)\s+(?:il\s+testo|la\s+stringa|il\s+contenuto|il\s+blocco)[^.\n]{0,60}(?:tradurr|italiano|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Portuguese (pt-BR) refusals and meta-commentary
+  {
+    label: 'Italian model reply',
+    re: /(?:il\s+testo\s+da\s+tradurre\s+non\s+è\s+stato|non\s+(?:c'è|vedo)\s+(?:alcun\s+)?testo\s+da\s+tradurre|il\s+tuo\s+messaggio\s+contiene\s+solo[^.\n]{0,40}(?:l'istruzione|il\s+titolo|la\s+parola|l'intestazione|tradurre)|Per\s+tradurre\s+questo\s+testo\s+in\s+italiano|Nota:\s*le\s+etichette\s+dell'interfaccia[^.\n]{0,50}(?:non\s+tradott|in\s+inglese|regol))/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Portuguese (pt-BR) requests for text and refusals
   {
     label: 'Portuguese model reply',
-    re: /(?:(?:por\s+favor,?\s+)?(?:cole|envie|forneça|compartilhe)\s+(?:o\s+)?(?:texto|conteúdo|bloco|documento)[^.\n]{0,60}(?:traduz|português|Markdown|MDX)|você\s+(?:forneceu|enviou)\s+apenas\s+(?:a\s+palavra|o\s+título|o\s+texto|a\s+instrução|o\s+cabeçalho)|você\s+não\s+enviou\s+o\s+conteúdo|não\s+foi\s+fornecido\s+o\s+texto|não\s+(?:há|vejo)\s+texto\s+(?:para|a)\s+traduzir|No\s+Português\s*\(Brasil\),|Aqui\s+está\s+a\s+tradução\s*:|Tradução\s+corrigida\s*:)/i,
+    re: /(?:por\s+favor,?\s+)?(?:cole|envie|forneça|compartilhe)\s+(?:o\s+)?(?:texto|conteúdo|bloco|documento)[^.\n]{0,60}(?:traduz|português|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Dutch (nl) refusals and meta-commentary
+  {
+    label: 'Portuguese model reply',
+    re: /(?:você\s+(?:forneceu|enviou)\s+apenas\s+(?:a\s+palavra|o\s+título|a\s+instrução|o\s+cabeçalho)[^.\n]{0,50}(?:traduz|português|Markdown|MDX)|você\s+não\s+enviou\s+o\s+conteúdo[^.\n]{0,30}(?:traduz|traduç|Markdown|MDX)|não\s+foi\s+fornecido\s+o\s+texto[^.\n]{0,30}(?:traduz|traduç)|não\s+(?:há|vejo)\s+texto\s+(?:para|a)\s+traduzir|No\s+Português\s*\(Brasil\),)/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Dutch (nl) requests for text and refusals
   {
     label: 'Dutch model reply',
-    re: /(?:(?:plak|stuur|deel|geef)[^.\n]{0,40}(?:tekst|inhoud|titel|label|blok|document)[^.\n]{0,60}(?:vertalen|Nederlands|Dutch|Markdown|MDX)|het\s+is\s+niet\s+duidelijk\s+welk|het\s+bericht\s+bevat\s+geen\s+tekst|je\s+hebt\s+de\s+tekst\s+nog\s+niet|het\s+originele\s+Engelse\s+bericht\s+is\s+ontbrekend|ik\s+zie\s+geen\s+Markdown|geen\s+tekst\s+om\s+te\s+vertalen|Hier\s+is\s+de\s+vertaling\s*:|Gecorrigeerde\s+vertaling\s*:)/i,
+    re: /(?:plak|stuur|deel|geef)[^.\n]{0,40}(?:tekst|inhoud|titel|label|blok|document)[^.\n]{0,60}(?:vertalen|Nederlands|Dutch|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Polish (pl) refusals and meta-commentary
+  {
+    label: 'Dutch model reply',
+    re: /(?:het\s+is\s+niet\s+duidelijk\s+welk[^.\n]{0,40}(?:tekst|inhoud|blok|fragment|document)[^.\n]{0,30}vertalen|het\s+bericht\s+bevat\s+geen\s+tekst[^.\n]{0,30}(?:om\s+te\s+vertalen|voor\s+vertaling)|je\s+hebt\s+(?:de\s+tekst[^.\n]{0,30}vertalen[^.\n]{0,20}nog\s+niet|nog\s+geen\s+tekst[^.\n]{0,20}vertalen)|het\s+originele\s+Engelse\s+bericht\s+is\s+ontbrekend|ik\s+zie\s+geen\s+Markdown|geen\s+tekst\s+om\s+te\s+vertalen)/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Polish (pl) requests for text and refusals
   {
     label: 'Polish model reply',
-    re: /(?:(?:proszę\s+(?:wkleić|podać|przesłać|wysłać|udostępnić|o\s+podanie)|wklej\s+(?:tekst|go))[^.\n]{0,60}(?:przetłumacz|polski|Markdown|MDX)|podane\s+zdanie\s+nie\s+zawiera|brak\s+tekstu\s+do\s+przetłumaczenia|w\s+Twojej\s+wiadomości\s+znajduje\s+się\s+jedynie|Przetłumaczony\s+tekst\s*:|Poprawione\s+tłumaczenie\s*:|Oto\s+tłumaczenie\s*:)/i,
+    re: /(?:proszę\s+(?:wkleić|podać|przesłać|wysłać|udostępnić|o\s+podanie)|wklej\s+(?:tekst|go))[^.\n]{0,60}(?:przetłumacz|polski|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Vietnamese (vi) refusals and meta-commentary
+  {
+    label: 'Polish model reply',
+    re: /(?:podane\s+zdanie\s+nie\s+zawiera[^.\n]{0,40}(?:tekstu|treści)[^.\n]{0,30}przetłumaczen|brak\s+tekstu\s+do\s+przetłumaczenia|w\s+Twojej\s+wiadomości\s+znajduje\s+się\s+jedynie[^.\n]{0,40}(?:instrukcj|nagłów|tytuł|słow|przetłumaczen))/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Vietnamese (vi) requests for text and refusals
   {
     label: 'Vietnamese model reply',
-    re: /(?:(?:vui\s+lòng|hãy)\s+(?:dán|gửi|cung\s+cấp|chia\s+sẻ)[^.\n]{0,60}(?:cần\s+dịch|để\s+dịch|muốn\s+dịch|dịch\s+sang|Tiếng\s+Việt|Markdown|MDX)|bạn\s+chưa\s+cung\s+cấp\s+nội\s+dung|không\s+(?:có|thấy)\s+(?:nội\s+dung|văn\s+bản)\s+(?:nào\s+)?(?:để|cần)\s+dịch|tin\s+nhắn\s+của\s+bạn\s+chỉ\s+có|tôi\s+rất\s+sẵn\s+lòng\s+dịch|Lưu\s+ý:\s*Đoạn\s+văn\s+bản\s+bạn\s+cung\s+cấp|Bản\s+dịch\s+đã\s+sửa\s*:|Dưới\s+đây\s+là\s+bản\s+dịch\s*:)/i,
+    re: /(?:vui\s+lòng|hãy)\s+(?:dán|gửi|cung\s+cấp|chia\s+sẻ)[^.\n]{0,60}(?:cần\s+dịch|để\s+dịch|muốn\s+dịch|dịch\s+sang|Tiếng\s+Việt|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Turkish (tr) refusals and meta-commentary
+  {
+    label: 'Vietnamese model reply',
+    re: /(?:bạn\s+chưa\s+cung\s+cấp\s+nội\s+dung[^.\n]{0,20}(?:cần|để)\s+dịch|không\s+(?:có|thấy)\s+(?:nội\s+dung|văn\s+bản)\s+(?:nào\s+)?(?:để|cần)\s+dịch|tin\s+nhắn\s+của\s+bạn\s+chỉ\s+(?:có|chứa)[^.\n]{0,40}(?:hướng\s+dẫn|tiêu\s+đề|từ|(?:cần|để)\s+dịch)|tôi\s+rất\s+sẵn\s+lòng\s+dịch|Lưu\s+ý:\s*Đoạn\s+văn\s+bản\s+bạn\s+cung\s+cấp[^.\n]{0,40}(?:dịch|chỉ|ngắn|không))/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Turkish (tr) requests for text and refusals
   {
     label: 'Turkish model reply',
-    re: /(?:lütfen[^.\n]{0,40}(?:yapıştır|gönder|paylaş|sağla|ver)[^.\n]{0,40}(?:çevir|Türkçe|Markdown|MDX)|lütfen\s+çevir[^.\n]{0,40}(?:paylaş|gönder|yapıştır)|metni\s+verilmedi|bu\s+mesajda\s+çevrilecek|çevrilecek\s+(?:metin|içerik)\s+(?:yok|bulunmuyor|verilmedi)|mesajınız\s+(?:yalnızca|sadece)|ile\s+ilgili\s+doğrudan\s+çeviri\s*:|yalnızca\s+çeviri\s+veriyorum|Türkçe\s+çeviri\s*:|Düzeltilmiş\s+çeviri\s*:|Çevirisi\s*:)/i,
+    re: /(?:lütfen[^.\n]{0,40}(?:yapıştır|gönder|paylaş|sağla|ver)[^.\n]{0,40}(?:çevir|Türkçe|Markdown|MDX)|lütfen\s+çevir[^.\n]{0,40}(?:paylaş|gönder|yapıştır))/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Indonesian (id) refusals and meta-commentary
+  {
+    label: 'Turkish model reply',
+    re: /(?:bu\s+mesajda\s+çevrilecek|çevrilecek\s+(?:metin|içerik)\s+(?:yok|bulunmuyor|verilmedi)|mesajınız\s+(?:yalnızca|sadece)[^.\n]{0,40}(?:talimat|başlık|kelime|çevir)|ile\s+ilgili\s+doğrudan\s+çeviri\s*:|yalnızca\s+çeviri\s+veriyorum)/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Indonesian (id) requests for text and refusals
   {
     label: 'Indonesian model reply',
-    re: /(?:(?:silakan|mohon)\s+(?:tempel|tempelkan|kirim|kirimkan|bagikan|berikan)[^.\n]{0,60}(?:terjemah|Bahasa\s+Indonesia|Markdown|MDX)|anda\s+belum\s+menyertakan\s+teks|saya\s+tidak\s+(?:dapat|bisa)\s+(?:melihat|menemukan)\s+teks|saya\s+tidak\s+memiliki\s+teks\s+yang\s+(?:perlu|ingin)\s+diterjemahkan|saya\s+perlu\s+(?:contoh\s+)?teks[^.\n]{0,30}diterjemahkan|pesan\s+anda\s+hanya\s+berisi|Terjemahan\s+yang\s+diperbaiki\s*:|Berikut\s+terjemahannya\s*:)/i,
+    re: /(?:silakan|mohon)\s+(?:tempel|tempelkan|kirim|kirimkan|bagikan|berikan)[^.\n]{0,60}(?:terjemah|Bahasa\s+Indonesia|Markdown|MDX)/i,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Chinese (zh) refusals and meta-commentary
+  {
+    label: 'Indonesian model reply',
+    re: /(?:anda\s+belum\s+menyertakan\s+teks[^.\n]{0,30}diterjemahkan|saya\s+tidak\s+(?:dapat|bisa)\s+(?:melihat|menemukan)\s+teks[^.\n]{0,30}diterjemahkan|saya\s+tidak\s+memiliki\s+teks\s+yang\s+(?:perlu|ingin)\s+diterjemahkan|saya\s+perlu\s+(?:contoh\s+)?teks[^.\n]{0,30}diterjemahkan|pesan\s+anda\s+hanya\s+berisi[^.\n]{0,40}(?:instruksi|judul|kata|diterjemahkan))/i,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Chinese (zh) requests for text and refusals
   {
     label: 'Chinese model reply',
-    re: /(?:请(?:粘贴|提供|发送|输入|附上)[^。\n]{0,25}(?:需要翻译|要翻译|待翻译|翻译成|简体中文|Markdown|MDX)|(?:没有|未)(?:提供|包含|附带|看到|收到)[^。\n]{0,20}(?:要|需|待)?翻译的?(?:文本|内容)|您的消息(?:只|仅)包含|需要翻译的(?:文本|内容)(?:缺失|为空|未包含)|(?:修正后的翻译|更正后的翻译|翻译如下|以下是翻译)[：:])/,
+    re: /请(?:粘贴|提供|发送|输入|附上)[^。\n]{0,25}(?:需要翻译|要翻译|待翻译|翻译成|简体中文|Markdown|MDX)/,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Japanese (ja) refusals and meta-commentary
+  {
+    label: 'Chinese model reply',
+    re: /(?:(?:没有|未)(?:提供|包含|附带|看到|收到)[^。\n]{0,20}(?:要|需|待)?翻译的?(?:文本|内容)|您的消息(?:只|仅)包含[^。\n]{0,25}(?:指令|提示|标题|翻译)|需要翻译的(?:文本|内容)(?:缺失|为空|未包含))/,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Japanese (ja) requests for text and refusals
   {
     label: 'Japanese model reply',
-    re: /(?:(?:翻訳(?:したい|する|すべき)|訳したい)(?:テキスト|文章|内容|ドキュメント)を?(?:貼り付け|ペースト|入力|送信|提供|共有)|(?:Markdown|MDX)[^。\n]{0,20}(?:貼り付け|ペースト|入力|送信|提供)してください|翻訳(?:する|すべき)(?:テキスト|内容)が(?:ありません|含まれていません|見当たりません|不足)|の日本語訳\s*[:：]|次の(?:文章|内容)を日本語に翻訳|LibreChatのドキュメントを翻訳するにあたり|修正(?:された|後の)翻訳)/,
+    re: /(?:(?:翻訳(?:したい|する|すべき)|訳したい)(?:テキスト|文章|内容|ドキュメント)を?(?:貼り付け|ペースト|入力|送信|提供|共有)|(?:Markdown|MDX)[^。\n]{0,20}(?:貼り付け|ペースト|入力|送信|提供)してください)/,
+    sourceAllow: sourceMentionsTranslationInput,
   },
-  // Korean (ko) refusals and meta-commentary
+  {
+    label: 'Japanese model reply',
+    re: /(?:翻訳(?:する|すべき)(?:テキスト|内容)が(?:ありません|含まれていません|見当たりません|不足)|LibreChatのドキュメントを翻訳するにあたり)/,
+    sourceAllow: SOURCE_REFUSAL_RE,
+  },
+  // Korean (ko) requests for text and refusals
   {
     label: 'Korean model reply',
-    re: /(?:(?:번역할|번역하실|번역하고자\s*하는)\s*(?:텍스트|내용|문서|문장)[^.\n]{0,20}(?:붙여넣|입력|보내|제공|공유|없|포함되지)|본문이\s*실제로\s*포함되지\s*않았습니다|번역할\s*문서\s*내용이\s*포함되어\s*있지\s*않습니다|다음\s*문장을\s*한국어로\s*번역하면|수정된\s*번역\s*:)/,
+    re: /(?:번역할|번역하실|번역하고자\s*하는)\s*(?:텍스트|내용|문서|문장)[^.\n]{0,20}(?:붙여넣|입력|보내|제공|공유)/,
+    sourceAllow: sourceMentionsTranslationInput,
+  },
+  {
+    label: 'Korean model reply',
+    re: /(?:(?:번역할|번역하실|번역하고자\s*하는)\s*(?:텍스트|내용|문서|문장)[^.\n]{0,20}(?:없|포함되지)|번역할\s*문서\s*내용이\s*포함되어\s*있지\s*않습니다)/,
+    sourceAllow: SOURCE_REFUSAL_RE,
   },
 ]
 
+function sourceAllowsPattern(
+  source: string,
+  allow?: RegExp | ((source: string) => boolean),
+): boolean {
+  if (!allow) return false
+  return typeof allow === 'function' ? allow(source) : allow.test(source)
+}
+
 function detectModelReply(source: string, output: string): string | undefined {
-  for (const { label, re } of MODEL_REPLY_PATTERNS) {
-    if (re.test(output) && !re.test(source)) {
+  for (const { label, re, sourceAllow } of MODEL_REPLY_PATTERNS) {
+    if (re.test(output) && !re.test(source) && !sourceAllowsPattern(source, sourceAllow)) {
       return `looks like a model reply (${label})`
     }
   }
@@ -437,5 +568,28 @@ export function validateTranslation(
   const outCorpus = corpus(out)
   const structural = validatePreservedParts(src.content, out.content, srcCorpus, outCorpus, true)
   if (!structural.ok) return structural
+
+  // Check frontmatter values and body segments against their own English source
+  // counterparts so a legitimate translation instruction in one paragraph cannot
+  // exempt a model reply in an unrelated paragraph of the same page.
+  for (const key of TRANSLATED_FRONTMATTER_KEYS) {
+    const srcVal = src.data[key]
+    const outVal = out.data[key]
+    if (typeof srcVal === 'string' && typeof outVal === 'string') {
+      const fmCheck = checkReplyGuards(srcVal, outVal, false)
+      if (!fmCheck.ok) return fmCheck
+    }
+  }
+
+  const srcTrans = segmentMarkdown(src.content).filter((s) => s.kind === 'translatable')
+  const outTrans = segmentMarkdown(out.content).filter((s) => s.kind === 'translatable')
+  if (srcTrans.length === outTrans.length) {
+    for (let i = 0; i < srcTrans.length; i++) {
+      const segCheck = checkReplyGuards(srcTrans[i].text, outTrans[i].text, false)
+      if (!segCheck.ok) return segCheck
+    }
+    return { ok: true }
+  }
+
   return checkReplyGuards(srcCorpus, outCorpus, false)
 }
