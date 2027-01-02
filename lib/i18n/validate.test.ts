@@ -681,13 +681,31 @@ describe('product and version number preservation', () => {
         'Use Node.js 24.',
         'Utilisez Node.js version 20.',
         'block',
-        /product version missing \(node\)/i,
+        /product version changed \(node\)/i,
+      ],
+      [
+        'Use Node.js 24.',
+        'Utilisez Node.js version 24 ou Node.js version 20.',
+        'block',
+        /product version added \(node\)/i,
+      ],
+      [
+        'Use Node.js version 24.',
+        'Use Node.js version 20.',
+        'block',
+        /product version changed \(node\)/i,
       ],
       [
         'Use Node.js 24.',
         'Utilisez Node.js version 24 hours.',
         'block',
         /product version missing \(node\)/i,
+      ],
+      [
+        'Compatible Sonnet and Opus IDs at version 4.6 or later.',
+        'Kompatybilne identyfikatory Sonnet i Opus w wersji 3.5 lub nowszej.',
+        'block',
+        /product version added \(opus\)/i,
       ],
     ]
 
@@ -807,6 +825,27 @@ describe('product and version number preservation', () => {
       [
         'Requires Docker Compose 2.24.4 or later.',
         'Wymaga Docker Compose w wersji 2.24.4 lub nowszej.',
+        'block',
+      ],
+      // Two independent phrasing moves in the same block reconcile before replacement checks
+      [
+        'Requires DocumentDB versions before 8.0.2 and Docker Compose 2.24.4.',
+        '需要 DocumentDB 8.0.2 之前的版本和 Docker Compose 版本 2.24.4。',
+        'block',
+      ],
+      [
+        'Requires DocumentDB versions before 8.0.2 and Docker Compose 2.24.4.',
+        '需要 DocumentDB 8.0.2 之前的版本和 Docker Compose（2.24.4）。',
+        'block',
+      ],
+      [
+        'Compatible Sonnet and Opus IDs at version 4.6 or later.',
+        'Kompatybilne identyfikatory Sonnet i Opus w wersji 4.6 lub nowszej.',
+        'block',
+      ],
+      [
+        'This includes direct DeepSeek and Mistral connections in v0.9.0.',
+        'Dotyczy to także bezpośrednich połączeń z DeepSeek i Mistral w wersji v0.9.0.',
         'block',
       ],
       // European thousands-grouped millions are not bare 3-part semver tags
