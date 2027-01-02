@@ -426,6 +426,7 @@ const FAMILY_LIST_SEP =
   `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*)?${CJK_LIST_CONJUNCTION}[ \\t]*` +
   `|[ \\t]*(?:,[ \\t]+|[、，][ \\t]*))`
 const PARENT_PREFIX = PARENT_FAMILY_ALT ? `(?:(?:${PARENT_FAMILY_ALT})[ \\t]+)?` : ''
+const INLINE_CODE_FAMILY_RE = new RegExp(`^${PARENT_PREFIX}(?:${FAMILY_ALT})$`, 'i')
 const LEADING_COORDINATED_FAMILIES_RE = new RegExp(
   `(?<![A-Za-z0-9_])((?:${PARENT_PREFIX}(?:${FAMILY_ALT})${FAMILY_LIST_SEP}){1,4}${PARENT_PREFIX})$`,
   'i',
@@ -474,7 +475,7 @@ const HYPHEN_MINOR_RE = new RegExp(`^-(\\d{1,2}(?:${PRERELEASE_SUFFIX})?)${VERSI
 // (such as Korean copula `GPT-5일 경우` / `GPT-5일 때`) and compound nouns
 // (such as Japanese `GPT-5日本語` / `GPT-5分野`) never discard model versions.
 const QUANTITY_UNIT_RE =
-  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)b|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?|tokens?|chars?|characters?)(?![\p{Script=Latin}\d])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tagen?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|小时|時間|시간|分钟|分間|日間|天(?:(?![\p{Script=Han}])|[后後前以内的之間间期数數过過保到])|日(?:(?![\p{Script=Han}])|[間後前以内目分超未])|分(?:(?![\p{Script=Han}])|[钟鐘間间後后前以内])|秒(?:(?![\p{Script=Han}])|[間间後后前以内的])|일(?:(?:간|마다|부터|까지|씩|짜리|째|의|을|에|로|은|도|만|이|인)|과(?![\p{Script=Hangul}])|(?=$|[\r\n.,;:!?)\]}"'»」』）)】》、。，；：！？/])|[ \t]+(?:TTL(?![\p{Script=Latin}\d])|동안|이내|이하|미만|초과|이후|이전|만에|정도|가량|보관|유지|만료|(?:후|뒤|전|내|간|이상)(?:(?![\p{Script=Hangul}])|에|의|부터|까지|으로|은|는|이|가|을|를|도|만))))/iu
+  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)b|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?)(?![\p{Script=Latin}\d])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tagen?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|小时|時間|시간|分钟|分間|日間|天(?:(?![\p{Script=Han}])|[后後前以内的之間间期数數过過保到])|日(?:(?![\p{Script=Han}])|[間後前以内目分超未])|分(?:(?![\p{Script=Han}])|[钟鐘間间後后前以内])|秒(?:(?![\p{Script=Han}])|[間间後后前以内的])|일(?:(?:간|마다|부터|까지|씩|짜리|째|의|을|에|로|은|도|만|이|인)|과(?![\p{Script=Hangul}])|(?=$|[\r\n.,;:!?)\]}"'»」』）)】》、。，；：！？/])|[ \t]+(?:TTL(?![\p{Script=Latin}\d])|동안|이내|이하|미만|초과|이후|이전|만에|정도|가량|보관|유지|만료|(?:후|뒤|전|내|간|이상)(?:(?![\p{Script=Hangul}])|에|의|부터|까지|으로|은|는|이|가|을|를|도|만))))/iu
 
 // Case-sensitive quantity units whose lowercase spellings collide with ordinary
 // words (French `Mo`/`Go`/`Ko`/`To`, byte `B`, German singular `Tag`).
@@ -587,8 +588,12 @@ function normalizeSoftLineBreaks(text: string): string {
 
 function stripNonProseForVersions(text: string): string {
   const withoutNonProse = stripFencedBlocks(text.replaceAll('\r\n', '\n'))
-    // Inline code is already validated byte-for-byte by `collectInlineCode`.
-    .replaceAll(/`[^`\n]+`/g, ' ')
+    // Inline code is already validated byte-for-byte by `collectInlineCode`,
+    // except a bare code-formatted product name (`Use \`Node.js\` 24.`) whose
+    // prose version sits outside the backticks and still needs family context.
+    .replaceAll(/`([^`\n]+)`/g, (_, inner: string) =>
+      INLINE_CODE_FAMILY_RE.test(inner.trim()) ? inner.trim() : ' ',
+    )
     // Pinned Fumadocs heading anchors (`[#gpt-56-...]`, `[#gemini-4-output-limits]`)
     // are slugs added to translated headings, not prose product names.
     .replaceAll(/\[#[^\]]+\]/g, ' ')
@@ -621,10 +626,21 @@ function normalizeVersionToken(raw: string): string {
   return lower.startsWith('v') ? lower.slice(1) : lower
 }
 
-function isQuantityNumber(rawVer: string, after: string): boolean {
+// Additional nouns that mark a quantity in coordinated continuations
+// (`Use GPT-5 and 2.5 tokens.`) without discarding attributive model phrases
+// (`GPT-5 tokens are cheaper.`, `Sonnet 5 tokens`).
+const LIST_ONLY_QUANTITY_UNIT_RE =
+  /^(?:[ \t-]+)(?:tokens?|chars?|characters?)(?![\p{Script=Latin}\d])/iu
+
+// European thousands-grouped integers (`2.000`, `128.000`, `1.048.576`).
+const THOUSANDS_GROUPED_RE = /^\d{1,3}(?:\.\d{3})+$/
+
+function isQuantityNumber(rawVer: string, after: string, inContinuation = false): boolean {
+  if (!/^\d+(?:\.\d+)?$/.test(rawVer)) return false
   return (
-    /^\d+(?:\.\d+)?$/.test(rawVer) &&
-    (QUANTITY_UNIT_RE.test(after) || QUANTITY_UNIT_CASE_RE.test(after))
+    QUANTITY_UNIT_RE.test(after) ||
+    QUANTITY_UNIT_CASE_RE.test(after) ||
+    (inContinuation && LIST_ONLY_QUANTITY_UNIT_RE.test(after))
   )
 }
 
@@ -769,7 +785,15 @@ function extractProductVersionsFromCleaned(cleaned: string): {
       }
 
       const ver = normalizeVersionToken(rawVer)
-      if (isQuantityNumber(rawVer, cleaned.slice(cursor))) continue
+      // Tightly hyphenated or concatenated model names (`GPT-5`, `GPT5`) are
+      // explicit versions, not product-adjacent measurements (`MongoDB 16 MB`).
+      const tightModelSep = sep.trim() === '-' || sep === ''
+      if (
+        !tightModelSep &&
+        (THOUSANDS_GROUPED_RE.test(rawVer) || isQuantityNumber(rawVer, cleaned.slice(cursor)))
+      ) {
+        continue
+      }
 
       // Rebind legacy parent+version+subfamily spellings (`Claude 3.5 Haiku`,
       // `claude-3-5-sonnet`) to the named subfamily so they normalize identically
@@ -797,9 +821,15 @@ function extractProductVersionsFromCleaned(cleaned: string): {
         const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4] ?? cont[5]
         const nextVer = normalizeVersionToken(nextRaw)
         const after = cleaned.slice(nextEnd)
-        // Ignore bare 3+-digit integers (such as years) or quantity-unit numbers
-        // (both integer and decimal, e.g. `Use GPT-5 and 2.5 hours of compute.`).
-        if (/^\d{3,}$/.test(nextVer) || isQuantityNumber(nextRaw, after)) break
+        // Ignore bare 3+-digit integers (such as years), European thousands-grouped
+        // numbers (`2.000`, `128.000`), or quantity-unit numbers (`2.5 hours`).
+        if (
+          /^\d{3,}$/.test(nextVer) ||
+          THOUSANDS_GROUPED_RE.test(nextRaw) ||
+          isQuantityNumber(nextRaw, after, true)
+        ) {
+          break
+        }
         // A bare integer after a conjunction (`Use GPT-5 and 2 other models.`) is
         // often a coordinated count rather than a second version unless we are
         // already in a numeric list or the trailing context confirms a version.

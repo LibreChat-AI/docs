@@ -846,6 +846,13 @@ describe('product and version number preservation', () => {
         'block',
         /product version changed \(opus\)/i,
       ],
+      [
+        'GPT-5 tokens are cheaper.',
+        'GPT-4 tokens are cheaper.',
+        'block',
+        /product version changed \(gpt\)/i,
+      ],
+      ['Use `Node.js` 24.', 'Verwende `Node.js` 20.', 'block', /product version changed \(node\)/i],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -1061,6 +1068,9 @@ describe('product and version number preservation', () => {
         'block',
       ],
       ['Use GPT-5 and 2,000 tokens.', 'Verwende GPT-5 und 2.000 Token.', 'block'],
+      ['GPT-5 tokens are cheaper.', 'Les jetons de GPT-5 coûtent moins cher.', 'block'],
+      ['Sonnet 5 tokens are cheaper.', 'Les jetons de Sonnet 5 coûtent moins cher.', 'block'],
+      ['Use `Node.js` 24.', 'Verwende `Node.js` 24.', 'block'],
       [
         'MongoDB 1.5 GB storage quota applies.',
         'Es gilt ein Speicherlimit von 1,5 GB für MongoDB.',
@@ -1175,6 +1185,8 @@ describe('product and version number preservation', () => {
     expect(collectProductVersions('Use GPT-5 and 2.5 hours of compute.')).toEqual(['gpt:5'])
     expect(collectProductVersions('Verwende GPT-5 und 2,5 Stunden Rechenzeit.')).toEqual(['gpt:5'])
     expect(collectProductVersions('Use GPT-5 and 2,000 tokens.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('GPT-5 tokens are cheaper.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Use `Node.js` 24.')).toEqual(['node:24'])
     expect(collectProductVersions('使用 20 和 22 版本的 Node.js。')).toEqual(['node:20', 'node:22'])
   })
 
