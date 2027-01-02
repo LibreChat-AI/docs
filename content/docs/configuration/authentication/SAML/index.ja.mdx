@@ -1,33 +1,87 @@
 ---
 title: 概要
-icon: BookOpen
-description: LibreChatでSAMLを設定する方法
+seoTitle: LibreChat向けSAMLシングルサインオン(SSO)
+icon: Shield
+description: >-
+  LibreChatにおけるSAMLシングルサインオン(SSO)の設定：安定したID紐付け、サインインリクエスト、Entra
+  IDのエラー、証明書形式、および表示ユーザー名
 ---
 
 ## 概要 [#overview]
 
 SAML (Security Assertion Markup Language) は、シングルサインオン (SSO) を可能にする広く利用されている認証プロトコルです。ユーザーは一度 Identity Provider (IdP) で認証を行うことで、再度ログインすることなく複数のサービスにアクセスできるようになります。
 
+SAML は、空のサーバーであっても `USER` アカウントを作成します。最初の管理者の設定方法については、[最初の管理者の設定方法](/docs/configuration/access_control#first-administrator) を参照してください。
+
+| Identity provider | Setup guide |
+| --- | --- |
+| Auth0 | [Auth0 with SAML](/docs/configuration/authentication/SAML/auth0) |
+| SAML 2.0 に対応するその他のプロバイダー | このページの設定、および [SAML の変数](/docs/configuration/dotenv#saml) |
+| OpenID Connect を使用する Microsoft Entra ID、Keycloak、Authentik、Authelia、AWS Cognito | [OAuth2 と OpenID Connect](/docs/configuration/authentication/OAuth2-OIDC) |
+
 <Callout type="warning" title="SLO (Single Logout) はサポートされていません">
 この実装では、シングルログアウト (SLO) はサポートされていません。
 </Callout>
 
-<Callout type="warning" title="OpenIDとSAMLの相互排他">
-OpenID認証が有効な場合、SAML認証は自動的に無効になります。
+<Callout type="warning" title="OpenIDとSAMLの併用">
+OpenID ConnectとSAMLの両方が設定されている場合、サインインページには OpenID Connect のボタンのみが表示されます。
 
-一度に有効にできる認証方法は1つだけです。
+SAMLは有効のままで、`/oauth/saml` も引き続き直接利用できます。
 </Callout>
+
+## Stable Identity Binding [#stable-identity-binding]
+
+LibreChatは、SAMLアカウントを可変のメールアドレスではなく、アサーションの不変なNameIDに紐付けます。初回ログイン時は、既存のSAMLアカウントをメールアドレスで照合してそのNameIDを記録できますが、その後のログインでは同じNameIDを提示する必要があります。メールクレームが一致する場合であっても、既存のアカウントは異なるNameIDでのログインを拒否します。
+
+既に別のプロバイダー(ローカル、OpenID、LDAPアカウントなど)で同じメールアドレスのアカウントが存在する場合、SAMLによるサインインは拒否され(`AUTH_FAILED`)、既存のアカウントは変更されないままになります。
+
+IdPから安定した形式を要求し、必要に応じてそのエンティティIDを固定します：
+
+```env
+SAML_NAME_ID_FORMAT=urn:oasis:names:tc:SAML:2.0:nameid-format:persistent
+SAML_IDP_ISSUER=https://idp.example.com
+```
+
+`SAML_NAME_ID_FORMAT` は、認証リクエストで要求される形式を制御します。Persistent NameID が推奨されます。LibreChat は設定内の transient 形式を拒否し、NameID が transient であると識別されるアサーションを拒否します。`SAML_IDP_ISSUER` が設定されている場合、アサーションの発行者は完全に一致する必要があります。発行者が欠落しているか異なる場合は拒否されます。
+
+プロファイルおよびドメインポリシーのチェックには、引き続きメールアドレスが必要です。デプロイメントおよびテナントで許可されたメールドメインポリシーは、ログインのたびに適用されます。これらは、安定したNameIDバインディングを置き換えるものではありません。
+
+メールクレーム（`SAML_EMAIL_CLAIM` または `email`）は、単一の有効なメールアドレスを提供する必要があります（同一アドレスの繰り返しも可）。クレームが存在しない、無効である、または異なる複数のアドレスを含む場合、NameID で既に一致していないユーザーの初回サインインは失敗します（`AUTH_FAILED`）。表示名およびユーザー名のクレームは、文字列配列の値を結合し、文字列以外のオブジェクトは無視します。
+
+## サインインリクエスト [#sign-in-requests]
+
+すべての SAML サインインは LibreChat から開始しなければなりません。LibreChat は、それを開始したブラウザに紐付けられた一回限りのログインリクエストを作成し、そのリクエストに対する応答である場合にのみ署名付きアサーションを受け入れます。このリクエストはアカウントの作成やセッションの発行が行われる前に一度だけ消費(claim)されるため、再送されたアサーションは拒否されます。
+
+- **IdP-initiated(未募集)サインインは拒否されます。** ユーザーが識別子プロバイダー(IdP)のダッシュボードのタイルから LibreChat を開く場合は、タイルの指定先を LibreChat の SAML ログイン `${DOMAIN_SERVER}/oauth/saml` に変更し、サインインを LibreChat 側から開始するようにしてください。
+- **IdP が別のサイトから POST で戻ってくる場合は、HTTPS を使用してください。** コールバックは保護されたログイン Cookie(`SameSite=None`)に依存しており、ブラウザはこの Cookie をクロスサイトの POST で HTTPS 接続の場合にのみ送信します。
+- **Redis でサインイン保留中の情報を複数のレプリカ間で共有する。** [Redis](/docs/configuration/redis) を有効にすると、あるレプリカが開始したサインインを、別のレプリカが完了させることができます。Redis を使用しない場合、保留中のサインインは各プロセス内に保持され、その数は [`registration.samlPendingRequests`](/docs/configuration/librechat_yaml/object_structure/config#registration) によって上限が設定されるため、IdP はユーザーを同じレプリカに戻す必要があります。
+
+v0.9.0 以降のリリースにおける `SAML_CALLBACK_URL` と `DOMAIN_SERVER` の組み合わせ方については、[コールバック URL](/docs/configuration/authentication/OAuth2-OIDC#callback-urls)を参照してください。
+
+## Microsoft Entra ID: AADSTS75011 と MFA または FIDO2 [#microsoft-entra-id-aadsts75011-with-mfa-or-fido2]
+
+デフォルトでは、LibreChat のサインインリクエストは、保護されたトランスポート経由でのパスワードサインインを要求します(`PasswordProtectedTransport`、完全一致)。ユーザーが MFA、FIDO2 セキュリティキー、スマートカードなど、別の方法で Microsoft Entra ID にサインインしていた場合、Entra ID はリクエストを拒否し、エラー `AADSTS75011` を返します。
+
+認証コンテキストをリクエストに含めないようにするには、以下を設定してから LibreChat を再起動してください:
+
+```env
+SAML_DISABLE_REQUESTED_AUTHN_CONTEXT=true
+```
+
+Entra ID はサインイン方法を選択するため、その独自のポリシーによって受け入れられる方法が決まります。この設定は通常の SAML サインインと管理者用の SAML サインインの両方に適用され、LibreChat による応答の検証方法は変更しません。
 
 ## 環境変数に基づく認証方法の有効化 [#authentication-method-activation-based-on-environment-variables]
 
-以下の表は、環境変数の設定に応じてどの認証方法が有効になるかを示しています：
+以下の表は、環境変数の設定に応じてどのサインインボタンが表示されるかを示しています。
 
-|   OIDC   |   SAML   | 有効な認証方法 |
-| -------- | -------- | ---------------------------- |
-| ✅Enabled  | ❌Disabled | OpenID Connect (OIDC)        |
-| ❌Disabled | ✅Enabled  | SAML                         |
-| ✅Enabled  | ✅Enabled  | OpenID Connect (OIDC)        |
-| ❌Disabled | ❌Disabled | 認証は有効ではありません    |
+| OIDC | SAML | サインインページのボタン |
+| ---- | ---- | ---------------------- |
+| ✅有効 | ❌無効 | OpenID Connect (OIDC) |
+| ❌無効 | ✅有効 | SAML |
+| ✅有効 | ✅有効 | OpenID Connect (OIDC) ボタンのみ（`/oauth/saml` は引き続き直接利用可能） |
+| ❌無効 | ❌無効 | なし |
+
+v0.9.0 以降のリリースでは、OpenID Connect には `OPENID_SCOPE` の設定も必要です。これが設定されていない場合、OpenID ボタンは表示されず、SAML が設定されていれば SAML ボタンが表示されます。v0.9.0 では、`OPENID_SCOPE` を省略すると、OpenID が起動しなかった場合でも SAML ボタンが非表示になっていました。
 
 ## SAML 証明書の形式と設定 [#saml-certificate-format-and-configuration]
 
@@ -72,7 +126,7 @@ SAML_CERT="MIICizCCAfQCCQCY8tKaMc0BMjANBgkqh...W=="
 SAML_CERT="-----BEGIN CERTIFICATE-----\nMIIDazCCAlOgAwIBAgIUKhXaFJGJJPx466rl...\n-----END CERTIFICATE-----\n"
 ```
 
-この形式は、PEM構造全体を保持したまま .env ファイルで証明書を設定する場合に便利です。
+このフォーマットは、ローダーが `\n` を改行に展開し、PEM構造を完全に保持するダブルクォート形式の `.env` ファイルで証明書を設定する場合に便利です。`.env` の解析を介さずにシェルやコンテナ環境で `SAML_CERT` を直接渡す場合は、実際の改行、ファイルパス、または1行のBase64形式を代わりに使用してください。
 
 ### 証明書の形式要件 [#certificate-format-requirements]
 - 証明書は**常にPEM形式である必要があります**（Base64エンコードされたX.509証明書）。
@@ -83,44 +137,43 @@ SAML_CERT="-----BEGIN CERTIFICATE-----\nMIIDazCCAlOgAwIBAgIUKhXaFJGJJPx466rl...\
 詳細については、[node-saml documentation](https://github.com/node-saml/node-saml/tree/master?tab=readme-ov-file#configuration-option-idpcert) を参照してください。
 
 
-## SAML属性に基づく表示ユーザー名の決定フロー [#display-username-determination-flow-based-on-saml-attributes]
+## SAML 属性からの表示名およびユーザー名の決定 [#display-name-and-username-determination-from-saml-attributes]
 
-![auth0-1](/images/docs/configuration/authentication/SAML/username.png)
-
-SAML認証において、表示されるユーザー名は以下のフローに従って決定されます。
+LibreChat は SAML 属性から、ユーザーの表示名 (`name`) とアカウントの `username` をそれぞれ個別に導出します。
 
 ```mermaid
 flowchart TD
-    A[Start] --> B{{Is SAML_NAME_CLAIM available?}}
-    B -- Yes --> C[Value of SAML_NAME_CLAIM]
-    B -- No --> D{{Are both SAML_GIVEN_NAME_CLAIM & SAML_FAMILY_NAME_CLAIM available?}}
-    D -- Yes --> E[Value of SAML_GIVEN_NAME_CLAIM / SAML_FAMILY_NAME_CLAIM]
-    D -- No --> F{{Is only SAML_GIVEN_NAME_CLAIM available?}}
-    F -- Yes --> G[Value of SAML_GIVEN_NAME_CLAIM]
-    F -- No --> H{{Is only SAML_FAMILY_NAME_CLAIM available?}}
-    H -- Yes --> I[Value of SAML_FAMILY_NAME_CLAIM]
-    H -- No --> J{{Is SAML_USERNAME_CLAIM available?}}
-    J -- Yes --> K[Value of SAML_USERNAME_CLAIM]
-    J -- No --> L[Value of SAML_EMAIL_CLAIM]
+    A[Start] --> B{"Is SAML_NAME_CLAIM set?"}
+    B -- Yes --> C["Display name = value of SAML_NAME_CLAIM (no fallback if missing)"]
+    B -- No --> D{"Are given_name and family_name present?"}
+    D -- Both --> E["given_name + space + family_name"]
+    D -- Only given_name --> F["given_name"]
+    D -- Only family_name --> G["family_name"]
+    D -- Neither --> H{"Is username present?"}
+    H -- Yes --> I["username"]
+    H -- No --> J["email"]
     style C fill:#FFDEA5,stroke:#FFA500
     style E fill:#FFDEA5,stroke:#FFA500
+    style F fill:#FFDEA5,stroke:#FFA500
     style G fill:#FFDEA5,stroke:#FFA500
     style I fill:#FFDEA5,stroke:#FFA500
-    style K fill:#FFDEA5,stroke:#FFA500
-    style L fill:#FFDEA5,stroke:#FFA500
+    style J fill:#FFDEA5,stroke:#FFA500
 ```
 
-### 決定ルール [#determination-rules]
+### 表示名のルール [#display-name-rules]
 
-1. `SAML_NAME_CLAIM` が提供されている場合、その値が表示ユーザー名として使用されます。
-2. `SAML_GIVEN_NAME_CLAIM` と `SAML_FAMILY_NAME_CLAIM` の両方が提供されている場合、それらに対応する値が連結されてユーザー名が形成されます。
-3. `SAML_GIVEN_NAME_CLAIM` のみが提供されている場合、その値が使用されます。
-4. `SAML_FAMILY_NAME_CLAIM` のみが提供されている場合、その値が使用されます。
-5. `SAML_USERNAME_CLAIM` が提供されている場合、その値が使用されます。
-6. 上記の属性がいずれも提供されない場合、`SAML_EMAIL_CLAIM` が表示ユーザー名として使用されます。
+1. `SAML_NAME_CLAIM` が設定されている場合、LibreChat はその属性を表示名として読み取ります。その属性がアサーションに存在しない場合は、他の属性にフォールバックせず、表示名は未設定のままになります。
+2. `SAML_NAME_CLAIM` が未設定で、`SAML_GIVEN_NAME_CLAIM`(デフォルトは `given_name`)と`SAML_FAMILY_NAME_CLAIM`(デフォルトは `family_name`)の両方が存在する場合、LibreChat はこれらをスペースで結合します。
+3. もし`SAML_GIVEN_NAME_CLAIM`または`SAML_FAMILY_NAME_CLAIM`のどちらか一方のみが設定されている場合、LibreChatはその値を使用します。
+4. そうでない場合、LibreChat は `SAML_USERNAME_CLAIM`(デフォルトは `username`)にフォールバックし、次に `SAML_EMAIL_CLAIM`(デフォルトは `email`)を使用します。
 
-このフローに従うことで、SAML認証中に適切なユーザー名が決定されます。
+### ユーザー名のルール [#username-rules]
+
+アカウントの `username` は、以下の順序でそれぞれ独立に解決されます。文字列の配列は `_` で結合されます。
+
+1. `SAML_USERNAME_CLAIM`(デフォルトは `username`)
+2. `SAML_GIVEN_NAME_CLAIM`(デフォルト: `given_name`)
+3. `SAML_EMAIL_CLAIM`(デフォルト: `email`)
 
 ## 設定例 [#configuration-examples]
   - [Auth0](/docs/configuration/authentication/SAML/auth0)
-

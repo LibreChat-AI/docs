@@ -1,0 +1,80 @@
+---
+title: Migracja indeksu dzierżawcy
+seoTitle: Napraw błędy indeksów MongoDB podczas aktualizacji LibreChat
+icon: Database
+description: >-
+  Napraw błędy "Index build failed" podczas aktualizacji bazy danych utworzonej
+  przez LibreChat v0.8.7 lub wcześniejszą: uruchom migrację indeksów najemców, z
+  uwagami dotyczącymi bezpieczeństwa.
+---
+
+# Migracja indeksu dzierżawcy (Tenant Index) [#tenant-index-migration]
+
+Bazy danych utworzone przez LibreChat w wersji v0.8.7 lub starszej mogą zgłaszać błąd `Index build failed` podczas aktualizacji. Starsze unikalne indeksy, takie jak `email_1` lub `name_1`, mogą powodować konflikty z bieżącymi indeksami o tej samej nazwie, podczas gdy złożone indeksy o zasięgu dzierżawy (tenant-scoped) wymuszają teraz unikalność. Może to dotyczyć również wdrożeń jednodzierżawowych (single-tenant).
+
+Migracja jest jawnym poleceniem konserwacyjnym i nie jest uruchamiana podczas startu. Użyj zaktualizowanego źródła lub obrazu, który udostępnia poniższe polecenia. W przypadku pobrania źródła, najpierw zainstaluj zależności i uruchom `npm run build:packages`.
+
+<Steps>
+  <Step>
+    ### Stop writers [#stop-writers]
+
+    Wykonaj kopię zapasową MongoDB, a następnie zatrzymaj każdą replikę i proces worker LibreChat API, który zapisuje dane do bazy. Pozostaw MongoDB uruchomione.
+  </Step>
+  <Step>
+    ### Podgląd migracji [#preview-the-migration]
+
+    Uruchom próbę generalną (dry run) z użyciem standardowych ustawień połączenia `MONGO_URI` oraz `.env` dla danego wdrożenia:
+
+    ```bash
+    npm run migrate:tenant-indexes:dry-run
+    ```
+  </Step>
+  <Step>
+    ### Zastosuj migrację [#apply-the-migration]
+
+    ```bash
+    npm run migrate:tenant-indexes
+    ```
+
+    Poczekaj na poprawne zakończenie przed ponownym uruchomieniem jakichkolwiek procesów zapisujących (writers).
+  </Step>
+  <Step>
+    ### Restart i weryfikacja [#restart-and-verify]
+
+    Uruchom ponownie LibreChat i sprawdź, czy podczas startu nie są już zgłaszane konflikty indeksów dla: User, Role, Agent, Conversation, Message, Preset, AgentCategory, AccessRole, ConversationTag, MCPServer, MCPName, File, Group lub SkillSyncStatus.
+  </Step>
+</Steps>
+
+## Docker Compose [#docker-compose]
+
+Uruchom jednorazowy kontener ze zaktualizowanego obrazu, podczas gdy MongoDB pozostaje dostępne. Ustaw katalog roboczy na `/app`, ponieważ obraz produkcyjny API domyślnie używa `/app/api`. Uwzględnij te same flagi pliku Compose, których używasz w swoim wdrożeniu.
+
+```bash
+docker compose stop api
+docker compose run --rm --no-deps -w /app api npm run migrate:tenant-indexes:dry-run
+docker compose run --rm --no-deps -w /app api npm run migrate:tenant-indexes
+docker compose up -d api
+```
+
+## Bezpieczeństwo i odzyskiwanie danych [#safety-and-recovery]
+
+Polecenie tworzy unikalne zamienniki o zasięgu dzierżawy (tenant-scoped) przed usunięciem tylko znanych zastąpionych unikalnych indeksów, a następnie tworzy bieżące indeksy schematu. Zachowuje ono indeksy niestandardowe oraz bieżące indeksy nieunikalne, nie usuwa dokumentów i nie używa `syncIndexes` ani `dropIndexes`. Buduje również bieżące indeksy, gdy `MONGO_AUTO_INDEX=false`.
+
+Testowy przebieg (dry run) wyświetla tylko usunięcia; nie może on zweryfikować kompilacji zastępczych, uprawnień ani zduplikowanych danych. Każdy błąd związany z listowaniem, kompilacją lub porzuceniem powoduje niepowodzenie polecenia. Jeśli kompilacja zastępcza nie powiedzie się, stare ograniczenia pozostają w mocy. Późniejsza awaria może pozostawić częściową migrację, ale ponowne uruchomienie bezpiecznie dokończy pozostałe prace. Utrzymuj procesy zapisu zatrzymane, popraw zgłoszony problem i uruchom ponownie; nie rozwiązuj błędów poprzez usuwanie każdego indeksu.
+
+Jeśli migracja zatrzymuje się z błędem `An existing index has the same name as the requested index` (na przykład dla `name_1`), oznacza to, że kolekcja spoza wbudowanej listy usuwanych kolekcji skryptu może zawierać stary unikalny indeks. Żaden obecny schemat LibreChat nie definiuje unikalnego indeksu `name_1`. W wersjach nowszych niż v0.9.0 skrypt usuwa istniejący unikalny indeks `name_1` w kolekcjach `roles`, `mcpnames` i `groups`, pozostawiając bez zmian nieunikalny indeks `name_1`. W wersji v0.9.0 i wcześniejszych usuwa on `name_1` tylko w kolekcjach `roles` i `mcpnames`, więc jeśli Twoja baza danych zawiera unikalny indeks `name_1` w kolekcji `groups` (lub w innej kolekcji LibreChat spoza tej listy), usuń go ręcznie, wykonując poniższe kroki.
+
+Po wstrzymaniu zapisów i utworzeniu kopii zapasowej wypisz, w której kolekcji znajduje się ten unikalny indeks, używając `mongosh`, potwierdź, że jest to kolekcja LibreChat, usuń wyłącznie ten indeks, a następnie ponownie uruchom `npm run migrate:tenant-indexes`.
+
+```js
+db.getCollectionNames().forEach((c) =>
+  db[c].getIndexes().forEach((i) => {
+    if (i.name === 'name_1' && i.unique) print(c)
+  }),
+)
+
+// Replace <collection> with the LibreChat collection printed above
+db.getCollection('<collection>').dropIndex('name_1')
+```
+
+Budowanie indeksów może zająć trochę czasu w przypadku dużych kolekcji.

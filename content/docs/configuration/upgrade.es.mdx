@@ -1,0 +1,456 @@
+---
+title: Actualización y despliegues progresivos
+seoTitle: 'Actualizar LibreChat: verificaciones, despliegues progresivos y reversión'
+icon: RefreshCw
+description: >-
+  Actualiza LibreChat de forma segura: qué revisar primero, interruptores de
+  compatibilidad para despliegues graduales y hasta dónde puedes revertir tras
+  una migración.
+---
+
+¿Actualizando a una versión posterior a v0.9.0? Consulta [qué archivos puede eliminar la primera limpieza](#file-cleanup-after-v090) antes de empezar, incluso si omites v0.9.0.
+
+## Preparándose para v0.9.0 [#preparing-for-v090]
+
+### Antes de actualizar [#before-you-upgrade]
+
+Cada elemento que aparece a continuación puede detener el inicio de sesión, las herramientas, el tráfico o el acceso a los datos en una instalación existente. Omita cualquier elemento que no corresponda a su configuración. [Detalles para algunas configuraciones](#details-for-some-setups) cubre LDAP y SAML, los endpoints personalizados, los secretos de agentes, la redacción de datos y mucho más.
+
+1. **Todos:** haz una copia de seguridad de [MongoDB](/docs/configuration/mongodb#where-the-data-is) (se requiere la versión 4.4 o posterior), de `librechat.yaml` y de las credenciales de cifrado.
+   - En los archivos personalizados de Docker Compose, establece el `stop_grace_period` del servicio de la API por encima de 60 segundos (los archivos incluidos usan `75s`) para que las ejecuciones activas puedan terminar.
+   - Si tu propio archivo Compose o comando `docker run` todavía menciona `clickhouse/librechat-admin-panel`, cámbialo por `librechat-ai/librechat-admin-panel`: la dirección anterior ya no recibe actualizaciones y no muestra ningún error.
+   - Detenga todos los servidores v0.8.9 antes de que la nueva versión reciba tráfico; no ejecute ambas versiones al mismo tiempo. Detenga todos los servidores v0.8.9 antes de que las personas usen la Papelera: un servidor antiguo sigue mostrando y usando archivos en la papelera, y v0.9.0 los elimina de forma permanente después de 30 días por defecto (`fileTrashRetentionDays`), incluso si alguien los volvió a usar allí.
+   - El gráfico de Helm reemplaza los pods uno por uno de forma predeterminada, por lo que debes escalar el despliegue de LibreChat a `0` antes de ejecutar `helm upgrade`.
+   - Agregue los ajustes nuevos de la versión v0.9.0 a `librechat.yaml` solo cuando cambie de versión, porque v0.8.9 no puede iniciarse con muchos de ellos. Consulte [valores predeterminados modificados](/changelog/config_v1.3.20#changed-defaults).
+   - `endpoints.openAI.addParams.useResponsesApi` acepta únicamente `true` o `false` sin comillas. Cualquier otro valor detiene el inicio.
+   - Elimine `useNewUrlParser` y `useUnifiedTopology` de `MONGO_URI`. Ya no tienen ningún efecto, y LibreChat los ignora mostrando una advertencia.
+2. **LibreChat se ejecuta detrás de un proxy inverso o ingress:** establece `TRUST_PROXY` con el número de proxies. El valor predeterminado ahora es `0` en lugar de `1`. Sin esta variable, los límites de uso y los baneos tratan a todos los usuarios como si fueran uno solo, y el inicio de sesión con OpenID sobre HTTPS puede fallar. Consulta [trust proxy](/docs/configuration/dotenv#trust-proxy).
+   - `docker-compose.yml` establece `0` por sí mismo, por lo que un valor en `.env` no tiene efecto allí. Configúralo en un [archivo de sobrescritura de Compose](/docs/configuration/docker_override).
+   - `deploy-compose.yml` establece `1` para su propio Nginx y ya no publica el puerto 3080. Abra LibreChat a través de Nginx en el puerto 80 por defecto, o en el 443 si configura TLS allí. Si un proxy TLS se ejecuta delante de él, actualice también Nginx. Consulte [configuraciones eliminadas y nuevos requisitos](/changelog/config_v1.3.20#removed-settings-and-new-requirements).
+   - El gráfico de Helm no establece `TRUST_PROXY`. Añádalo en `librechat.configEnv`.
+   - Sin un proxy, establece `TRUST_PROXY=0`. Un archivo `.env` copiado desde v0.8.9 aún tiene el valor `1`.
+3. **Los servidores MCP o las Actions tienen una dirección privada** (como el nombre de un servicio de Docker): añade cada `host:port` privado a `mcpSettings.allowedAddresses` o `actions.allowedAddresses` en `librechat.yaml`, incluidos los endpoints privados de autorización y de tokens OAuth de una Action. Si estableces `allowedDomains`, cada host también debe coincidir con una regla allí.
+   - Si el host de la URL de un servidor MCP se completa por usuario o por solicitud y envía una clave compartida o un encabezado, agrega su dominio a `mcpSettings.allowedDomains`. Consulta [solicitudes salientes e inicio de sesión](/changelog/config_v1.3.20#outbound-requests-and-sign-in).
+4. **Las personas inician sesión a través de un proveedor:** revisa estas [reglas de inicio de sesión](/changelog/config_v1.3.20#outbound-requests-and-sign-in).
+   - Los roles de OpenID leídos del token de acceso solo se tienen en cuenta si el `aud` del token está incluido en `OPENID_ROLE_TOKEN_AUDIENCE`. Si esta variable no está definida, se aplica `OPENID_AUDIENCE` y, después, `OPENID_CLIENT_ID`.
+   - Los inicios de sesión de OpenID y de redes sociales asocian una cuenta existente por correo electrónico solo cuando el proveedor indica que el correo está verificado. Las cuentas que ya tienen el ID de usuario del proveedor no se ven afectadas.
+   - El inicio de sesión SAML debe iniciarse desde LibreChat. Apunta los mosaicos del panel a `${DOMAIN_SERVER}/oauth/saml`, usa HTTPS para las devoluciones de llamada entre sitios y comparte la caché de Redis y `SAML_SESSION_SECRET` entre las réplicas de la API.
+   - El inicio de sesión con contraseña requiere una contraseña almacenada y una cuenta local (incluidos los registros antiguos sin proveedor); las cuentas vinculadas a otro proveedor utilizan ese proveedor.
+   - **LDAP y el Panel de administración:** Cuando `LDAP_URL` y `LDAP_USER_SEARCH_BASE` están configuradas, el inicio de sesión con contraseña del Panel de administración se autentica contra LDAP en lugar de las cuentas locales, por lo que una cuenta de administrador local es rechazada allí. Antes de actualizar, asegúrese de que un usuario de LDAP o un usuario de SSO configurado tenga acceso de administrador. Consulte [Panel de administración](/docs/configuration/admin_panel#single-sign-on) y [LDAP/AD](/docs/configuration/authentication/ldap).
+5. **Los agentes compartidos que usan servidores MCP creados en LibreChat:** una vez que todos los servidores ejecuten la nueva versión, haz una copia de seguridad de la base de datos y ejecuta `npm run migrate:agent-mcp-grants:dry-run` y, después, `npm run migrate:agent-mcp-grants`.
+   - **Docker:** ejecute ambos en el contenedor de la API desde `/app`, por ejemplo `docker compose exec -w /app api npm run migrate:agent-mcp-grants:dry-run`.
+   - **Kubernetes:** configure una carpeta de registros con permisos de escritura, porque el contenedor no puede crear registros en `/app`: `kubectl exec deploy/<your LibreChat deployment> -- sh -c 'cd /app && LIBRECHAT_LOG_DIR=/tmp/logs npm run migrate:agent-mcp-grants:dry-run'`.
+   - **Con Redis:** el comando puede seguir abierto después de imprimir su informe; deténlo con Ctrl+C.
+   - **Por qué es necesario:** un agente ahora comparte un servidor solo mientras su propietario pueda usarlo, y los agentes de la versión v0.8.9 no tienen ese registro. Hasta que se migren, los usuarios que llegan a ese servidor únicamente a través del agente no obtienen sus herramientas. Consulta [Servidores MCP accedidos mediante un agente compartido](/changelog/config_v1.3.20#mcp-servers-reached-through-a-shared-agent).
+6. **Si usas los endpoints de Assistants de OpenAI o Azure:** reconstruye los assistants como [agentes](/docs/features/agents) antes de actualizar, ya que estos endpoints han sido eliminados. Los endpoints personalizados no pueden usar los nombres `Assistants` ni `azureAssistants`, sin importar la combinación de mayúsculas y minúsculas. Los chats antiguos siguen siendo legibles, pero no se pueden continuar. Consulta [configuraciones eliminadas y nuevos requisitos](/changelog/config_v1.3.20#removed-settings-and-new-requirements).
+7. **`modelSpecs.enforce` está activado y `modelSpecs.list` no está vacío:** para cada agente llamado directamente mediante clave de API, A2A o Slack, incluye una especificación de tipo Agents con su `preset.agent_id` (usa `showInMenu: false` para ocultarla del menú). La [API de agentes e integraciones](/changelog/config_v1.3.20#agent-api-and-integrations) omite esta comprobación para los agentes llamados por otro agente.
+8. **Los ajustes guardados en el panel de administración** contienen direcciones privadas, variables como `${MY_KEY}` o entornos de código: añade entradas coincidentes en `librechat.yaml` (y pares de `envDestinations` para las variables, a menos que `librechat.yaml`, las asignaciones de proveedores integradas o la configuración guardada por un administrador de la plataforma ya las cubran). Cualquier entrada sin coincidencia se omite. Consulta [ajustes guardados en el panel de administración](/changelog/config_v1.3.20#settings-saved-in-the-admin-panel).
+9. **Si usas una app de Slack:** para cualquier canal que tenga su propio token de bot de Slack, verifica que `users:read` esté habilitado y vuelve a instalar la app en Slack si lo añades (sin él, el canal deja de responder; las apps compartidas del espacio de trabajo no se ven afectadas).
+
+   Para las aplicaciones de Slack a partir de la versión v0.8.9, añade también los nuevos [bot scopes](/docs/features/agent_channels/slack#slack-app-permissions), vuelve a instalar la aplicación y actualiza el servidor antes que el channel gateway.
+
+   Si usaste Slack en la versión v0.8.9 y planeas añadir un segundo espacio de trabajo a la misma aplicación, ejecuta `npm run migrate:slack-workspaces:dry-run` y, si `legacyIndex` es true, ejecuta `npm run migrate:slack-workspaces -- --writers-upgraded` una vez que ya no quede ningún servidor antiguo en funcionamiento.
+
+Opcional, para el orden **Popular** en el Mercado de Agentes: si el registro de inicio menciona `AgentFavoriteCountMigration`, ejecuta `npm run migrate:agent-favorite-counts:dry-run` y `npm run migrate:agent-favorite-counts`. Hasta entonces, LibreChat cuenta los favoritos en cada página. La advertencia no detiene el inicio.
+
+Actualiza con [Docker](/docs/local/docker#updating-librechat) o [Helm](/docs/local/helm_chart). Si ejecutas más de un servidor de LibreChat, comparte [Redis](/docs/configuration/redis) entre ellos.
+
+Antes de volver a v0.8.9:
+
+1. Desactiva o elimina los horarios únicos sin completar y los horarios recurrentes con fecha de finalización. La versión v0.8.9 trata un horario único como uno anual e ignora las fechas de finalización.
+2. Restaura cualquier archivo en la Papelera que quieras conservar. En la v0.8.9, los archivos que quedan en la Papelera vuelven a ser visibles y utilizables, incluso a través de agentes compartidos y enlaces, para las personas que ya tenían acceso.
+3. Detenga todos los servidores nuevos y restaure las copias de seguridad del paso 1. Si usa Redis, limpie también la caché de `ROLES`.
+
+Si conservas la base de datos en lugar de eliminarla y más adelante vuelves a actualizar, revisa los permisos de los roles integrados `USER` y `ADMIN`. Los permisos nuevos en v0.9.0, como Projects, vuelven a sus valores predeterminados.
+
+Después de la actualización, busca en el registro del servidor `is not available`, `Summarization is disabled for agents on` y `Not connecting`. Cada línea indica la configuración que debes revisar.
+
+Para otros errores de inicio, inicio de sesión, configuración o migración, consulta [Solución de problemas](/docs/configuration/troubleshooting).
+
+### Bueno saber [#good-to-know]
+
+[Config v1.3.21](/changelog/config_v1.3.21) enumera los ajustes que llegaron después de v0.9.0-rc1, y [Config v1.3.20](/changelog/config_v1.3.20) los demás ajustes nuevos y los valores predeterminados modificados desde v0.8.9. Estos cambios son los que la gente más nota.
+
+**En la aplicación**
+
+- Las imágenes de otros sitios solo se cargan en el chat después de hacer clic.
+- Los administradores ven [Insights](/docs/features/insights) de forma predeterminada, a menos que establezcas `interface.insights: false` y dejes `ENABLE_INSIGHTS` desactivado.
+- Para las personas sin una preferencia guardada, **MCP Servers** comienza sin fijar, a menos que `interface.defaultPinnedTools` incluya `mcp` o el nombre de un servidor configurado.
+- Los enlaces que terminan en `submit=true` completan el prompt sin enviarlo. Establece `interface.autoSubmitFromUrl: true` para enviarlo.
+- Los archivos eliminados permanecen en la [Papelera](/docs/features/my_files#delete-files-and-use-trash) durante 30 días. Puedes cambiar este valor con `fileTrashRetentionDays`.
+- Las habilidades que el creador de un agente seleccionó en **Selected** están activas de forma predeterminada para todos los usuarios que utilizan el agente y tienen acceso a ellas, a menos que un usuario desactive explícitamente una habilidad. Consulta [valores predeterminados modificados](/changelog/config_v1.3.20#changed-defaults).
+- Los roles personalizados necesitan **Allow using Skills** para que las skills se carguen en un agente. Consulta [roles personalizados](/docs/configuration/access_control#turn-on-skills-for-a-custom-role).
+- Los chats que esperan una respuesta o una aprobación continúan después de la actualización.
+
+**API de Agentes y Slack**
+
+- Un usuario o clave de API puede iniciar 40 ejecuciones por minuto, y un usuario puede ejecutar 10 al mismo tiempo. Por encima de eso, o con un saldo agotado, la API devuelve `429`. Consulta [Agent API e integraciones](/changelog/config_v1.3.20#agent-api-and-integrations).
+- Los valores de la solicitud para `temperature`, `top_p`, las penalizaciones, el límite de salida, `instructions` y `reasoning.effort` surten efecto. Los valores fuera de rango devuelven `400`. Consulta [cambiar la configuración de una solicitud](/docs/features/agents_api#change-settings-for-one-request).
+- Los agentes iniciados a través de la API o mediante eventos no reciben memorias hasta que su propietario lo habilite, a menos que tengan la herramienta de memoria. Consulta [memorias](/changelog/config_v1.3.20#memories).
+- Slack se ejecuta como una aplicación de IA nativa. Tanto las aplicaciones de Slack de la organización como las manuales solicitan el ámbito `assistant:write` mientras las sesiones nativas están activadas (el valor predeterminado). Consulta [valores predeterminados modificados](/changelog/config_v1.3.20#changed-defaults).
+
+**Archivos, modelos y proxies**
+
+- Los límites bajo `fileConfig.endpoints.default` ahora se aplican a los agentes, a Anthropic y a los endpoints personalizados que no tengan una entrada propia. Consulta [valores predeterminados modificados](/changelog/config_v1.3.20#changed-defaults).
+- Los archivos de la carpeta `references/` de una skill solo llegan al sandbox de código si la skill tiene scripts. Consulta [valores predeterminados modificados](/changelog/config_v1.3.20#changed-defaults).
+- Las cargas de archivos para Code Interpreter requieren `LIBRECHAT_CODE_BASEURL` o `LIBRECHAT_CODE_API_KEY` en el servidor. Consulta [configuraciones eliminadas y nuevos requisitos](/changelog/config_v1.3.20#removed-settings-and-new-requirements).
+- Un hook de aprobación de herramientas que no puede cargarse o ejecutarse solicita aprobación. Las ejecuciones desatendidas, sin nadie a quien consultar, se deniegan. Consulta [valores predeterminados modificados](/changelog/config_v1.3.20#changed-defaults).
+- Un `proxy` propio de un servidor MCP también debe llegar a su host de inicio de sesión. En un inicio de sesión SOCKS, escribe un `%` literal como `%25`. Consulta [solicitudes salientes e inicio de sesión](/changelog/config_v1.3.20#outbound-requests-and-sign-in).
+- Cuando `summarization` define un `provider` o `parameters.baseURL`, los resúmenes usan las credenciales del servidor de ese endpoint. Un `parameters.baseURL` requiere una clave de API emparejada o configurada en el servidor; de lo contrario, la sumarización se omite con una advertencia en el registro y el chat continúa. Consulta [solicitudes salientes e inicio de sesión](/changelog/config_v1.3.20#outbound-requests-and-sign-in).
+- El límite de salida se aplica a GPT-5 en Chat Completions e incluye su razonamiento. Una puerta de enlace para GPT-6 debe aceptar el rol `developer`. Consulta [models](/changelog/config_v1.3.20#generated-images-and-models).
+
+**Servidores y despliegue**
+
+- El gráfico de Helm comprueba la disponibilidad en `/readyz` y concede a los pods 75 segundos para apagarse. También establece `SEARCH` en `true` cuando su propio Meilisearch está habilitado y `SEARCH` no está definido.
+- Las instalaciones desde el código fuente requieren Node.js 24.24.0.
+- LibreChat no inicia si `JWT_SECRET` o `JWT_REFRESH_SECRET` es `secret`. Define un valor único para cada uno.
+- En Amazon DocumentDB con `readPreference=secondaryPreferred`, verifica primero los índices y crea las colecciones que falten. Consulta la [guía de actualización del repositorio](https://github.com/LibreChat-AI/LibreChat/blob/main/UPGRADING.md#amazon-documentdb-and-secondary-reads).
+
+### Detalles para algunas configuraciones [#details-for-some-setups]
+
+Cada una de las siguientes secciones solo le concierne si utiliza lo que menciona.
+
+**Coincidencia opcional de correo electrónico verificado para enlaces de Slack**
+
+Los operadores de despliegue pueden establecer `endpoints.agents.channels.requireSlackLinkEmailMatch: true` para exigir que los correos electrónicos verificados coincidan entre las cuentas de Slack y de LibreChat al vincular una cuenta de Slack. El valor predeterminado es `false`, lo que conserva los ámbitos de Slack existentes y el comportamiento de vinculación. Al habilitarlo se añade `users:read.email`, por lo que un administrador debe volver a conectar los espacios de trabajo compartidos, y las aplicaciones dedicadas deben actualizar su manifiesto y reinstalarse; consulta [Seguridad de los canales de agentes](/docs/features/agent_channels/security#account-links).
+
+**Calculadora limitada a aritmética escalar**
+
+La herramienta Calculator integrada evalúa únicamente expresiones aritméticas escalares de números reales acotadas (hasta 4096 caracteres) y rechaza las matemáticas simbólicas, las variables, las matrices y las unidades. Consulta [Calculator](/docs/configuration/tools/calculator) para ver las operaciones y funciones compatibles.
+
+**Verificaciones del proveedor de inicio de sesión de MCP**
+
+LibreChat verifica que los metadatos OAuth descubiertos de un servidor MCP y el parámetro `iss` de la devolución de llamada (RFC 9207) coincidan con sus endpoints de autorización y de token.
+
+- **Servidores que los usuarios añadieron por sí mismos en la interfaz:** el inicio de sesión se rechaza si los metadatos descubiertos o el `iss` del callback nombran un emisor cuyos propios metadatos publicados enumeran un `token_endpoint` diferente. Los servidores creados desde la interfaz no pueden desactivar esta comprobación.
+- **Servidores configurados por el operador con `protocol: auto`:** el inicio de sesión se rechaza siempre que no se pueda confirmar el proveedor, incluido el caso en que un proveedor que anuncia `authorization_response_iss_parameter_supported: true` omite `iss` en la respuesta de devolución de llamada (callback).
+- **Permitir un proveedor de confianza:** configura el servidor en `librechat.yaml` o en el Panel de Administración y establece `oauth.skip_issuer_check: true`. Los servidores configurados por el operador con el valor predeterminado `protocol: legacy` registran una advertencia y continúan. Consulta [Configuración de OAuth para MCP](/docs/configuration/librechat_yaml/object_structure/mcp_servers#oauth).
+
+**Selector de archivos de SharePoint**
+
+El selector se rechaza cuando el registro de la aplicación concede permisos delegados que no son de solo lectura, incluidos los de Microsoft Graph. Consulta [Requisitos de alcance](/docs/configuration/sharepoint#scope-requirements).
+
+**Panel de administración: inicio de sesión único**
+
+[Panel de administración con inicio de sesión único](/docs/configuration/admin_panel#single-sign-on) debe completarse en el mismo navegador en un plazo de 5 minutos. Utiliza HTTPS para LibreChat y el Panel de administración.
+
+Comparta `JWT_SECRET` y la caché de Redis entre las réplicas de la API, configure `TRUST_PROXY` detrás de un proxy inverso y, en producción con HTTP plano fuera de localhost, establezca `SESSION_COOKIE_SECURE=false` en LibreChat (el inicio de sesión con Apple siempre requiere HTTPS). Para SAML, comparta también `SAML_SESSION_SECRET` entre las réplicas y use HTTPS para las devoluciones de llamada entre sitios.
+
+**Perfiles de directorio al iniciar sesión (LDAP, SAML, OpenID Connect)**
+
+[LDAP/AD](/docs/configuration/authentication/ldap) rechaza una nueva cuenta con una dirección de correo electrónico no válida y genera una dirección si falta; las personas que ya tienen una cuenta conservan su correo electrónico guardado en ambos casos. Elija un atributo único para `LDAP_ID`. El inicio de sesión falla (`AUTH_FAILED`) a menos que el primer valor del primer atributo con datos (`LDAP_ID`, luego `uid`, `sAMAccountName`, `mail`) sea una cadena no vacía.
+
+[OpenID Connect](/docs/configuration/authentication/OAuth2-OIDC#required-profile-claims) requiere una cadena no vacía para `sub`, una cadena para `oid` si se proporciona, y una dirección de correo electrónico válida al crear una cuenta o al actualizar una dirección verificada.
+
+[SAML](/docs/configuration/authentication/SAML#stable-identity-binding) requiere una única dirección de correo electrónico válida para una nueva cuenta. Una cuenta existente cuyo NameID coincide conserva su correo electrónico guardado cuando la aserción no es utilizable. Con `registration.allowedDomains`, la aserción debe estar presente, y tanto la aserción como el correo electrónico guardado deben estar en la lista.
+
+**Verificación de certificados LDAP con `LDAP_CA_CERT_PATH`**
+
+LibreChat verifica el certificado del servidor LDAP de forma predeterminada siempre que `LDAP_CA_CERT_PATH` esté definido y `LDAP_TLS_REJECT_UNAUTHORIZED` no esté definido o no sea `false`.
+
+Si el certificado de tu directorio no fue emitido por esa CA o no coincide con el nombre de host, el inicio de sesión LDAP dejará de funcionar después de la actualización. Antes de actualizar, establece `LDAP_TLS_REJECT_UNAUTHORIZED=true` en tu versión actual y prueba un inicio de sesión. Consulta [Autenticación LDAP](/docs/configuration/authentication/ldap).
+
+**Agent runs in their own process (agent host)**
+
+Puedes ejecutar turnos de agente, ejecuciones de la API de Agents y servidores MCP de `stdio` en un segundo proceso de la misma versión. Esta opción está desactivada por defecto. Configura `endpoints.agents.host` con `docker-compose.agent-host.yml` o `agentHost.enabled: true` en Helm.
+
+Actualice ambos procesos juntos y renueve los derechos del rol `agent-host` de MongoDB externo antes de las actualizaciones. Las programaciones en cola, los eventos, los mensajes de chat y las respuestas en segundo plano esperan hasta `endpoints.agents.host.startWithinMinutes` (`60` minutos de forma predeterminada; establezca `0` para desistir después de unos pocos segundos) mientras ningún host de agente los tome. Consulte [Agent Host](/docs/configuration/agent_host).
+
+**Event triggers saved on v0.9.0-rc1**
+
+Esto solo aplica si usaste disparadores de eventos en v0.9.0-rc1. Los disparadores de eventos ahora permiten habilitar herramientas y skills individuales por nombre en lugar de todo el agente, y guardar un disparador renueva su acceso. Consulta [Acceso a herramientas de disparadores de eventos](/docs/configuration/scheduled_chats#event-trigger-tool-access).
+
+- **Renovación al iniciar sesión:** a menos que se desactive con `endpoints.agents.events.renewGrantsOnSignIn: false`, al volver a iniciar sesión se renuevan los disparadores habilitados que no hayan sido revocados ni modificados. El acceso debe concederse durante al menos 168 horas (o el tiempo máximo permitido, si es menor). Una sesión actualizada en una pestaña abierta no cuenta como un inicio de sesión.
+- **Acceso previo a la actualización:** los permisos otorgados antes de la actualización (a todo el agente, a todo el servidor o a todas las habilidades) siguen funcionando hasta su vencimiento, sin necesidad de renovarlos al iniciar sesión. El siguiente guardado realizado por el propietario los convierte en las herramientas y habilidades individuales presentes en ese momento.
+
+  Si un disparador guardado en v0.9.0-rc1 permitía una única herramienta MCP cuyo nombre de herramienta o de servidor contiene `_mcp_`, esa herramienta no se utiliza y aparece desmarcada al inicio, hasta que el propietario la vuelva a seleccionar y guarde.
+- **Actualizaciones progresivas:** mientras los servidores antiguos y nuevos se ejecutan al mismo tiempo, los servidores antiguos rechazan los guardados que renuevan el acceso (no se pierde nada). Además, crean desencadenadores desde navegadores nuevos sin herramientas y no entienden las entradas de servidor o habilidad de un solo elemento ni las concesiones de más de 256 elementos por agente. Termine de actualizar todos los servidores antes de que los usuarios creen o guarden desencadenadores.
+
+**Endpoints personalizados que dependen de variables de proveedor del servidor**
+
+Los endpoints personalizados en `librechat.yaml` ya no heredan `OPENAI_ORG_ID`, `OPENAI_ORGANIZATION`, `OPENAI_PROJECT_ID`, `OPENAI_CUSTOM_HEADERS`, `ANTHROPIC_AUTH_TOKEN` ni `ANTHROPIC_CUSTOM_HEADERS` del entorno del servidor.
+
+La única excepción es `OPENAI_ORGANIZATION` en un endpoint personalizado compatible con OpenAI cuya dirección está configurada en el servidor y apunta a `openai.com` o a uno de sus subdominios. Configura los encabezados necesarios en [`headers`](/docs/configuration/librechat_yaml/object_structure/custom_endpoint#headers) en cada endpoint. Los endpoints integrados de OpenAI, Anthropic y Azure no cambian.
+
+**Las personas pueden conectar sus propias computadoras**
+
+Los usuarios pueden aprobar una computadora en el navegador sin `browserSetup` en `librechat.yaml`. Esto se aplica solo si ya permites computadoras personales y Code Interpreter tiene `CODEAPI_BRIDGE_RECOVERY_SERVER_ID`.
+
+- **Verifique la dirección del navegador:** asegúrese de que `endpoints.agents.statefulCodeSessions.principalWorkers.browserSetup.instance` (o `DOMAIN_CLIENT` si no está definido) coincida con la dirección `https://` que abren los usuarios.
+- **Durante una actualización gradual:** una configuración en curso puede detenerse; ejecútela de nuevo después.
+- **Mantener solo los códigos de emparejamiento:** establezca `endpoints.agents.statefulCodeSessions.principalWorkers.browserSetup.enabled: false`. Añada esto solo después de que todos los servidores estén actualizados, porque las versiones anteriores rechazan ese bloque sin `instance`. Consulte [Permitir que las personas conecten sus computadoras](/docs/configuration/tools/code_interpreter#let-people-connect-their-computers).
+
+**Secretos para agentes**
+
+Los editores de agentes pueden guardar [secretos](/docs/features/agent_secrets) de forma predeterminada para comandos, servidores MCP y herramientas integradas, sin incluir los valores en el prompt. Si defines tú mismo `endpoints.agents.capabilities`, añade `secrets` a la lista una vez que todos los servidores estén actualizados, ya que las versiones anteriores no lo aceptan.
+
+Para desactivar los secretos, enumere las capacidades sin `secrets`. Los secretos guardados se mantienen, y los editores siguen pudiendo ver sus nombres y eliminarlos. Los comandos se ejecutan entonces sin ellos. Una herramienta para la que un editor eligió un secreto no se ejecuta hasta que ese secreto se elimine, ya que nunca utiliza otra clave en su lugar.
+
+Los comandos solo usan secretos en las computadoras con un worker lo suficientemente reciente: actualiza LibreChat, luego Code Interpreter a la versión v1.29.12 o posterior, después `@librechat/code` en cada computadora a la versión 0.2.0 o posterior, y ejecuta `lc-code access` con tu nivel de acceso para reiniciar el worker. Hasta entonces, los comandos se ejecutan como antes, sin secretos.
+
+Los servidores MCP y las herramientas integradas solo necesitan LibreChat. Elige el primer secreto para uno de ellos una vez que todos los servidores de LibreChat ejecuten la nueva versión, y también el host del agente si lo utilizas.
+
+**Aplicaciones de Slack de la organización y la puerta de enlace de canales**
+
+Actualiza los servidores de la API de LibreChat antes del gateway de canales, y actualiza ambos juntos. Las aplicaciones conectadas antes de la actualización no necesitan ningún cambio.
+
+Cuando ambos estén actualizados, la creación de una aplicación de organización dentro de una hora después de abrir **Add Slack app** debería superar la verificación de la URL de eventos de Slack sin un error en rojo. Mientras solo un lado esté actualizado, o después de una reversión:
+
+| Estado | Comportamiento |
+| --- | --- |
+| **Gateway antiguo, LibreChat nuevo** | Las aplicaciones ya conectadas siguen funcionando como antes. El primer enlace **Create in Slack** no incluye direcciones de callback. En gateways anteriores a las comprobaciones de direcciones retenidas, Slack seguirá mostrando el error rojo de la URL de Events hasta que se guarden las credenciales y se seleccione **Retry**. |
+| **Gateway nuevo, LibreChat antiguo** | Las aplicaciones ya conectadas con un ID de aplicación en sus URLs de callback siguen funcionando como antes. Las nuevas aplicaciones que usan direcciones de callback sin ID de aplicación fallan la verificación de direcciones y las solicitudes sin nombre (`503`) hasta que se actualice LibreChat, sin recibir nada por el momento. |
+| **Gateway revertido a una versión anterior** | Las aplicaciones creadas desde el nuevo enlace no reciben nada hasta que el gateway se actualice de nuevo o se pegue el manifiesto completo. Durante hasta dos minutos después de la reversión, los nuevos enlaces **Create in Slack** seguirán incluyendo direcciones de callback sin ID de aplicación. |
+
+**Redacción fuera del chat web**
+
+Esto se aplica solo si `filters.messages.pii.action` es `redact`. `redact` también reemplaza las coincidencias en los programas (schedules), las suscripciones a eventos, Slack, Discord, la API de Agentes y A2A. Estas ejecuciones se inician, y el modelo, sus herramientas y sus respuestas reciben un marcador en lugar del valor.
+
+- **Actualiza primero todos los servidores.** Durante una actualización gradual (rolling update), un servidor antiguo sigue rechazando coincidencias o muestra el marcador donde el propietario debería ver el original.
+- **El texto almacenado antes se mantiene como está.** Activar `redact` o actualizar no reescribe nada. Las ejecuciones en cola y finalizadas de los programas y suscripciones conservan su texto durante hasta 90 días, y los mensajes de Slack conservan el suyo hasta que se elimine su conversación.
+- **Las personas que llaman a la API pueden recibir un `503`.** Si la base de datos no puede ser alcanzada durante un momento, una solicitud con una coincidencia recibe una respuesta `503` y el código `service_unavailable` (A2A: `UNAVAILABLE`). No se almacenó nada ni se envió a ningún modelo, por lo que quienes llaman pueden volver a enviarla.
+
+Consulte [Redacción](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction) para ver qué se reemplaza en cada lugar.
+
+**Copias de seguridad con redacción**
+
+Esto aplica si `filters.messages.pii.action` es o fue `redact`. Los originales cifrados de cada usuario solo se abren con la clave de ese usuario en la colección `usertextkeys`.
+
+- **Haz una copia de seguridad de `usertextkeys` junto con `messages`.** Haz una copia de seguridad de toda la base de datos, o toma `usertextkeys` después de `messages`, de modo que cada mensaje tenga su clave. Conserva también `CREDS_KEY`, porque las claves no se pueden abrir sin ella.
+- **Restaura las claves antes de iniciar cualquier servidor.** Detén todos los servidores, restaura ambas colecciones y luego vuelve a iniciarlos. De lo contrario, LibreChat genera una nueva clave para el siguiente mensaje de un usuario al encontrar una coincidencia, un `mongorestore` posterior omite la clave anterior de ese usuario, y los originales anteriores muestran "Original no disponible".
+- **Eliminar cuentas nuevamente.** Después de restaurar una copia de seguridad anterior, elimina todas las cuentas que se hayan borrado desde que se creó esa copia de seguridad.
+
+**Detalles de almacenamiento, base de datos y MCP**
+
+- **Script de actualización de Docker (`npm run update` / `npm run update:docker`):** Las instalaciones de Docker que usan el script de actualización requieren Docker Compose v2.15.0 o superior; si tienes una versión anterior, el script se detiene antes de modificar cualquier contenedor o imagen. Actualiza Docker Compose antes de ejecutarlo. Consulta [Actualizar LibreChat](/docs/local/docker#updating-librechat).
+- **Servidores MCP que usan `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}`:** En los servidores configurados por el operador (por ejemplo, en `librechat.yaml`) que se comparten con personas que no tienen una cuenta de OpenID, cualquier encabezado que contenga `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` se omite para esos usuarios, y si `url`, `args`, `env` u `oauth` lo requieren, no se envía nada y el servidor no funciona para ellos (la versión v0.8.9 enviaba el texto literal del marcador de posición). Un usuario de OpenID cuyo token de Graph no pueda obtenerse recibirá una solicitud para volver a iniciar sesión o reintentar. Para los servidores que también utilizan cuentas que no son de OpenID, coloque `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` únicamente en un encabezado. Consulte [Encabezados del servidor MCP](/docs/configuration/librechat_yaml/object_structure/mcp_servers#headers).
+- **Nombres de variables MCP guardadas que empiezan por `LIBRECHAT_`:** En los servidores MCP con `customUserVars` cuyos nombres empiezan por `LIBRECHAT_`, los valores guardados se ignoran en tiempo de ejecución y no se permite guardar nuevos valores (`400`). Renombre esas variables para que no empiecen por `LIBRECHAT_`. Consulte [`customUserVars`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#customuservars).
+- **Azure Blob Storage con una cadena de conexión SAS:** Si `AZURE_STORAGE_CONNECTION_STRING` incluye `SharedAccessSignature=`, los registros antiguos de archivos y avatares en MongoDB pueden seguir conteniendo la cadena de consulta SAS. Haga una copia de seguridad de la base de datos, ejecute `npm run migrate:azure-blob-urls:dry-run` y luego `npm run migrate:azure-blob-urls`, y rote el token SAS. En contenedores privados (`AZURE_STORAGE_PUBLIC_ACCESS=false`), otros usuarios pueden no ver algunos avatares antiguos de usuarios o agentes hasta que la migración limpie esos registros. Consulte [Migración de URLs desde una cadena de conexión SAS](/docs/configuration/cdn/azure#migrating-urls-from-a-sas-connection-string).
+- **Reglas de Firebase Storage:** Con `fileStrategy: "firebase"`, las cargas de archivos que no son imágenes ahora se guardan en `/uploads/{userId}/{fileName}` en lugar de `/images/{userId}/{fileName}`. Si sus reglas de Firebase Storage solo permiten `/images/{userId}/{fileName}`, las cargas que no son imágenes serán rechazadas; agregue una regla para `/uploads/{userId}/{fileName}`. Los archivos existentes permanecen en su ubicación actual. Consulte [Actualizar reglas de Storage](/docs/configuration/cdn/firebase#update-storage-rules).
+- **Archivos de proyecto sin `RAG_API_URL`:** En servidores donde `RAG_API_URL` no está definido, adjuntar un archivo a un proyecto de chat devuelve `409` (`Project file search is disabled`). Configure la API de RAG si los usuarios adjuntan archivos a los proyectos. Consulte [Projects](/docs/features/projects#what-it-needs).
+- **Usuarios de MongoDB o DocumentDB con acceso restringido:** Si tu usuario de base de datos está limitado a colecciones específicas, los bloqueos que utilizan el reloj de la base de datos pueden fallar. Otorga permisos de lectura y escritura sobre la nueva colección `resourceLockClocks`. Consulta [Usuarios de base de datos restringidos por colección](/docs/configuration/mongodb/mongodb_auth#collection-restricted-database-users).
+- **Revocación de OAuth de MCP en otro origen:** Para un servidor MCP con un cliente OAuth configurado cuyo endpoint de revocación descubierto tiene un origen diferente al de su endpoint de token, al desconectar se eliminan los tokens localmente, pero no se revocan en el proveedor. Establece `oauth.revocation_endpoint` explícitamente en ese servidor. Consulta [Configuración de OAuth de MCP](/docs/configuration/librechat_yaml/object_structure/mcp_servers#oauth).
+- **Índices de MongoDB autogestionados (`MONGO_AUTO_INDEX=false`):** Sin los nuevos índices de esquema de v0.9.0, faltan las nuevas garantías de unicidad y algunas listas se ejecutan más lentamente. Cree los nuevos índices en `roles` (único, `names` disperso), `files` y `agents` antes o justo después de actualizar. LibreChat construye por sí mismo el índice de reclamación de `sharedlinks` cuando no existe; para `agents`, `npm run migrate:agent-favorite-counts` (consulte la nota sobre el orden **Popular** en [Antes de actualizar](#before-you-upgrade)) crea únicamente los índices de recuento de favoritos, por lo que debe crear usted mismo los demás nuevos índices de `agents`. Consulte [Configuración del esquema de MongoDB](/docs/configuration/dotenv#mongodb-schema-configuration).
+- **Etiqueta de métrica de fanout de Langfuse:** Si tienes paneles o alertas sobre `langfuse_fanout_trace_exports_total`, actualiza las consultas de la etiqueta `tenant_id` a `librechat_tenant_id`. Consulta [Diagnóstico de exportación](/docs/configuration/langfuse#export-diagnostics).
+
+## Lanzamientos posteriores a v0.9.0 [#releases-after-v090]
+
+Estos cambios no están en v0.9.0.
+
+### La limpieza de archivos está activada por defecto [#file-cleanup-after-v090]
+
+**La primera limpieza programada tras la actualización puede eliminar archivos de forma permanente.** Esto incluye los archivos caducados y los archivos que superan su fecha en la Papelera, incluso aquellos que tienen una copia en Code Interpreter. Los archivos que siguen en uso se conservan. Si la limpieza programada nunca ha rechazado un archivo elegible, lo elimina en la primera pasada que lo alcance.
+
+Antes de actualizar, pide a las personas que revisen su [biblioteca de archivos](/docs/user_guides/files#manage-your-files-in-the-file-library). En la versión v0.9.0, **Papelera** muestra la fecha de **Eliminación**. Los archivos pueden desaparecer de esa lista cuando llega su fecha, por lo que no muestra todos los que están programados para eliminarse.
+
+**Para evitar que se eliminen las copias de Code Interpreter y File Search**, configura lo siguiente en `librechat.yaml` en cada servidor **antes de la actualización**. El valor predeterminado de `fileConfig.retainedFileCleanup` cambia de `false` a `true`.
+
+```yaml
+fileConfig:
+  retainedFileCleanup: false
+```
+
+Revise las anulaciones guardadas para cada inquilino, rol, grupo y usuario también. La limpieza programada ahora utiliza la configuración del propietario del archivo, la cual puede anular `librechat.yaml`.
+
+Mientras el valor de la configuración sea `false`, la eliminación permanente de un archivo con cualquiera de las dos copias falla. El archivo permanece en la Papelera y la cuenta que lo posee no puede eliminarse. La limpieza sigue eliminando otros archivos vencidos.
+
+**Haz una copia de seguridad de la base de datos y detén todos los servidores y workers antiguos**, incluida cada instancia de v0.8.9 y v0.9.0, antes de iniciar la nueva versión. Nunca ejecutes las versiones en paralelo. Los servidores antiguos pueden no detectar que un archivo está en uso.
+
+Si el servidor no puede leer su fuente de configuración durante el inicio, se detiene en lugar de continuar con los valores predeterminados.
+
+Si la limpieza programada de una versión anterior rechazó un archivo caducado o un archivo que superó su fecha de la Papelera, el archivo recibe un periodo adicional en la Papelera cuando se vuelve elegible. La espera utiliza el valor `fileTrashRetentionDays` del propietario, con un máximo de 30 días. El registro del servidor muestra la fecha, o la primera y la última fecha si son distintas.
+
+Los archivos de File Search permanecen protegidos hasta que establezcas `fileConfig.vectorOwnershipTrackingStart` con la hora UTC a partir de la cual solo los servidores v0.8.9 o posteriores escribieron archivos. Nunca uses una hora futura. LibreChat también necesita registros de propiedad completos y `RAG_API_URL`. Consulta [Requisitos y recuperación de File Search](/docs/configuration/librechat_yaml/object_structure/file_config#file-search-requirements).
+
+**Antes de volver a la versión v0.8.8 o anterior**, termina las eliminaciones interrumpidas y establece `fileConfig.retainedFileCleanup` en `false`. Esas versiones no pueden leer los registros dejados por eliminaciones que no se completaron. Desactivar la limpieza por sí solo no los repara.
+
+### Otros cambios después de v0.9.0 [#other-changes-after-v090]
+
+- **Host del agente:** Si usas [`endpoints.agents.host`](/docs/configuration/agent_host#configuration-keys-and-environment-variables), verifica que `BAN_VIOLATIONS` coincida en ambos procesos y que `url` y `webUrl` apunten directamente a sus servicios. El overlay de Compose actualizado toma `BAN_VIOLATIONS` de `.env` incluso si `.env.agent-host` lo define. [Actualiza primero el proceso web](/docs/configuration/agent_host#updating-rolling-updates-mixed-versions-and-rollback) y luego el host del agente.
+
+- **URLs de callback de inicio de sesión:** En las versiones posteriores a la v0.9.0, se elimina la barra diagonal final de `DOMAIN_SERVER` antes de concatenar la ruta de callback para OAuth2, OpenID Connect y SAML (inicio de sesión normal y del Panel de administración). Si tu `DOMAIN_SERVER` termina en `/` y registraste una URL de callback con doble barra (`//`) en tu proveedor, registra en su lugar la URL con una sola barra. Consulta [URLs de callback](/docs/configuration/authentication/OAuth2-OIDC#callback-urls).
+
+- **Selector de archivos de SharePoint:** En versiones posteriores a la v0.9.0, se aceptan más [nombres de permisos de solo lectura](/docs/configuration/sharepoint#read-only-permission-names), como los que terminan en `.Read.Shared`. Los permisos que permiten escribir, administrar o enviar siguen rechazando el selector.
+
+- **Cargas rechazadas:** En las versiones posteriores a v0.9.0, muchas cargas rechazadas devuelven un estado `4xx` y un motivo en lugar de `500` `Error processing file`. Actualice cualquier script propio que llame a `/api/files`, `/api/files/images`, `/api/files/images/avatar` o `/api/files/speech/stt` y espere `500`.
+
+- **Modelos de voz a texto:** OpenAI dará de baja `whisper-1` y los modelos de transcripción `gpt-4o` el 26 de febrero de 2027, y LibreChat mantiene el modelo que usted indique. En las versiones posteriores a v0.9.0, `speech.stt.openai.model` es opcional en OpenAI y toma `gpt-transcribe` como valor predeterminado. Consulte [claves de voz a texto](/docs/configuration/librechat_yaml/object_structure/speech#stt).
+
+- **Imágenes de S3:** En las versiones posteriores a v0.9.0, las imágenes de chat y los avatares almacenados en S3 [se cargan a través de LibreChat](/docs/configuration/cdn/s3#how-pictures-load), por lo que un proxy inverso debe reenviar `/images/`. El primer inicio crea dos índices en `files` en segundo plano (con `MONGO_AUTO_INDEX=false`, créalos tú mismo).
+
+- **Conteos de Insights:** En las versiones posteriores a v0.9.0, los [conteos de herramientas y agentes](/docs/user_guides/insights#how-runs-and-calls-are-counted) incluyen más fallos y llamadas, y las ejecuciones detenidas ya no se cuentan como fallidas. Las ejecuciones anteriores no se corrigen, por lo que conviene comparar los periodos con cuidado.
+
+- **Artefactos en chats compartidos:** Al desarchivar un artefacto, ahora también se buscan los chats compartidos que lo incluyen. El primer inicio añade un índice en `sharedlinks` para esta consulta (con `MONGO_AUTO_INDEX=false`, créelo usted mismo: `{ "artifacts.artifactId": 1, tenantId: 1 }`, parcial sobre `artifacts.artifactId` existente).
+- **Herramientas integradas ocultas:** [`filteredTools` e `includedTools`](/docs/configuration/librechat_yaml/object_structure/config#filteredtools) ahora también se aplican a los agentes guardados, por lo que los agentes pierden una herramienta integrada oculta tras la actualización. Si la herramienta vuelve a mostrarse y sigue guardada en el agente, regresa sin necesidad de una migración ni de editar el agente.
+- **Inicio de sesión automático con OpenID:** Con `OPENID_AUTO_REDIRECT=true`, la página de inicio de sesión ahora [redirige directamente al proveedor](/docs/configuration/dotenv#openid-connect) también cuando se publica un enlace a los términos o a la política de privacidad. Con `modalAcceptance`, los usuarios aceptan los términos después de iniciar sesión.
+- **Listas de modelos integradas y modelos de respaldo:** En las versiones posteriores a v0.9.0, los modelos cuyo cierre por parte de sus proveedores ocurra en o antes del 29 de diciembre de 2026 se eliminan de las listas integradas de LibreChat para OpenAI, Anthropic, Google, AWS Bedrock y Vertex AI.
+
+  El modelo predeterminado de reserva cambia a `claude-sonnet-5-6` para Anthropic (era `claude-3-5-sonnet-latest` en v0.9.0) y a `gemini-3.5-flash-lite` para Google (era `gemini-1.5-flash-latest` en v0.9.0). Las listas explícitas configuradas por un administrador (`OPENAI_MODELS`, `ANTHROPIC_MODELS`, `GOOGLE_MODELS`, `BEDROCK_AWS_MODELS` o `models` en `librechat.yaml`) no cambian, al igual que los límites de tokens, los precios y las comprobaciones de capacidades.
+
+  Los chats guardados, los presets, los agentes y las especificaciones de modelo que mencionan un modelo eliminado siguen mostrando ese modelo en la interfaz. Los endpoints con clave de servidor que no tienen una lista de modelos explícita rechazan las solicitudes para ese modelo con `illegal_model_request`, mientras que las claves proporcionadas por el usuario omiten esa validación.
+
+- **Servicio de documentos:** Los archivos Compose predeterminados y el chart de Helm (a partir de `3.3.0`) inician un segundo contenedor que lee los documentos cargados.
+  - **Docker:** El servidor debe poder descargar su imagen, o `docker compose up` se detiene antes de iniciar cualquier servicio. El contenedor puede usar hasta 2 GB de memoria. Una instalación en la que `api` se ejecuta con `network_mode: host` necesita un cambio antes. Consulta [Servicio de documentos](/docs/local/docker#document-service).
+  - **Kubernetes:** Cada pod de LibreChat solicita 256 MiB más de memoria y puede usar hasta 2.5 GiB más. Consulta [Servicio de documentos](/docs/local/helm_chart#document-service).
+- **Servidores MCP con un `command`:** Los archivos de Compose pueden ejecutarlos en un contenedor propio. Esta opción está desactivada por defecto. LibreChat puede registrar una línea al iniciarse indicando que dicho servidor usa una carpeta o una dirección del contenedor de LibreChat.
+
+  No pasa nada: una versión posterior activará el contenedor de forma predeterminada, y la línea indica qué agregar antes de eso. Establece `MCP_PROGRAMS=1` en `.env` para usarlo ahora, o `MCP_PROGRAMS=0` para mantener los servidores donde se ejecutan. Consulta [MCP Programs](/docs/local/docker#mcp-programs).
+- **Herramientas en segundo plano a través de la API de Agentes:** Con la capacidad `run_in_background` activada, los agentes invocados a través de la API, Slack o Agent2Agent (A2A) pueden usar herramientas en segundo plano, y una respuesta puede tardar hasta 10 minutos más. Aumente el tiempo de espera HTTP de los clientes que no usan streaming, o reduzca `endpoints.agents.backgroundTasks.runEndWaitMs`. Consulte [Herramientas en segundo plano a través de la API](/docs/features/agents_api#background-tools-over-the-api).
+- **Herramientas que crean algo en respuestas en segundo plano:** Un agente con herramientas para programaciones, suscripciones o el Agent Builder puede usarlas en una respuesta en segundo plano y en una tarea de Agent2Agent (A2A). La respuesta se pausa hasta que el propietario de la clave de API la apruebe en el navegador.
+
+  Si una misma clave sirve a varias personas, usa una clave limitada a **Solo los chats en los que esta clave ha participado**, a la que no se ofrecen estas herramientas. Consulta [Programaciones, suscripciones y agentes](/docs/features/background_responses#schedules-subscriptions-and-agents).
+- **Monitorización del navegador con redacción:** Mientras `filters.messages.pii` usa `action: redact`, los cuerpos de solicitud y respuesta se omiten en las rutas que transportan texto de chat. Consulta [Redacción](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction).
+- **Papelera y servidores anteriores:** Si un servidor anterior utilizó un archivo que se encuentra en la Papelera, la limpieza programada devuelve el archivo o lo mantiene en la Papelera durante un período más, pero no puede detectar cada uso. Consulta [`fileTrashPurgeIntervalHours`](/docs/configuration/librechat_yaml/object_structure/config#filetrashpurgeintervalhours) para conocer la regla.
+  - Restaurar una carga de chat con fecha la mantiene al menos un día más; después, se aplica la fecha de finalización más reciente de los chats que todavía la utilizan (los chats permanentes la conservan y las cargas preparadas sin usar mantienen su fecha de caducidad original).
+- **Eliminar un archivo de un agente:** Al eliminar un archivo que te pertenece en el Agent Builder, este se mueve a la Papelera cuando ningún otro elemento lo utiliza, incluso con `fileConfig.retainedFileCleanup` desactivado. En la versión v0.9.0, al eliminarlo, es posible que se borre de forma permanente.
+
+  Mantiene el archivo en la biblioteca de archivos cuando un chat, otro agente, un proyecto, una programación, una versión guardada, un enlace compartido, un preset o una skill todavía lo utiliza. Consulta [Quitar un archivo de un agente](/docs/user_guides/agents#remove-a-file-from-an-agent).
+- **Patrones PII personalizados con `action: redact`:** En `filters.<source>.pii.customPatterns`, cualquier expresión regular que pueda coincidir con una cadena vacía (`a*`, `foo|`, `\b`) ahora detiene el inicio y hace fallar las recargas del Panel de administración (`Regex must not match an empty string when action is redact`), mientras que en v0.9.0 se cargaba y los mensajes se rechazaban al procesarlos.
+
+  Antes de actualizar, revisa `customPatterns` en cualquier fuente con `action: redact` y ajusta los patrones para que requieran al menos un carácter (por ejemplo, `a+` en lugar de `a*`); `block`, `audit` y la omisión de `action` no cambian. Consulta [Configuración de patrones](/docs/configuration/librechat_yaml/object_structure/message_filter#pattern-configuration).
+- **Migración de índices de tenant en `groups`:** `npm run migrate:tenant-indexes` ahora también elimina un índice `name_1` único existente en `groups`, mientras que deja intacto un índice `name_1` no único. En la versión v0.9.0 y anteriores, las bases de datos que tengan un índice `groups.name_1` único deben eliminarlo manualmente; consulta [Migración de índices de tenant](/docs/configuration/mongodb/tenant_index_migration#safety-and-recovery).
+
+## Preparándose para v0.8.9 [#preparing-for-v089]
+
+Usa Node.js **24.22.3** para las instalaciones locales. Haz una copia de seguridad de MongoDB, de `librechat.yaml` y de las credenciales de cifrado antes de cambiar de versión. Conserva `CREDS_KEY` y `CREDS_IV`, porque reemplazarlas no es una migración. Revisa [Config v1.3.19](/changelog/config_v1.3.19) para conocer los cambios desde la línea base [Config v1.3.18](/changelog/config_v1.3.18) del candidato.
+
+Actualice todas las réplicas de la API de LibreChat antes de habilitar cualquier función que las réplicas anteriores no puedan aplicar. Actualice por separado los clientes compatibles, los servicios de la Code API y los workers asociados. La imagen de LibreChat no actualiza una Code API desplegada de forma independiente ni los paquetes de lenguaje instalados en ella.
+
+### Compatibilidad entre versiones mixtas [#mixed-version-compatibility]
+
+| Superficie | Mientras permanezcan réplicas o clientes incompatibles | Después del despliegue |
+| --- | --- | --- |
+| Credenciales de usuario almacenadas | Establezca `credentials.writeFormat: legacy` en el YAML de despliegue en cada réplica. | Elimine la anulación para escribir valores `v3` con un IV aleatorio por valor. Esta versión lee ambos formatos. |
+| Códigos de respaldo de dos factores | Establezca `TWO_FACTOR_BACKUP_CODE_FORMAT=legacy` en cada réplica si los backends o clientes más antiguos no pueden leer los códigos seguros. | Elimínelo para emitir códigos de 128 bits aleatorios, con sal individual. Los códigos legacy siguen siendo válidos hasta que se regeneren. |
+| Cambios de dirección de correo electrónico | Establezca `emailChange.enabled: false` o `ALLOW_EMAIL_CHANGE=false`. La marca YAML tiene prioridad. | Habilítelo solo cuando cada nodo admita enlaces de restablecimiento de contraseña vinculados a la dirección. De lo contrario, un enlace de un nodo anterior podría seguir activo tras un cambio de correo. |
+| Elecciones de máquina por chat | Establezca `CODE_ENVIRONMENT_DECISION_VERSION=0` o `endpoints.agents.statefulCodeSessions.allowEnvironmentSelection: false`. | El protocolo de decisión v1 y la selección de máquina están activados por defecto. Solo los agentes con una lista explícita de máquinas permitidas pueden ofrecer opciones. |
+| Cambios de espacio de trabajo en chats guardados | Mantenga `statefulCodeSessions.conversationMoves.enabled` desactivado; `allowAttachDetach` es una opción separada que debe activarse explícitamente. | Habilítelo solo con el protocolo v1 en cada réplica de la API y con una Code API y workers compatibles. Actualice los clientes después. |
+| Aprobaciones de herramientas recordadas | Mantenga `endpoints.agents.toolApproval.agentModes: false`. | Actívelo explícitamente después de que cada réplica admita el modo. Las reglas de preguntar y denegar del administrador siguen siendo autoritativas. |
+| Finalizaciones de tareas en segundo plano por lotes | Establezca `endpoints.agents.backgroundTasks.completionReceiptBatching: false` mientras las réplicas más antiguas sirvan tráfico. | Elimine la anulación para entregar juntos los resultados listos. |
+| Renombrar chats en ejecución | Establezca `interface.runningChatRename: false` hasta que los trabajos antiguos de generación de títulos terminen. | Elimine la anulación para permitir renombrar chats en ejecución o con título provisional. |
+
+Cambiar de nuevo un interruptor de formato de escritura **no** convierte los datos ya almacenados. Una versión anterior no puede leer las credenciales guardadas como `v3` ni los códigos de respaldo seguros emitidos recientemente. Antes de revertir, reemplace o migre de forma deliberada los datos incompatibles en lugar de rotar las claves de cifrado.
+
+### Política de autenticación y seguridad [#authentication-and-security-policy]
+
+[Inicio de sesión con clave de acceso](/docs/configuration/authentication) es opcional y se activa mediante `ALLOW_PASSKEY_LOGIN=true`, y requiere HTTPS en producción. Mantén `PASSKEY_RP_ID` estable, ya que cambiarlo puede invalidar los registros existentes. `passkeys.perUserMax` sobrescribe `MAX_PASSKEYS_PER_USER` y su valor predeterminado es `20`.
+
+`ENFORCE_TWO_FACTOR_AUTHENTICATION` tiene por defecto el valor `false`. Cuando está habilitado, las cuentas de correo electrónico/contraseña y LDAP deben completar la inscripción antes de obtener una sesión completa, mientras que los proveedores federados gestionan su propia autenticación multifactor. Los presupuestos de códigos temporales (`TWO_FACTOR_TEMP_MAX`, `TWO_FACTOR_TEMP_WINDOW`) son independientes de los presupuestos de los pasos de configuración (`TWO_FACTOR_SETUP_MAX`, `TWO_FACTOR_SETUP_WINDOW`).
+
+Las asignaciones de permisos del sistema y los cambios que amplían el uso compartido de recursos fallan de forma segura (fail closed) por defecto si su escritura de auditoría previa al cambio falla. Las revocaciones no se bloquean por una interrupción del registro de auditoría, y solo `AUDIT_LOG_FAIL_CLOSED=false` desactiva esta protección. Otras mutaciones administrativas usan un orden de auditoría específico de cada operación, por lo que un error de auditoría no siempre implica una reversión (rollback).
+
+### Configuración de administrador y secretos [#admin-configuration-and-secrets]
+
+**Precedencia de perfiles y lápidas**
+
+La perfil Base activo de la base de datos sobrescribe los campos de implementación en YAML que pueden ser sobrescritos, antes que los perfiles de rol, grupo y usuario, independientemente de la prioridad numérica de Base. Los campos exclusivos de la implementación siguen procediendo de YAML y no pueden ser sobrescritos por Base. Los demás perfiles activos se combinan en orden de prioridad ascendente, con empates resueltos de forma determinista.
+
+Eliminar una anulación restaura la herencia, mientras que una lápida suprime un valor heredado. Los arrays ordinarios se suprimen completamente, y las colecciones con clave compatibles también permiten ocultar una entrada con nombre. Eliminar esa lápida restaura la herencia.
+
+**Escrituras por lotes atómicas**
+
+El endpoint `changes` de configuración de administración aplica un lote a un perfil de forma atómica. Usa `dryRun` para validar y `expectedRevision` para control de concurrencia optimista (`409` si la revisión está desactualizada). Revisa los resultados ignorados, ya que los ajustes protegidos pueden quedar sin aplicar sin que se rechace el lote. Las operaciones administrativas que afectan a varios documentos, como los cambios de nombre de roles, no son atómicas.
+
+**Listas de permitidos de variables de entorno**
+
+Las referencias `${ENV_VAR}` escritas por el administrador se limitan a los nombres utilizados en el YAML de despliegue, a las credenciales de los endpoints integrados y a `CONFIG_OVERRIDE_ENV_ALLOWLIST` (separados por comas o espacios). Los nombres desconocidos se rechazan al guardar y se resuelven a nada en tiempo de ejecución.
+
+Los overrides de Vertex AI son más restrictivos: `endpoints.anthropic.vertex` solo puede usar nombres de variables de entorno referenciados en la configuración de Vertex del YAML de despliegue, no la lista de permitidos general. Los campos de texto literal están exentos: `interface`, `modelSpecs`, los prompts de título/actividad/etiqueta de razonamiento del endpoint, los prompts de resumen, las instrucciones de memoria y los prompts de change-tracking de Firecrawl.
+
+**Secretos vinculados al destino**
+
+Las credenciales almacenadas de búsqueda web, MCP y Azure están vinculadas a sus destinos. Cualquier escritura que cambie o elimine un destino vinculado debe volver a introducir o eliminar la clave almacenada en la misma escritura. Ante `secret_reentry_required`, solicita nuevamente el secreto en lugar de reintentar silenciosamente una clave antigua contra una nueva URL. Los perfiles de administrador no pueden redirigir credenciales propiedad del entorno ni del usuario.
+
+**Re-derivación de endpoints (`CONFIG_REDERIVE_ENDPOINTS`)**
+
+`CONFIG_REDERIVE_ENDPOINTS` está desactivado por defecto en esta versión. Las anulaciones de perfil para los grupos de Azure, `endpoints.anthropic.vertex` y (en v0.8.9) el interruptor de Azure Assistants se mantienen almacenadas pero inactivas hasta que se habiliten. v0.9.0 [elimina los endpoints de Assistants](/docs/configuration/pre_configured_ai/assistants) y ese interruptor.
+
+Revise los diagnósticos de inicio de los perfiles afectados y de los grupos no resolubles antes de habilitar `CONFIG_REDERIVE_ENDPOINTS` en todas las réplicas. La configuración de Vertex del perfil solo se aplica donde el YAML de despliegue configura Vertex, usando su archivo de clave y su región propiedad del despliegue.
+
+**Cambios de nombre y eliminaciones de roles**
+
+Cambiar el nombre de un rol personalizado traslada sus miembros, su perfil de configuración, sus concesiones y sus entradas de ACL dentro de su tenant. Eliminar un rol personalizado reasigna los miembros a `USER` y elimina la configuración y las concesiones dependientes. Estos cambios de múltiples documentos no constituyen una transacción atómica. Tras un fallo, inspeccione el estado actual antes de reintentar; el acceso ya revocado puede permanecer revocado.
+
+### Autenticación estricta de inquilinos [#strict-tenant-authentication]
+
+Con `TENANT_ISOLATION_STRICT=true`, las rutas de autenticación y de cuenta requieren un tenant real, no del sistema, antes de buscar un usuario. Si falta el contexto del tenant, se devuelve `403` con `TENANT_CONTEXT_REQUIRED`, y los flujos de OAuth usan su redirección de error.
+
+Verifique el enrutamiento de inquilinos (tenant routing) en el proxy de confianza o en el límite de autenticación, incluidas las rutas de inicio de sesión y de actualización de tokens (refresh). No evite un inquilino faltante desactivando el aislamiento estricto ni confiando en encabezados públicos arbitrarios.
+
+Las comprobaciones de inicio a nivel de despliegue, la sincronización de índices y las migraciones de permisos se ejecutan en un ámbito de sistema explícito. Cuando una migración escribe un recurso, preserva la partición de tenant de ese recurso. Estas comprobaciones no conceden a las solicitudes de autenticación normales un mecanismo de reserva al tenant del sistema.
+
+### Índices de sondeo para la entrega de disparadores [#trigger-delivery-polling-indexes]
+
+El inicio utiliza el nombre corto `trigger_delivery_background_poll` para los nuevos índices de sondeo de entrega en segundo plano, evitando el límite de 128 caracteres de Cosmos DB. Los índices existentes equivalentes conservan sus nombres, claves y collation efectiva, por lo que no es necesario eliminarlos ni renombrarlos.
+
+Las definiciones de índice incompatibles y los fallos de metadatos o permisos siguen apareciendo como errores. Esta corrección de inicio es independiente de la migración de reserva de MCP que aparece a continuación.
+
+### Migración de reserva de nombres de MCP [#mcp-name-reservation-migration]
+
+Los nombres de MCP ahora se reservan por inquilino (tenant) mediante un índice único en `{ name, tenantId }`. Las reservas existentes sin identidad de inquilino permanecen como lápidas globales. Su propietario original no puede recuperarse de forma segura, por lo que no deben eliminarse ni reasignarse.
+
+Para migrar únicamente `mcpnames` manteniendo el chat disponible:
+
+1. Respalda la base de datos y realiza un ensayo en tu motor y versión de base de datos. Las pruebas con MongoDB y una simulación no demuestran la compatibilidad con DocumentDB.
+2. Bloquee temporalmente la creación de MCP, la eliminación de MCP y la eliminación de cuentas en su edge, incluidos los alias de ruta base. Cubra `POST /api/mcp/servers`, `DELETE /api/mcp/servers/:serverName` y `DELETE /api/user/delete`. Pause también los escritores de reservas específicos de CLI, administración, tareas en segundo plano y forks, y luego drene las operaciones ya admitidas. Esta restricción es operativa, no un interruptor integrado; el chat y las lecturas pueden seguir activos.
+3. Actualice cada réplica y escritor de la API antes de reabrir las escrituras. Verifique los digests de las imágenes, drene los procesos, trabajos y scripts antiguos, y evite que se realice un rollback o un autoescalado hacia imágenes antiguas.
+4. Ejecute un contenedor de mantenimiento a partir de la imagen actualizada con el `MONGO_URI` de escritura del despliegue, así como sus credenciales y configuración TLS. Desde `/app`, ejecute los comandos indicados a continuación. `--writers-upgraded` confirma que todos los escritores están actualizados; el comando no puede detectar ni aislar réplicas antiguas.
+
+```bash
+npm run migrate:mcp-reservations:dry-run
+npm run migrate:mcp-reservations -- --writers-upgraded
+```
+
+5. Exigir código de salida cero. Verifique `db.mcpnames.getIndexes()`: el índice único completo `name_1_tenantId_1` debe existir y el índice heredado `name_1` debe estar ausente. Ensaye la creación con el mismo nombre entre inquilinos distintos, así como la eliminación individual y masiva, antes de eliminar la puerta temporal.
+
+El comando verifica la restricción de reemplazo antes de eliminar la anterior, conserva los documentos y los índices personalizados, y desactiva la creación automática de índices durante su proceso. La ejecución en seco (dry run) solo comprueba la presencia de los índices; no construye índices ni valida los permisos.
+
+En caso de fallo, mantén la compuerta cerrada, revisa los índices restantes y vuelve a ejecutar la migración después de corregir la causa. Una migración completada es idempotente, aunque la creación de índices puede consumir recursos o añadir latencia. El procedimiento más amplio `migrate:tenant-indexes` requiere que todos los escritores estén detenidos; nunca lo ejecutes contra un despliegue en producción. Consulta las [instrucciones de actualización upstream](https://github.com/LibreChat-AI/LibreChat/blob/main/UPGRADING.md#mcp-name-reservations).
+
+### Compatibilidad de paquetes compartidos [#shared-package-compatibility]
+
+Los paquetes compartidos actualizados utilizan Zod 4. Las integraciones personalizadas que importan y combinan los esquemas de LibreChat deben actualizar su uso de Zod y recompilarse con versiones de paquetes compatibles. No sustituyas estos paquetes por Zod 3.
+
+Esta versión conserva los campos de configuración opcionales omitidos y los diagnósticos de validación. No se necesita un incremento de la versión de YAML ni una reescritura general de la configuración para la migración de la biblioteca.
+
+Los frontends personalizados que importen controles eliminados de `@librechat/client` (`Select`, `SelectDropDown`, `Dialog`, `DialogTemplate` y `DropdownMenu` de Radix) deben migrar a controles mantenidos. Use `OGDialog` u `OGDialogTemplate` para los diálogos, `Dropdown` para los selectores de valor único y `DropdownPopup` o los primitivos de Ariakit para los menús de acciones. Los consumidores internos de LibreChat ya están migrados; los despliegues autoalojados no necesitan reescribir su configuración.
+
+### Telemetría del navegador [#browser-telemetry]
+
+RUM, registros del cliente y reproducción de sesiones son opciones de activación independientes. Los valores YAML `telemetry.rum.enabled` y `telemetry.rum.sessionReplay.enabled` tienen prioridad sobre los valores de reserva del entorno; si se omiten, se mantiene la configuración del entorno, y un `sessionReplay: {}` vacío desactiva la reproducción.
+
+- `RUM_CLIENT_LOGS=true` habilita los registros de diagnóstico del cliente depurados únicamente en el modo de proxy autenticado.
+- `RUM_SESSION_REPLAY_ENABLED=true` activa la reproducción de sesiones cuando RUM está habilitado, y reemplaza el mecanismo de respaldo obsoleto e inverso `RUM_DISABLE_REPLAY`.
+- `RUM_PROXY_BODY_LIMIT` tiene como valor predeterminado `3mb`. Las trazas y los registros comparten el presupuesto del usuario autenticado (`RUM_PROXY_USER_MAX=240` por `RUM_PROXY_USER_WINDOW=1` minuto); las solicitudes que excedan este límite devuelven `429`.
+- Replay enmascara el texto y los valores de los campos de entrada, y excluye las pantallas de inicio de sesión, pero **no es una solución general de prevención de pérdida de datos (DLP)**. Pruebe con datos sintéticos antes de grabar a usuarios reales. La ingesta directa de tokens públicos omite el filtrado de repetición del lado del servidor y requiere su propia política de recolección.
+
+El exportador de trazas elimina los encabezados de autorización, cookie, clave de API, token y firma, incluidos los nombres de encabezados personalizados que coincidan, y omite los cuerpos de las solicitudes en los endpoints de autenticación y credenciales. Los cuerpos ordinarios siguen disponibles con la captura avanzada. Si la captura avanzada estaba habilitada, revise la telemetría retenida y el acceso al collector, revoque las credenciales expuestas y elimine los datos afectados según su política de retención.
+
+`LOG_REDACTION_MAX_NODES=5000` limita el trabajo de redacción por cada registro de log del servidor. Los objetos y las cadenas ponderadas por longitud consumen ese presupuesto, y los campos que lo excedan se reemplazan en lugar de exportarse sin redactar. Esta configuración a nivel de proceso se lee cuando el logger se inicializa.
+
+### Aplicaciones conectadas de programación y MCP [#connected-coding-and-mcp-apps]
+
+Las sesiones con estado de Code siguen siendo altamente experimentales. La inscripción aprobada solo desde el navegador no concede por sí sola a cada agente acceso a una máquina. Configure el entorno adjunto, habilite la inscripción de workers principales y `browserSetup.enabled`, establezca la `instance` pública canónica, inicie un worker compatible y guarde la lista de permitidos explícita de máquinas del agente. Los chats nuevos solo pueden elegir entre esa lista de permitidos; los chats existentes conservan la decisión registrada.
+
+La integración opcional `endpoints.agents.pullRequests` necesita un worker compatible que informe el estado de git, Code API `CODEAPI_BRIDGE_LANE_GIT=true`, un ámbito de repositorio y un token de proveedor con alcance limitado. GitHub requiere acceso de solo lectura a Pull requests, Checks y Contents; GitLab y Bitbucket utilizan sus credenciales específicas de proveedor. La OAuth por usuario es una opción independiente que debe activarse de forma explícita.
+
+Los nuevos MCP Apps requieren `mcpSettings.apps: true`. Si se omite, se mantiene el comportamiento heredado de HTML en línea, y `false` deshabilita ambos. Despliegue el sandbox de MCP App en un origen dedicado enrutado a `/api/mcp/sandbox`; la política de sandbox del despliegue no es una anulación por rol, grupo o usuario. Siga la [guía de configuración de MCP](/docs/configuration/librechat_yaml/object_structure/mcp_settings) para la configuración del origen del sandbox y de la compilación.
+
+### Despliegue de la limpieza de archivos [#file-cleanup-rollout]
+
+Si va a actualizar directamente a una versión posterior a v0.9.0, siga [La limpieza de archivos está activada por defecto](#file-cleanup-after-v090) antes de iniciar la nueva versión.
+
+**Solo para v0.8.9 y v0.9.0**, la limpieza de las copias de Code Interpreter y File Search está desactivada de forma predeterminada. Para activarla, establezca `fileConfig.retainedFileCleanup` en `true` en `librechat.yaml` solo cuando todos los servidores y todas las versiones a las que pueda volver (rollback) sean v0.8.9 o posteriores.
+
+En esas versiones, la limpieza programada no verifica las anulaciones de cada propietario de archivos. Puede eliminar archivos vencidos en su primera pasada, sin un periodo de espera. Consulta [Cuando un archivo no se puede eliminar](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup) para conocer los requisitos adicionales de File Search y los pasos de recuperación.
+
+### Otros valores predeterminados modificados [#other-changed-defaults]
+
+- Enter envía los mensajes de forma predeterminada. Los usuarios pueden cambiar esta preferencia en Configuración.
+- La redimensión de imágenes en el navegador está activada de forma predeterminada cuando se omite `fileConfig.clientImageResize.enabled`. Los valores explícitos `true` o `false` aplican la elección para toda la implementación.
+- `interface.retentionMode: ephemeral` fuerza que cada chat sea temporal. Antes de volver a `temporary`, elimina los plazos de retención de los registros que deben dejar de expirar; los plazos existentes no se migran automáticamente.
+- Los chats temporales, incluidos los chats en modo efímero, no se rastrean ni se puntúan mediante retroalimentación a menos que `langfuse.trace.temporaryChats` esté habilitado.
+- `interface.historyCacheTtlMs` tiene como valor predeterminado `60000`, `historyCacheRecent` tiene como valor predeterminado `1` y `historyCacheMaxBytes` tiene como valor predeterminado `8388608` bytes, lo que limita el tiempo que permanecen en caché los historiales abandonados recientemente.
+- `toolCallPreviews` usa por defecto vistas previas acotadas para los clientes que las soliciten (`outputChars` y `argsChars` tienen por defecto el valor `512`). Las exportaciones y los clientes que no solicitan vistas previas conservan el contenido completo.
+
+Consulta la [referencia de la interfaz](/docs/configuration/librechat_yaml/object_structure/interface), la [referencia de Agents](/docs/configuration/librechat_yaml/object_structure/agents) y la [referencia del entorno](/docs/configuration/dotenv) para ver las opciones existentes.

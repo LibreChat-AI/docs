@@ -1,0 +1,526 @@
+---
+title: Agent Host
+seoTitle: 在独立进程中运行 LibreChat Agent 任务
+icon: Cpu
+description: >-
+  在独立进程中运行 LibreChat 智能体任务,使用独立的环境变量、最小权限的 MongoDB 登录,以及 Docker Compose 或 Helm
+  部署配置。
+---
+
+自 v0.9.0 起,LibreChat 可以在同一版本的第二个进程(即智能体主机,agent host)中执行智能体运行。Web 进程负责保留登录、页面和 HTTP API,将智能体运行交给第二个进程,并将回答回传。
+
+小型部署不需要此配置。如果 `librechat.yaml` 中未设置 `endpoints.agents.host`,所有组件将继续运行在同一个进程中,不会有任何变化。
+
+## 需求与流程拆分 [#requirements-and-process-split]
+
+在独立进程中运行智能体（agent）需要满足以下条件：
+
+- **两个进程使用相同发布版本:** 两个进程必须运行相同的 LibreChat 版本,即 v0.9.0 或更高版本。
+- **Redis 与 Redis Streams:** 两个进程必须共享同一个 Redis 实例(Redis Streams 是 Redis 的仅追加日志,用于在进程之间传递流式事件)。设置 `USE_REDIS=true`,并保持 `USE_REDIS_STREAMS` 未设置(默认值为 `USE_REDIS`),或将其设置为 `true`。
+- **持久化检查点（Durable checkpointer）：** 检查点用于在各步骤之间存储智能体的运行状态。请省略 `endpoints.agents.checkpointer.type`，或将其设置为 `mongo`；`memory` 会在启动时被拒绝。
+- **共享内部密钥:** 两个进程共享 `AGENT_SIGNING_KEY`(至少 32 个字符,且与 `JWT_SECRET` 不同)。它们还共享服务令牌(`AGENT_HOST_TOKEN` 或 `endpoints.agents.host.tokenFile`,至少 32 个可见 ASCII 字符)。
+- **数据库登录:** 为实现最小权限访问,Web 进程需要对 LibreChat 数据库拥有 `readWrite` 权限,并对 `run_users` 视图拥有 `collMod` 权限(或使用 `dbAdmin`、`dbOwner` 或 `root`)。代理主机应使用其专用登录凭据,且仅拥有针对各集合的权限。
+- **共享文件:** 推荐使用对象存储(S3、Azure 或 Firebase)。若使用本地文件存储,两个进程必须共享 `/app/client/public/images` 和 `/app/uploads`(如果使用了 `/app/skill` 或 `DEPLOYMENT_PLUGINS_DIR`,也需共享这些路径)。
+
+### 每个进程持有的内容 [#what-each-process-holds]
+
+| 范围 | Web 进程(`api`) | 运行进程(`agent-host`) |
+| --- | --- | --- |
+| 变量 | `.env`(Compose)或 `global.librechat.existingSecretName`、`librechat.configEnv` 和 `global.librechat.env`(Helm) | `.env.agent-host` 加上 Compose 服务地址,或 `agentHost.existingSecretName`、过滤后的 `librechat.configEnv`、`agentHost.configEnv` 和 `agentHost.env`(Helm) |
+| MongoDB 登录 | `librechat`(对 LibreChat 数据库具有 `readWrite`,并对 `run_users` 具有 `collMod`) | `agent-host`(仅有单个集合的权限;通过 `run_users` 读取用户;不能创建或删除集合或索引) |
+| 仅限 Web 的密钥 | 有 | 无(若存在任何此类密钥则拒绝启动) |
+| 共享密钥 | `AGENT_SIGNING_KEY` 和服务令牌(`tokenFile` 或 `AGENT_HOST_TOKEN`) | `AGENT_SIGNING_KEY` 和服务令牌(`AGENT_HOST_TOKEN` 或 `tokenFile`) |
+| 网络 | 默认网络和 `agents`,以及 v0.9.0 之后版本中的 `extraction`(Compose);Ingress 和集群 Service(Helm) | `agents` 网络,以及 v0.9.0 之后版本中的 `extraction`(Compose);内部 ClusterIP Service 和可选的 NetworkPolicy(Helm) |
+| 发布端口 | 有(例如 `3080`) | 无(默认内部端口 `3081`) |
+| ServiceAccount(Helm) | Chart 默认值 | 专用 ServiceAccount,且 `automountServiceAccountToken: false` |
+| Node 二进制文件(Docker/Helm) | 标准 `node` | `/usr/local/libexec/librechat/node`(仅执行模式 `0111`) |
+
+### 为什么要拆分密钥 [#why-secrets-are-split]
+
+web 进程持有用于登录、静态加密、入站集成或服务签名的所有凭据。如果 agent 主机的环境变量或 env 文件中设置了以下任何变量,该主机将拒绝启动:
+
+- **静态加密:** `CREDS_KEY`、`CREDS_KEY_PREVIOUS`、`CREDS_IV`
+- **用户会话与身份提供商：** `JWT_SECRET`、`JWT_REFRESH_SECRET`、`OPENID_CLIENT_SECRET`、`OPENID_SESSION_SECRET`、`SAML_SESSION_SECRET`、`GOOGLE_CLIENT_SECRET`、`FACEBOOK_CLIENT_SECRET`、`GITHUB_CLIENT_SECRET`、`DISCORD_CLIENT_SECRET`、`APPLE_PRIVATE_KEY_PATH`、`LDAP_BIND_CREDENTIALS`、`ADMIN_PANEL_SESSION_SECRET`
+- **邮件和渠道服务:** `EMAIL_PASSWORD`、`MAILGUN_API_KEY`、`CHANNEL_SERVICE_TOKEN`、`DISCORD_SERVICE_TOKEN`、`DISCORD_EDGE_SIGNING_KEY`
+- **代码沙箱与 RAG 签名:** `CODEAPI_JWT_PRIVATE_KEY`、`CODEAPI_JWT_PRIVATE_KEY_BASE64`、`CODEAPI_JWT_PRIVATE_JWK_JSON`、`RAG_JWT_SECRET`(其他 `CODEAPI_JWT_*` 设置需同时应用于两个进程)
+- **个人计算机配对管理员令牌:** `CODE_BRIDGE_ADMIN_TOKEN`,以及 `librechat.yaml` 中 `endpoints.agents.statefulCodeSessions.environments[].pairing.tokenEnv` 所指定的任意变量
+
+当运行需要用户存储的 API 密钥、插件或 MCP 凭据,或 OAuth 或 OpenID 令牌时,它会向 Web 进程发起请求。它还会使用经过签名的、按运行区分的票据,申请短期有效的 RAG 或沙箱令牌以及个人计算机状态。
+
+使用 `filters.messages.pii.action: redact` 时,每个用户都拥有一把专属密钥,用于加密被脱敏消息的原始内容。LibreChat 将该密钥存储在 `usertextkeys` 中,并使用 `CREDS_KEY` 进行加密,因此 agent 主机的数据库登录账号无法读取它。只有在文本被替换的消息中,agent 主机才会收到对应用户的密钥。
+
+在 v0.9.0 之后的版本中,代理主机还可以请求一个由该密钥派生出的密钥,用于访问 Agents API 所保存的推理内容、文件和排队请求,以及批准暂停的计划任务。该密钥仅针对本次运行的用户提供,且无法打开任何消息。无需进行任何设置。
+
+两个进程共享 `AGENT_SIGNING_KEY`,同时无需将 `JWT_SECRET` 暴露给 agent 主机。agent 主机使用该密钥签发短期有效的令牌(操作登录链接和已持久化的 MCP App 绑定),供 web 进程随后进行验证。
+
+两个进程还共享服务令牌(`tokenFile` 或 `AGENT_HOST_TOKEN`),用于在它们之间认证内部调用。请像保护其他机密信息一样将其保密,并且只将其提供给这两个进程。
+
+在 MongoDB 中,Web 进程会创建和更新索引以及 `run_users` 视图。该视图会省略密码哈希、二次验证密钥、刷新令牌以及其他私密用户字段。
+
+Agent 主机通过 `run_users` 读取用户数据，无法创建或删除集合（collections）或索引（indexes）。余额扣减、工具审批的持久化、初始资源所有权授权以及审核违规记录，均会发送至 Web 进程进行记录。
+
+在官方 Docker 镜像中,agent 宿主进程从 `/usr/local/libexec/librechat/node` 启动,该文件的所有者为 `root`,权限模式为 `0111`(可执行,但对非 root 的容器用户不可读)。在 Linux 上,这可以防止以同一用户运行的其他进程(例如 `stdio` MCP 服务器)读取 agent 宿主进程的环境变量或内存。
+
+通过 `docker compose exec` 手动启动的 shell 仍然会继承容器的环境变量。这是进程级别的操作系统边界,而不是完整的容器沙箱。
+
+## 使用 Docker Compose 进行设置 [#setup-with-docker-compose]
+
+`docker-compose.agent-host.yml` 是 `docker-compose.yml` 的覆盖配置文件。它会从 `ghcr.io/librechat-ai/librechat:${LIBRECHAT_IMAGE_TAG:-latest}` 同时运行 `api` 和 `agent-host` 两个服务,并新增 Redis 以及一个一次性运行的 `mongodb-logins` 容器。此外,它还会启用 MongoDB 身份验证(`mongod --auth`),并将 `agent-host` 放置在单独的 `agents` 网络中,且不发布任何端口。
+
+`deploy-compose.yml`(它使用 `librechat-api`)的结构与此覆盖文件不同,无法与此覆盖文件配合使用。`docker-compose.mongo-replica.yml` 也无法与其组合使用,因为经过身份验证的副本集需要密钥文件。
+
+如果您本地没有克隆 LibreChat 仓库,请从您的发布版本中下载 `docker-compose.agent-host.yml`,并将其放置在与 `docker-compose.yml` 相同的目录中。启动前,请确保该目录中已存在 `librechat.yaml` 文件。
+
+<Steps>
+  <Step>
+
+### 在 `.env` 中添加共享变量 [#add-shared-variables-to-env]
+
+将以下变量添加到 `.env` 中。使用 `openssl rand -hex 32` 生成唯一的随机值:
+
+- `MONGO_ROOT_PASSWORD`、`MONGO_APP_PASSWORD` 和 `MONGO_AGENT_HOST_PASSWORD` 各自必须至少包含 16 个字符，且只能由字母、数字、`_` 或 `-` 组成，并且三者必须互不相同。
+- `AGENT_HOST_TOKEN` 必须至少包含 32 个可见的 ASCII 字符。
+- `AGENT_SIGNING_KEY` 必须至少包含 32 个字符,并且必须与 `JWT_SECRET` 不同。
+
+```bash filename=".env"
+LIBRECHAT_IMAGE_TAG=v0.9.0
+AGENT_HOST_TOKEN=<random-32+-chars>
+AGENT_SIGNING_KEY=<random-32+-chars>
+MONGO_ROOT_PASSWORD=<random-16+-alnum-or-dash-underscore>
+MONGO_APP_PASSWORD=<different-random-16+-chars>
+MONGO_AGENT_HOST_PASSWORD=<different-random-16+-chars>
+REDIS_PASSWORD=<random-password>
+```
+
+**你应该看到的内容：** 在创建运行环境文件之前，`.env` 中应包含 `LIBRECHAT_IMAGE_TAG`、`AGENT_HOST_TOKEN`、`AGENT_SIGNING_KEY`、三个互不相同的 MongoDB 密码，以及 `REDIS_PASSWORD`。
+
+  </Step>
+  <Step>
+
+### 创建 `.env.agent-host` [#create-envagent-host]
+
+创建用于运行进程的 `.env.agent-host`。请勿将 `.env` 复制到其中，因为只要存在任何仅限 Web 端的密钥，代理主机就会拒绝启动。该覆盖文件会自动提供 `MONGO_URI`、Redis 设置、`DOMAIN_CLIENT`、`DOMAIN_SERVER`、`MEILI_HOST`、`RAG_API_URL`、`AGENT_HOST_TOKEN` 和 `AGENT_SIGNING_KEY`。
+
+```bash filename=".env.agent-host"
+# Model provider keys that agents use, plus every variable referenced by
+# librechat.yaml for models, MCP servers, remote A2A agents, or tools.
+OPENAI_API_KEY=<your-key>
+ANTHROPIC_API_KEY=<your-key>
+
+# Copy any run-relevant non-secret settings from .env with the same values:
+# file storage, code execution (excluding CODEAPI_JWT_PRIVATE_KEY*),
+# web search, moderation, and limits.
+
+# Optional: index answers in Meilisearch as soon as they are saved.
+# SEARCH=true
+# MEILI_MASTER_KEY=<same-as-meilisearch>
+
+# Optional: enable /metrics on port 3081 with Authorization: Bearer <METRICS_SECRET>.
+# METRICS_SECRET=<random-secret>
+```
+
+**你应该看到的结果：** `.env.agent-host` 与 `.env` 位于同一目录下，且仅包含提供商密钥、`librechat.yaml` 中引用的变量，以及非机密的运行设置（不包含仅供 Web 端使用的机密信息）。
+
+  </Step>
+  <Step>
+
+### 在 `librechat.yaml` 中配置 `endpoints.agents.host` [#configure-endpointsagentshost-in-librechatyaml]
+
+在启动容器**之前**,于 `librechat.yaml` 的 `endpoints.agents` 下添加 `host` 配置块。将 `webUrl` 设置为与 `.env` 中的 `PORT` 一致(默认为 `3080`)。
+
+```yaml filename="librechat.yaml"
+version: 1.3.21
+endpoints:
+  agents:
+    host:
+      url: http://agent-host:3081
+      webUrl: http://api:3080
+      tokenFile: /run/secrets/agent-host-token
+```
+
+**你应该看到的结果:** `librechat.yaml` 中定义了 `endpoints.agents.host`,包含 `url`、`webUrl` 以及 `tokenFile: /run/secrets/agent-host-token`,并已准备好供两个容器以只读方式挂载。
+
+  </Step>
+  <Step>
+
+### 同时启动两个进程 [#start-both-processes]
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml up -d
+```
+
+请保持以下顺序：先更新 `librechat.yaml`，然后再启动。只有在配置了 `endpoints.agents.host` 的情况下启动时，Web 进程才会创建所需的 MongoDB 索引和 `run_users` 视图。
+
+**你应该看到的结果:** `mongodb-logins` 输出日志 `MongoDB logins are ready` 并以退出码 `0` 结束。`redis` 和 `agent-host` 变为 `healthy` 状态,且 `agent-host` 输出日志 `Agent host listening on port 3081`。
+
+因为在仅修改 `librechat.yaml` 时,`up -d` 不会重启正在运行的容器,所以此后每次编辑 `librechat.yaml` 之后,都需要重启这两个服务:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml restart api agent-host
+```
+
+  </Step>
+</Steps>
+
+### 在 Compose 与外部 MongoDB 中的数据库登录 [#database-logins-in-compose-and-external-mongodb]
+
+使用 `docker-compose.agent-host.yml` 时,每次启动时 `mongodb-logins` 都会先于 `api` 和 `agent-host` 运行。它会创建 `root`、`librechat` 和 `agent-host` 用户,即使是在之前未启用身份验证的现有数据库上也是如此。当 `.env` 发生变化时,它还会更新 `librechat` 和 `agent-host` 的密码,并为当前运行的版本刷新 `agent-host` 的角色权限。
+
+将 `mongodb-logins` 配置下的 `checkpointCollectionName` 和 `checkpointWritesCollectionName` 保持未设置,以使默认集合名称保持一致。`root` 密码保持首次设置时的值;如需更改,请先在 MongoDB 中更新,然后再更新 `.env` 中的配置。
+
+如果您使用外部 MongoDB 而不是 Compose 覆盖文件中内置的数据库,请自行创建角色和用户。首先打印该版本所需的权限(将 `LibreChat` 替换为您的数据库名称):
+
+```bash
+docker run --rm ghcr.io/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+```
+
+在完整的 `librechat` 镜像上,`npm run --silent agent-host:rights -- LibreChat` 会输出相同的 JSON;`node /app/config/agent-host-rights.js` 在 `librechat` 和 `librechat-api` 两个镜像上均可正常运行。如果 `librechat.yaml` 重命名了 `agent_checkpoints` 或 `agent_checkpoint_writes`,请在应用 `rights.json` 之前,将其中的这些名称替换为对应的新名称。
+
+请以管理员身份在包含 `rights.json` 的目录中运行以下 `mongosh` 命令:
+
+```js
+use admin
+const privileges = JSON.parse(fs.readFileSync('rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+生成的权限包括 `listCollections`(用于验证 `run_users`)以及对 `processpresences` 的写入权限(`find`、`insert`、`update`、`remove`)。
+
+web 进程登录还必须使用 `collMod` 更新 `run_users`,而 MongoDB 内置的 `readWrite` 角色不包含该权限。除非你的 web 登录已拥有 `dbAdmin`、`dbOwner` 或 `root` 角色,否则请在 `admin` 数据库中创建此角色,并将其授予 web 登录所在的身份验证数据库。将 `LibreChat`、`librechat` 以及第二个 `use` 的目标替换为你的数据库名称、登录名称和 `authSource` 数据库。
+
+```js
+use admin
+db.createRole({
+  role: 'run-users-view',
+  privileges: [{ resource: { db: 'LibreChat', collection: 'run_users' }, actions: ['collMod'] }],
+  roles: [],
+})
+
+// Switch to the web login's authentication database (for example, admin or LibreChat)
+use admin
+db.grantRolesToUser('librechat', [{ role: 'run-users-view', db: 'admin' }])
+```
+
+<Callout type="warning" title="Amazon DocumentDB 5 及更早版本">
+  Amazon DocumentDB 5 及更早版本不支持视图（views），因此代理主机无法通过 `run_users` 读取用户数据。在这些版本上，其登录账户还需要对 `users` 集合拥有 `find` 权限，这意味着代理主机可以读取密码哈希和二次验证字段。如果希望对运行进程隐藏用户机密信息，请使用支持视图的 MongoDB 版本。
+</Callout>
+
+### 验证 Docker Compose 设置 [#verify-docker-compose-setup]
+
+1. 使用 `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml ps` 检查容器健康状态。你应该看到 `api` 正在运行,并且 `agent-host` 显示为 `healthy`(其健康检查会调用 `http://127.0.0.1:3081/readyz`)。
+2. 使用 `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml logs api agent-host` 检查启动日志。你应当看到 `Agent host listening on port 3081`,并且没有 `[agent host] Not ready` 或 refused-command 相关的日志行。
+3. 在网页应用中向智能体发送一条消息,并确认流式回答完整生成并已保存。
+
+### 返回单进程模式(Docker Compose) [#go-back-to-one-process-docker-compose]
+
+1. 删除 `librechat.yaml` 中 `endpoints.agents` 下的 `host` 代码块。
+2. 停止覆盖层堆栈，并在不使用覆盖层的情况下启动：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.agent-host.yml down
+docker compose up -d
+```
+
+你现有的 MongoDB 数据会保持完好;仅使用 `docker-compose.yml` 即可再次启动 MongoDB,且不带 `--auth` 参数。
+
+## 使用 Helm 进行设置(Kubernetes) [#setup-with-helm-kubernetes]
+
+在 Helm Chart 中设置 `agentHost.enabled: true` 会新增一个第二 Deployment(`<release>-librechat-agent-host`)和一个经过过滤的 ConfigMap。同时还会新增一个不带 API token 的专用 ServiceAccount。
+
+该图表还会添加一个内部 ClusterIP Service(仅可在集群内部访问)和一个 NetworkPolicy(一组限制 Pod 流量的 Kubernetes 规则,通过 `agentHost.networkPolicy.enabled: true` 默认启用)。`agentHost.enabled` 的默认值为 `false`,因此图表输出保持不变。
+
+该 chart 可与 `librechat` 或 `librechat-api` 镜像配合使用(`librechat-api` 不会预先安装用于 Python `stdio` MCP 服务器的 `python3`)。由于目前 chart 模板仅通过渲染方式验证过,请先在预发布(staging)集群中测试此配置。
+
+<Steps>
+  <Step>
+
+### 启用 Redis 并选择兼容的版本 [#enable-redis-and-choose-a-compatible-release]
+
+启用内置的 Redis(`redis.enabled: true`),或者配置外部 Redis,并设置 `USE_REDIS: "true"`、`REDIS_URI`,且 `USE_REDIS_STREAMS` 保持未设置或设为 `"true"`。将 `image.tag` 设置为 `v0.9.0` 或更高版本;两个 Deployment 共用相同的镜像和标签。
+
+对于使用内置 MongoDB 子图表的全新 Helm 安装,请先以 `agentHost.enabled: false`(默认值)进行安装,以确保 `deployment/<release>-mongodb` 在第 2 步之前运行。然后在第 5 步中使用 `agentHost.enabled: true` 执行 `helm upgrade`。如果已有正在运行的外部 MongoDB,请先创建登录凭据,然后通过一次 `helm upgrade --install` 完成部署。
+
+**你应该看到的结果:** 已选定发布标签(release tag)和 Redis 的相关取值;若使用内置的 MongoDB,则 `deployment/<release>-mongodb` 已处于运行并就绪状态。
+
+  </Step>
+  <Step>
+
+### 创建 Agent Host 的 MongoDB 登录 [#create-the-agent-host-mongodb-login]
+
+打印发布的权限（rights）JSON 并将其应用到 MongoDB。对于内置的 MongoDB 子 Chart（需要 `deployment/<release>-mongodb` 正在运行；请参阅[在升级过程中保留生成的密码](/docs/local/helm_chart#keeping-the-generated-passwords-across-upgrades)，以读取生成的 `root` 密码）：
+
+```bash
+docker run --rm registry.librechat.ai/librechat-ai/librechat:<tag> \
+  node /app/config/agent-host-rights.js LibreChat > rights.json
+kubectl exec -i deployment/<release>-mongodb -- sh -c 'cat > /tmp/rights.json' < rights.json
+kubectl exec -it deployment/<release>-mongodb -- mongosh admin -u root -p
+```
+
+在 `mongosh` 中:
+
+```js
+const privileges = JSON.parse(fs.readFileSync('/tmp/rights.json', 'utf8'))
+db.createRole({ role: 'agent-host', privileges, roles: [] })
+db.createUser({ user: 'agent-host', pwd: passwordPrompt(), roles: ['agent-host'] })
+```
+
+如果 `librechat.yaml` 重命名了检查点集合,请先更新 `rights.json`。对于 Web 登录账户缺少 `root`、`dbAdmin` 或 `dbOwner` 权限的外部 MongoDB,还需为 `run_users` 授予 `collMod` 权限。参见 [Compose 与外部 MongoDB 中的数据库登录](#database-logins-in-compose-and-external-mongodb)。
+
+**你应该看到的结果：** `rights.json` 包含一个权限的 JSON 数组，`mongosh` 确认 `createRole` 和 `createUser` 均返回 `{ ok: 1 }`。
+
+  </Step>
+  <Step>
+
+### 将 `AGENT_SIGNING_KEY` 添加到 Web 进程密钥 [#add-agent_signing_key-to-the-web-process-secret]
+
+使用 `openssl rand -hex 32` 生成一个密钥(至少 32 个字符,且与 `JWT_SECRET` 不同)。将 `AGENT_SIGNING_KEY` 添加到名称由 `global.librechat.existingSecretName` 指定的 Web 进程 Secret 中。
+
+**What you should see:** Web 进程的 Secret 中包含 `AGENT_SIGNING_KEY`,并且您已经准备好与第 4 步中使用的完全相同的值。
+
+  </Step>
+  <Step>
+
+### 创建两个 Agent 主机密钥 [#create-the-two-agent-host-secrets]
+
+创建一个 env 文件(例如 `run.env`),其中只包含运行进程所需的内容:
+
+- `MONGO_URI` 使用 `agent-host` 登录,并采用 URL 安全的密码,例如 `mongodb://agent-host:<password>@<release>-mongodb:27017/LibreChat?authSource=admin`
+- `AGENT_SIGNING_KEY`(与 Web 进程 Secret 中的值完全相同)
+- 供智能体使用的模型提供商 API 密钥，以及 `librechat.yaml` 中为模型、MCP 服务器、远程 A2A 智能体或工具所定义的其他所有变量
+- `METRICS_SECRET`,如果您计划在 agent 主机上抓取 `/metrics`
+
+不要包含任何仅限 Web 端的密钥(`JWT_SECRET`、`CREDS_KEY`、`RAG_JWT_SECRET`、`CODEAPI_JWT_PRIVATE_KEY*`,或 [为什么要拆分密钥](#why-secrets-are-split) 中列出的其他密钥)。请同时创建这两个 Kubernetes Secret:
+
+```bash
+kubectl create secret generic librechat-agent-host --from-env-file=run.env
+openssl rand -hex 32 | tr -d '\n' | \
+  kubectl create secret generic librechat-agent-host-token --from-file=token=/dev/stdin
+```
+
+**你应该看到的结果:** `kubectl` 输出 `secret/librechat-agent-host created` 和 `secret/librechat-agent-host-token created`。
+
+  </Step>
+  <Step>
+
+### 配置 `values.yaml` 并部署 [#configure-valuesyaml-and-deploy]
+
+将 `agentHost.enabled: true` 设置为启用状态,引用两个 Secret(`agentHost.existingSecretName` 必须与 `global.librechat.existingSecretName` 不同),选择文件存储模式(`agentHost.sharedImageVolume`),并在 `librechat.yaml` 中添加 `endpoints.agents.host`,同时设置 `tokenFile: /etc/librechat/agent-host/token`。
+
+- 如果 `DOMAIN_CLIENT`、`DOMAIN_SERVER` 或其他运行配置来自 `global.librechat.env` 或 Web Secret,而不是 `librechat.configEnv`,请将它们添加到 `agentHost.configEnv` 或 `agentHost.env` 中。
+- 请将自定义的 `pairing.tokenEnv` 变量排除在 `librechat.configEnv` 之外(将其放入网页端的 Secret 或 `global.librechat.env` 中)。Helm Chart 会自动剔除 `CODE_BRIDGE_ADMIN_TOKEN`,而不会剔除自定义的变量名。
+
+```yaml filename="values.yaml"
+agentHost:
+  enabled: true
+  existingSecretName: librechat-agent-host
+  tokenSecret:
+    name: librechat-agent-host-token
+  # Set false when storing files in S3, Azure, or Firebase.
+  # Set true only for local file storage (requires ReadWriteMany volumes below).
+  sharedImageVolume: false
+
+librechat:
+  configYamlContent: |
+    version: 1.3.21
+    endpoints:
+      agents:
+        host:
+          url: http://<release>-librechat-agent-host:3081
+          webUrl: http://<release>-librechat:3080
+          tokenFile: /etc/librechat/agent-host/token
+```
+
+如果您将文件存储在本地而不是对象存储中,请设置 `agentHost.sharedImageVolume: true` 和 `librechat.imageVolume.accessModes: ReadWriteMany`。(`ReadWriteMany` 允许多个 Pod 挂载并写入同一个卷。)在两个 Deployment 中,将同一个 `ReadWriteMany` PVC 挂载到 `/app/uploads`:
+
+```yaml filename="values.yaml"
+librechat:
+  imageVolume:
+    enabled: true
+    accessModes: ReadWriteMany
+
+volumes: &shared-uploads
+  - name: uploads
+    persistentVolumeClaim:
+      claimName: librechat-uploads
+volumeMounts: &shared-uploads-mount
+  - name: uploads
+    mountPath: /app/uploads
+
+agentHost:
+  sharedImageVolume: true
+  volumes: *shared-uploads
+  volumeMounts: *shared-uploads-mount
+```
+
+安装或升级该版本:
+
+```bash
+helm upgrade --install <release> oci://ghcr.io/librechat-ai/librechat-chart/librechat -f values.yaml
+```
+
+**预期结果:** Helm 完成版本升级且没有渲染错误,并且 `<release>-librechat` 和 `<release>-librechat-agent-host` 两个 Deployment 开始创建 Pod。
+
+如果您在自己的 ConfigMap(`librechat.existingConfigYaml`)中管理 `librechat.yaml`,请在运行升级**之前**将 `endpoints.agents.host` 添加到该 ConfigMap 中。由于 Helm 无法检测到对外部 ConfigMap 的后续编辑,因此在进行任何编辑后,请同时重启两个 Deployment:
+
+```bash
+kubectl rollout restart deployment/<release>-librechat deployment/<release>-librechat-agent-host
+```
+
+  </Step>
+</Steps>
+
+### Helm 网络策略、探针与指标 [#helm-network-policy-probes-and-metrics]
+
+**NetworkPolicy（`agentHost.networkPolicy.enabled: true`）：**
+
+- 仅当你的集群网络插件强制执行 Kubernetes NetworkPolicies 时才会生效,并且仅应用于智能体宿主 Pod。
+- 默认的入站规则允许来自 Web Pod、同级 Agent 主机 Pod(用于多副本 `stdio` MCP 转发)以及 `agentHost.networkPolicy.metricsFrom` 的端口 `3081` 访问。
+- 默认的出站（egress）规则允许 DNS、Web Pod、同级 agent host Pod，以及内置 Chart 服务（MongoDB、Redis、Meilisearch、RAG API、Langfuse fanout）的访问。它还允许通过 `agentHost.networkPolicy.publicPorts`（默认为 `[443]`）访问公网 IP。
+- 添加 `agentHost.networkPolicy.egress` 规则,用于允许访问图表之外的任何外部数据库、私有模型端点或私有 MCP 服务器。
+- 由于 web 进程也会直接调用远程 A2A 代理,因此 web Pod 上的任何独立 NetworkPolicy 都必须允许向这些 A2A 端点的出站流量。
+
+**探针与指标:**
+
+- **探针:** 启动探针和存活探针调用 `/livez`,服务开始监听后返回 `200 OK`。就绪探针调用 `/readyz`,在启动完成之前(包括 Redis、MongoDB 索引和 `run_users`)、Redis 断开连接时,或在关闭过程中进行排空时,返回 `503 NOT_READY`。在 v0.9.0 之后的版本中,已连接的 Redis 无响应时也会返回该状态;若设置了 `server.readiness.checks.database: true`,数据库无响应时同样会返回该状态。
+- **指标:** 端口 `3081` 上的 `/metrics` 会返回 `401`,除非在 `agentHost.existingSecretName` 中设置了 `METRICS_SECRET`,并且抓取器发送 `Authorization: Bearer <METRICS_SECRET>`。请在 `agentHost.service.annotations` 下添加抓取注解,并在 `agentHost.networkPolicy.metricsFrom` 中允许您的抓取器访问。
+
+### 验证 Helm 设置 [#verify-helm-setup]
+
+1. 使用 `kubectl get pods -l app.kubernetes.io/instance=<release>` 等待两个 Deployment 就绪。web 和 agent host 的 Pod 都应显示 `Running`,并且就绪状态为 `1/1`(如果是 v0.9.0 之后的版本、chart `3.3.0`,且 `extraction.enabled` 为 `true`,则应为 `2/2`)。
+2. 使用 `kubectl logs deployment/<release>-librechat-agent-host` 检查 agent host 日志。正常情况下应看到 `Agent host listening on port 3081`,且不应出现 `[agent host] Not ready` 或 MongoDB 拒绝连接的错误。
+3. 向 LibreChat 中的智能体发送一条消息,并确认其能够正常流式输出并保存。
+
+### 返回单进程模式(Helm) [#go-back-to-one-process-helm]
+
+从 `librechat.yaml` 中删除 `endpoints.agents.host`(即 `librechat.configYamlContent` 或您的 `librechat.existingConfigYaml` ConfigMap 中的配置项),在 values 中设置 `agentHost.enabled: false`,然后运行 `helm upgrade`。如果您使用的是 `librechat.existingConfigYaml`,还需运行 `kubectl rollout restart deployment/<release>-librechat`。
+
+## 配置项与环境变量 [#configuration-keys-and-environment-variables]
+
+`endpoints.agents.host` 配置块仅在启动时从 `librechat.yaml` 中读取，无法在管理面板或每用户覆盖设置中更改。完整的参考表格请参阅 [`endpoints.agents.host`](/docs/configuration/librechat_yaml/object_structure/agents#host) 和 [Agent Host 环境变量](/docs/configuration/dotenv#agent-host)。
+
+### `endpoints.agents.host` 配置项 [#endpointsagentshost-keys]
+
+将 `url` 直接指向 agent 主机,将 `webUrl` 直接指向 web 进程。在 v0.9.0 之后的版本中,对 `webUrl` 发起的运行信息、队列操作和计费相关请求会在重定向处停止。而在 v0.9.0 中,这些请求会跟随重定向。
+
+| Key | Type | Default | Range / Rules | Purpose |
+| --- | --- | --- | --- | --- |
+| `url` | String (URL) | Required | Valid URL | Web 进程访问智能体主机的内部地址。切勿公开暴露。 |
+| `webUrl` | String (URL) | Required | Valid URL | 智能体主机访问 Web 进程以进行后续任务排队和代理调用的内部地址。切勿公开暴露。 |
+| `tokenFile` | String | Required | Non-empty path | 存放共享服务令牌的文件（每行 32 个以上可见 ASCII 字符）。设置 `AGENT_HOST_TOKEN` 时将被覆盖。 |
+| `queueTimeoutMs` | Integer | `30000` | `1000` 至 `300000` | 智能体主机等待 Web 进程排队后续任务或接受扣费请求的毫秒数。 |
+| `tokenTimeoutMs` | Integer | `60000` | `1000` 至 `300000` | 智能体主机等待 Web 进程响应代理令牌、凭据、审批或密钥请求的毫秒数。 |
+| `ticketGraceMs` | Integer | `3600000` | `0` 至 `86400000` | 运行结束后仍可请求用户令牌的毫秒数（用于后台工具或子智能体）。 |
+| `programPingMs` | Integer | `15000` | `1000` 至 `300000` | Web 与智能体主机之间 `stdio` MCP 连接保活 ping 的间隔毫秒数。 |
+| `programIdleMs` | Integer | `45000` | `2000` 至 `600000` | `stdio` MCP 连接及其程序在无任何消息的情况下结束前的静默毫秒数。必须至少为 `2 * programPingMs`。 |
+| `chargeAwayMs` | Integer | `180000` | `1000` 至 `300000` | 当 Web 进程无应答时（例如重启期间），智能体主机重试答案扣费的毫秒数。 |
+| `chargeFailedMs` | Integer | `30000` | `1000` 至 `300000` | Web 进程返回 HTTP `500` 后，智能体主机重试答案扣费的毫秒数。 |
+| `startWithinMinutes` | Integer | `60` | `0` 至 `720` | 计划运行、事件运行、排队的聊天消息和后台响应在没有智能体主机接手时等待的分钟数（例如重启期间）。设为 `0` 则在几秒后放弃。 |
+
+### 环境变量 [#environment-variables]
+
+| 变量 | 进程 | 默认值 | 规则 / 用途 |
+| --- | --- | --- | --- |
+| `AGENT_SIGNING_KEY` | 两者 | 无(必填) | 至少 32 个字符;两个进程中必须一致,且不能与 `JWT_SECRET` 相同。用于签名操作登录状态和持久化的 MCP App 绑定。 |
+| `AGENT_HOST_TOKEN` | Agent host(或两者) | 无 | 设置后将覆盖 `tokenFile`。可包含一个或多个令牌(每行一个),每个令牌须为 32 个以上可见 ASCII 字符。发送第一行;所有行均会被接受。 |
+| `LIBRECHAT_ENV_PATH` | 两者 | `.env`(web)/ `.env.agent-host`(agent host) | 启动时加载的环境变量文件路径。 |
+| `BAN_VIOLATIONS` | 两者 | 若该进程中未设置则为 `false` | 两个进程请使用相同的值。在 v0.9.0 之后的版本中,Compose 覆盖配置会将其从 `.env` 传递给 agent host。在 v0.9.0 中,还需在 `.env.agent-host` 中设置。Helm 会与 `librechat.configEnv.BAN_VIOLATIONS` 共享该值,除非在 `agentHost.configEnv` 中覆盖。使用自定义 Compose 文件或其他部署方式时,请为两个进程都设置该值。 |
+| `HOST` | Agent host | `localhost`(Compose 和 Helm 中为 `0.0.0.0`) | 监听地址(在 Helm 中通过 `agentHost.listenAddress` 设置,仅 IPv6 集群使用 `::`)。 |
+| `PORT` | Agent host | `3081` | 内部 HTTP 端口(Helm 中为 `agentHost.service.port`)。 |
+| `METRICS_SECRET` | Agent host | 无 | 抓取 agent host 上 `/metrics` 时所需的 Bearer 令牌。未设置时返回 `401`。 |
+| `CONTINUE_ON_UNCAUGHT_EXCEPTION` | Agent host | `false` | 设为 `true` 时,发生未捕获异常后 agent host 仍保持运行,使单个失败的运行不会终止其他正在进行的运行。 |
+
+在 Docker Compose(`docker-compose.agent-host.yml`)中,`.env` 还需要配置 `LIBRECHAT_IMAGE_TAG`(默认值为 `latest`)、`MONGO_ROOT_PASSWORD`、`MONGO_APP_PASSWORD`、`MONGO_AGENT_HOST_PASSWORD`(由 `[A-Za-z0-9_-]` 组成的 16 个及以上字符,三者互不相同)以及 `REDIS_PASSWORD`。
+
+## 运行位置、限制与停机行为 [#what-runs-where-limits-and-downtime-behavior]
+
+### 工作负载放置 [#workload-placement]
+
+| 工作负载 | 运行位置 | 说明 |
+| --- | --- | --- |
+| 聊天轮次(消息、编辑、重新生成、审批/恢复、会话交接) | Agent 主机 | Web 检查身份验证、封禁、条款、私有文本和速率限制,然后进行交接。浏览器 SSE 流、停止和引导(Steer)通过 Redis 保留在 Web 中。 |
+| Agents API(`chat/completions`、`responses`、后台响应、通过 Responses 的 A2A 任务) | Agent 主机 | Web 负责身份验证、速率限制、交接和转发回答。管理路由(`/api/agents/v1/agents`、`/api/agents/v1/skills`)以及读取/取消路由保留在 Web 中。 |
+| 计划任务(Schedules) | 触发在 Web 中;执行在 Agent 主机中 | 定时器、持久化和排队保留在 Web 中。触发或恢复的轮次通过聊天路径路由到 Agent 主机。 |
+| 事件触发器(Event triggers) | 接收和排队在 Web 中;执行在 Agent 主机中 | 入站路由(`/api/agents/events/in`)、触发器排队和后续排队保留在 Web 中。被分派的运行在 Agent 主机中执行。 |
+| 渠道(Slack、Discord) | 网关/Webhook 和令牌在 Web 中;执行在 Agent 主机中 | 渠道服务令牌保留在 Web(以及渠道网关)中。被分派的 Agent 轮次在 Agent 主机中执行。 |
+| 通过 `stdio` 的 MCP 服务器 | Agent 主机 | Agent 主机启动所有 `stdio` 程序(发现、按用户、计划任务、MCP Apps)。Web 不启动任何程序,而是通过 `/api/agents/programs` 进行通信。 |
+| 代码会话(Code sessions) | 在 Agent 主机中运行;签名和状态在 Web 中 | Web 持有 `CODEAPI_JWT_PRIVATE_KEY*` 和 `pairing.tokenEnv`(`CODE_BRIDGE_ADMIN_TOKEN`),签发沙箱令牌,并响应工作进程状态检查。 |
+| 登录、页面、计费、审批、违规、凭据、主节点任务 | Web 进程 | 保留登录、UI、余额扣款、已记住的审批、初始所有权授予、封禁、凭据解密、OAuth 刷新、数据库索引、`run_users` 以及集群主节点任务。 |
+
+两个进程都会直接调用远程 A2A 智能体。`librechat.yaml` 中为远程 A2A 智能体或 `stdio` MCP 服务器引用的环境变量,在两个进程中必须具有相同的值。
+
+### 限制与运行注意事项 [#limits-and-operational-notes]
+
+- **请求大小:** 代理主机接受最大 `4 MB` 的 JSON 交接负载。MCP 程序消息请求接受最大 `1 MB` 的数据,并以 `512 KiB` 进行分块。
+- **关机窗口：** 收到 `SIGTERM` 后，代理主机将停止接受新的运行，并在最多 `60` 秒内排空或保存活动运行。请将 `stop_grace_period`（Compose）和 `agentHost.terminationGracePeriodSeconds`（Helm）设置得更高（默认为 `75` 秒；Helm 还会在发送 `SIGTERM` 之前执行 5 秒的 `preStop` 休眠）。
+- **运行票据有效期:** 每个移交的运行都携带一个有效期为 `24` 小时的签名票据。运行结束后,Web 进程在 `ticketGraceMs`(默认为 `1` 小时)内仍会响应用户的令牌请求,以供后台工具或子代理使用。
+- **`stdio` MCP 服务器位于代理主机之外:** 在 v0.9.0 之后的版本中,在 `.env` 中设置 `MCP_PROGRAMS=1` 会让这些程序在各自独立的[容器](/docs/local/docker#mcp-programs)中为两个进程运行。因此,本节中关于 `stdio` 服务器的说明不再适用。
+- **`stdio` MCP 内存:** 每个 Web 副本和用户的每个 `stdio` 服务器进程都在 agent 主机内运行。请据此设定其内存限制。
+- **`stdio` MCP 文件和二进制文件:** 将 `stdio` 服务器所需的文件挂载到 agent 主机中;如果使用了 `DEPLOYMENT_PLUGINS_DIR`,请将其同时挂载到两个进程中。安装 `node`、`npx`、`uvx` 和 `python3` 之外的所需运行时二进制文件(`librechat-api` 不包含 `python3`)。
+- **插件钩子(`DEPLOYMENT_PLUGIN_HOOKS` 和 `agentPlugins.requireGuards`):** 在 `.env` 和 `.env.agent-host` 中将 `DEPLOYMENT_PLUGIN_HOOKS` 设置为相同的值;由于智能体在 `agent-host` 中运行,若在该文件中未设置此项,插件钩子将不会检查工具调用。
+
+  在每次运行交接时,代理主机都会将其插件、钩子、`agentPlugins.onGuardFailure` 和 `agentPlugins.hookTimeoutMs` 与 Web 进程进行比较(钩子背后运行的程序不参与比较),并记录差异(每个设置每十分钟最多记录一次)。若任一进程中设置了 [`agentPlugins.requireGuards: true`](/docs/configuration/librechat_yaml/object_structure/config#agentplugins),则两个进程存在差异时,运行将不会启动。
+- **Proxies for `stdio` MCP:** 位于 Web 与 Agent 主机之间的自定义代理，必须允许空闲连接的时长超过 `programPingMs`（默认 `15` 秒）。不得缓冲 `/api/agents/programs`。Agent 主机会发送 `x-accel-buffering: no`，因此默认的 nginx 无需修改。
+- **多副本 `stdio` MCP:** 副本会将 `stdio` 消息直接转发到流建立时所在的 Pod IP 和端口。若使用从回环地址转交连接的 sidecar 代理,则会破坏多副本 `stdio` 转发。
+
+### 当智能体主机宕机时用户所看到的内容 [#what-users-see-when-the-agent-host-is-down]
+
+- **对话轮次:** Web 进程返回 HTTP `503`,并附带 `code: "SERVER_NOT_READY"`、`Retry-After: 1`,以及 `"Agent runs are unavailable right now."`
+- **聊天重试:** 浏览器会每秒重试一次,使用相同的请求 ID,最长持续 2 分钟。如果主机仍然不可用,消息下方会显示 `"Agent runs are unavailable right now."`,以便用户重新发送。
+
+  在 v0.9.0 之后的版本中,工具审批、智能体问题的回答以及工具输入都会以相同的方式等待,并最多重试 2 分钟。
+- **Agents API:** 请求返回 HTTP `503`,其中 `code: "agent_host_unavailable"`、`Retry-After: 1`,以及 `"Agent runs are unavailable right now."`
+- **定时运行、事件、排队消息和后台响应:** 当确定没有运行进程接管该运行时(5 秒内无连接、未就绪或版本不匹配),这些运行最多等待 `startWithinMinutes`(默认 `60` 分钟;以较早的计划或 `events.runs` 截止时间为上限),且不会消耗重试次数。
+
+  排队的聊天消息会显示 **"Waiting until agents are available"**,并且可以被移除;计划任务和事件在运行历史中显示 **Waiting**,如果被关闭或删除则不会启动;后台响应可以被取消。
+
+  一旦超出时间限制,计划任务和事件会被记录为**Missed**(**未能按时开始**),这不计为失败,后台响应会以 `failed` 状态结束,错误代码为 `not_started_in_time`。
+
+  如果 Web 进程同时也被停止,则在其恢复后,窗口已结束超过 5 分钟的运行会被放弃。当代理主机恢复时,处于等待状态的运行会在不超过一分钟的时间内分散启动,并遵守其常规并发限制。
+- **交接过程中连接丢失(API 或无请求 ID):** 如果连接在 TCP 建立之后中断,Web 进程会返回 HTTP `502`(`agent_run_outcome_unknown`),并且不会重放该请求。消息内容为 `"The connection to the agent run was lost. It may have started."`,同时设置 `x-should-retry: false`。
+- **连接在交接过程中中断(带请求 ID 的聊天):** 使用客户端请求 ID 重试聊天轮次时,会重新加入正在进行的运行,或直接返回答案,而不会重复计费。
+- **正在进行中的运行：** 如果代理主机在运行中途崩溃，另一台服务器会对其写入进行隔离，并在其 Redis 租约过期后结束该运行。默认情况下，这需要 `ttlMs + recoverAfterMs`（40 秒，每 15 秒检查一次）。如果代理在获得首次租约之前就已崩溃，则需要 `startWithinMs`（2 分钟，加上 15 秒的扫描周期）。
+- **崩溃后的部分回答:** 已保存的部分回答会被保留,并提示用户重试。请参阅 [`redisGenerationLease`](/docs/configuration/librechat_yaml/object_structure/agents#redisgenerationlease)。
+- **`stdio` MCP 服务器:** 当代理主机不可达时,工具调用会失败。代理主机重启后,其 `stdio` 程序会退出,Web 进程会自动重新连接到这些程序。
+
+## 更新、滚动更新、混合版本与回滚 [#updating-rolling-updates-mixed-versions-and-rollback]
+
+在 v0.9.0 之后的版本中,请先更新 Web 进程,然后将 Agent 主机更新到相同版本。在两者都更新到最新版本之前,中断的运行可能导致积分被冻结,或者延迟分离操作的后续处理或排队中的 **Steer** 消息。在 v0.9.0 中,请同时更新这两个进程。
+
+- **Docker Compose：** 设置 `LIBRECHAT_IMAGE_TAG`，然后运行 `docker compose -f docker-compose.yml -f docker-compose.agent-host.yml pull`。使用相同的两个文件运行 `up -d api`，等待 Web 进程在 `/readyz` 返回 `200`，然后运行 `up -d`。该覆盖文件仅等待 `api` 启动。
+- **先更新 MongoDB 权限（Helm 及外部 MongoDB）：** 每个版本可能需要为 `agent-host` 角色设置不同的权限。在启动较新的 agent host 之前，请使用新镜像运行 `node /app/config/agent-host-rights.js LibreChat > rights.json`，然后在 `mongosh` 中运行 `db.updateRole('agent-host', { privileges })`。
+- **撰写角色更新:** 在 Docker Compose(`docker-compose.agent-host.yml`)中,运行 `up -d` 时,`mongodb-logins` 会自动刷新 `agent-host` 角色。
+- **Helm:** 两个 Deployment 共用 `image.tag`,且滚动更新没有固定顺序。若要先更新 web,请提前计划暂停智能体运行。使用新的标签并设置 `agentHost.replicaCount: 0`,运行 `helm upgrade`。待 web 滚动更新完成后,将智能体主机的副本数恢复为之前的值,然后再次运行 `helm upgrade`。
+- **滚动更新:** 代理主机 Deployment 使用 `maxSurge: 1` 和 `maxUnavailable: 0`。如果它先启动且 `mcpServers` 已发生变化,则在新的 Web Pod 启动之前,它只知道旧的服务器列表。
+- **交接版本在更新期间的变化:** 某个版本发布可能会更改运行交接格式。在只有部分进程完成更新的期间,运行进程会在启动或计费之前拒绝新的运行请求。对于聊天轮次,浏览器会使用相同的请求 ID 每秒重试一次,最长持续 2 分钟。
+- **当版本仍不一致时:** 2 分钟后,消息下方会出现 `"Agent runs are unavailable right now."` 提示,可重新发送消息。工具审批和提问会保留在屏幕上,以便再次提交。Agents API 请求将收到 HTTP `503` 响应,并带有 `Retry-After: 1` 头。
+- **滚动更新期间的排队运行:** 排队中的计划任务、事件、聊天消息和后台响应会等待最多 `startWithinMinutes` 分钟(默认 `60` 分钟;设置为 `0` 则会在几秒后放弃),直到代理主机重启或运行另一个版本。
+- **使用 `agentPlugins.requireGuards: true` 进行滚动更新：** 当任一进程中配置了 `requireGuards: true` 时，如果两个进程之间的插件、钩子、`agentPlugins.onGuardFailure` 或 `agentPlugins.hookTimeoutMs` 存在差异，滚动更新期间将不会启动任何运行任务。直接的 API 调用会收到 HTTP `503` 响应，新的聊天消息会短暂重试，而定时任务、事件触发、排队任务和后台任务则会在 `startWithinMinutes` 时限内重试。
+- **编辑 `librechat.yaml` 后:** 在 Compose 中一起重启两个进程,或在 Helm 中使用外部 `existingConfigYaml` ConfigMap 进行重启。这样可以让 Web 进程刷新数据库索引和 `run_users` 视图。
+- **网页重启期间的扣费:** 在网页进程重启期间,代理主机会在最多 `chargeAwayMs`(默认 3 分钟)内重试回答扣费。如果放弃重试,未确认的金额将被记录到日志中。
+- **分步轮换服务令牌:** `tokenFile` 和 `AGENT_HOST_TOKEN` 均接受每行一个令牌。两个进程都会接受列出的任一令牌,并发送第一行,从而允许滚动重启且不会出现身份验证不匹配的问题(单实例重启仍会短暂中断服务)。
+  1. 在第 2 行追加新令牌,然后重启(或滚动重启)两个进程。
+  2. 将新令牌移到第 1 行(旧令牌保留在第 2 行),然后重启(或滚动重启)两个进程。
+  3. 删除旧的令牌,然后重启(或滚动重启)这两个进程。
+- **回滚:** 将两个进程一起回滚到同一个先前版本,或删除 `endpoints.agents.host`,以恢复为单进程配置,且不会造成数据丢失。在回滚到早于 v0.9.0 的版本之前,请先停止代理主机并删除 `endpoints.agents.host`。这些版本不包含代理主机进程。
+
+## 常见错误 [#common-errors]
+
+| 消息 | 原因及处理方法 |
+| --- | --- |
+| `endpoints.agents.host needs USE_REDIS and USE_REDIS_STREAMS` | Redis Streams 未启用。设置 `USE_REDIS=true`,提供 `REDIS_URI`,并在两个进程上保持 `USE_REDIS_STREAMS` 未设置或设为 `true`。 |
+| `endpoints.agents.host cannot be used with an in-memory checkpointer` | `endpoints.agents.checkpointer.type` 为 `memory`。请删除该配置或将其设为 `type: mongo`。 |
+| `endpoints.agents.host.programIdleMs must be at least twice as long as programPingMs` | `programIdleMs` 小于 `2 * programPingMs`。请提高 `programIdleMs` 或降低 `programPingMs`。 |
+| `endpoints.agents.host needs AGENT_SIGNING_KEY, the same in both processes, with at least 32 characters` | `AGENT_SIGNING_KEY` 缺失或长度不足。使用 `openssl rand -hex 32` 生成一个密钥,并在两个进程上设置相同的值。 |
+| `AGENT_SIGNING_KEY must differ from JWT_SECRET when endpoints.agents.host is set` | `AGENT_SIGNING_KEY` 与 `JWT_SECRET` 相同。请为 `AGENT_SIGNING_KEY` 生成一个不同的值。 |
+| `endpoints.agents.host.tokenFile holds no token`、`A service token needs at least 32 characters` 或 `A service token may hold only visible ASCII characters` | 服务令牌为空、少于 32 个字符,或包含空白字符或非 ASCII 字符。请使用 `openssl rand -hex 32` 重新生成替换。 |
+| `The agent host must not have the web process's secrets ...` | 在 Agent host 环境或 `.env.agent-host`(`LIBRECHAT_ENV_PATH`)中设置了仅供 web 进程使用的密钥。请将其删除(在 Helm 中,请勿将自定义的 `pairing.tokenEnv` 放入 `librechat.configEnv`)。 |
+| HTTP `401`(`invalid_service_token`、`Unauthorized`) | web 进程与 Agent host 未共享匹配的服务令牌。请确认两个进程上的 `AGENT_HOST_TOKEN` 或 `tokenFile` 一致(或在轮换期间将两个令牌分行列出)。 |
+| `endpoints.agents.host is not configured` | Agent host 启动时 `librechat.yaml` 中缺少 `endpoints.agents.host`。请将同一个 `librechat.yaml` 挂载到两个进程中。 |
+| `[agent host] Not ready. The database lacks ...` | 缺少索引、`run_users` 视图或 `listCollections` 权限,导致 `/readyz` 保持 `503`。编辑 `librechat.yaml` 后请重启 web,验证 `run_users` 上的 `collMod`,并验证 `agent-host` 上的 `listCollections`。 |
+| `[agent host] The database login of agent runs has no right for a command` | MongoDB 拒绝了某个命令(`code: 13`)。请从正在运行的镜像重新生成 `rights.json`,执行 `db.updateRole('agent-host', { privileges })`,并检查自定义的检查点名称。 |
+| `The program of the MCP server "<name>" is not running: ...` | Agent host 上的 `stdio` MCP 服务器启动失败。请检查其可达性,确认两个进程上的 `librechat.yaml` 及所引用的环境变量一致,并查看 Agent host 日志。 |
+| `MONGO_ROOT_PASSWORD is not the one that this database was set up with` | 当卷中已存在 `root` 用户时,由 `mongodb-logins` 输出。请将 `MONGO_ROOT_PASSWORD` 设为现有 `root` 用户的密码。 |
+| `... needs 16 or more letters, digits, "_" or "-"` 或 `Each MongoDB login needs a password of its own` | Compose 中由 `mongodb-logins` 输出。请为三个 MongoDB 登录账户分别设置有效且互不相同的密码,长度至少 16 个字符,且只能使用 `[A-Za-z0-9_-]` 中的字符。 |
+| Helm 渲染错误(`agentHost.existingSecretName must not be global.librechat.existingSecretName`、`agentHost.sharedImageVolume needs librechat.imageVolume.accessModes: ReadWriteMany` 或 `agentHost.enabled needs this in librechat.configYamlContent`) | 为 `agentHost.existingSecretName` 使用单独的 Secret;将 `sharedImageVolume` 设为 `false`,或为图片和 `/app/uploads` 挂载 `ReadWriteMany` 卷;并在 `endpoints.agents.host` 中添加 `tokenFile: /etc/librechat/agent-host/token`。 |

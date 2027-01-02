@@ -1,0 +1,325 @@
+---
+title: Discord 연결
+description: >-
+  Discord 게이트웨이를 배포하고, LibreChat에 Discord 애플리케이션을 등록하고, 서버에 봇을 설치한 뒤, 에이전트를 채널에
+  연결합니다.
+icon: Settings
+---
+
+이 가이드는 LibreChat 에이전트를 Discord에 연결하는 방법을 네 가지 역할, 즉 운영자, 관리자, 에이전트 소유자, Discord 멤버의 관점에서 다룹니다. 소규모 배포에서는 한 사람이 이 모든 역할을 수행할 수도 있습니다.
+
+LibreChat 전용 Discord 애플리케이션을 사용하세요. LibreChat만이 슬래시 명령어를 등록하도록 해야 합니다.
+
+## 운영자: 게이트웨이 배포 [#operator-deploy-the-gateway]
+
+<Steps>
+<Step>
+
+**`librechat.yaml`에서 Discord 활성화.** 두 스위치가 모두 `true`여야 하며, 이 블록은 `librechat.yaml`에만 해당합니다. 모든 옵션은 [`channels` 참조](/docs/configuration/librechat_yaml/object_structure/agents#discord)를 확인하세요:
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      enabled: true
+      discord:
+        enabled: true
+```
+
+</Step>
+<Step>
+
+**API와 게이트웨이 모두에서 `DISCORD_SERVICE_TOKEN`을 설정하세요.** 이 값은 최소 32자 이상이어야 하며, `CHANNEL_SERVICE_TOKEN`과 달라야 합니다. 브라우저에 노출되지 않도록 주의하세요.
+
+</Step>
+<Step>
+
+**Discord 모드로 게이트웨이를 시작합니다.** `CHANNEL_PROVIDER=discord`로 실행하거나, LibreChat 저장소의 Docker Compose 오버레이를 사용하세요:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.discord.yml --profile discord up -d
+```
+
+`LIBRECHAT_IMAGE_TAG`를 `v0.9.0` 이상으로 설정하십시오. 이전 안정 버전에는 Discord가 포함되어 있지 않습니다. 대신 체크아웃에서 이미지를 빌드하려면 `--profile` 앞에 `-f docker-compose.discord-build.yml`을 추가하십시오.
+
+게이트웨이는 컨테이너 포트 `8080`에서 수신하고 `127.0.0.1:3082`에 게시합니다(`DISCORD_GATEWAY_PORT`로 재정의 가능). API에는 `LIBRECHAT_INTERNAL_URL`을 통해 접근합니다.
+
+</Step>
+<Step>
+
+**TLS 리버스 프록시를 구성합니다.** HTTPS `POST /discord/<application-id>/interactions` 요청을 게이트웨이로 라우팅하되, 원본 본문(raw body)과 서명 헤더는 변경하지 않고 그대로 유지합니다. `/api/channels/discord/oauth/callback` 요청은 API로 라우팅합니다.
+
+`/api/channels/discord/control/*`, 헬스 체크, 메트릭은 내부용으로 유지하십시오.
+
+</Step>
+<Step>
+
+**공개 URL과 비밀 값을 확인하세요.** `DOMAIN_SERVER`와 `DOMAIN_CLIENT`를 공개 주소로 설정하세요. `https`를 사용하고(로컬호스트에서는 `http`), 자격 증명, 쿼리, 프래그먼트는 포함하지 마세요.
+
+이 URL들은 OAuth 리디렉션 URL과 Discord 응답의 링크를 생성합니다. 암호화에는 `CREDS_KEY`와 `CREDS_IV`가 필요하며, 설치에는 `JWT_SECRET`이 필요합니다.
+
+</Step>
+<Step>
+
+**게이트웨이 준비 상태 확인.** 게이트웨이는 `/livez`, `/healthz`, `/readyz`, `/metrics` 엔드포인트를 제공합니다. `/readyz`는 게이트웨이가 API에 연결되고 리스너가 실행 중이면 `200`을 반환합니다.
+
+</Step>
+</Steps>
+
+## 엣지에서 상호작용 검증 [#verify-interactions-at-the-edge]
+
+Edge 검증을 사용하면 게이트웨이가 서명된 Discord `PING` 챌린지를 로컬에서 검증하고, 적격한 명령에 대해 모든 요청을 먼저 중계하지 않고도 직접 응답을 제공할 수 있습니다.
+
+- **API 키:** `DISCORD_EDGE_SIGNING_KEY`를 base64로 인코딩된 Ed25519 PKCS#8 DER 개인 키로 설정합니다. 이 개인 키는 API 서버에만 보관하세요.
+- **게이트웨이 키:** `DISCORD_EDGE_VERIFY_KEY`를 일치하는 base64 인코딩 Ed25519 SPKI DER 공개 키로 설정합니다.
+
+롤아웃 및 튜닝 규칙:
+
+- **업그레이드 순서:** 게이트웨이에서 `DISCORD_EDGE_VERIFY_KEY`를 설정하기 전에 모든 API 레플리카를 업그레이드하십시오. `DISCORD_EDGE_VERIFY_KEY`가 없으면 게이트웨이는 표준 API 릴레이를 사용합니다.
+- **다운그레이드 순서:** API를 다운그레이드하기 전에, 게이트웨이에서 `DISCORD_EDGE_VERIFY_KEY`를 제거하고 활성 직접 인터랙션이 만료될 때까지 최대 15분 동안 기다리십시오.
+- **튜닝:** [`discord.edge`](/docs/configuration/librechat_yaml/object_structure/agents#discordedge) 아래에서 매니페스트 수명, 알 수 없는 ID 캐싱, 재읽기 한도를 구성합니다.
+
+## 외부 Discord 워커 실행 [#run-external-discord-workers]
+
+기본적으로 API 프로세스는 Discord 인박스 워커(`discord.worker.placement: api`)를 실행하며, 이는 MongoDB만 사용하는 배포 환경에서도 동작합니다.
+
+각 프로세스는 `discord.worker.concurrency`(기본값 `4`)만큼의 상호작용을 동시에 처리합니다. `discord.worker.maxAttempts`(기본값 `5`)번 실패한 명령은 상호작용 토큰이 만료될 때까지 재시도하는 대신 실패 응답을 반환합니다.
+
+Discord 수신함 처리를 전용 워커 프로세스로 분리하려면:
+
+1. `librechat.yaml`에서 `endpoints.agents.channels.discord.worker.placement: external`을 설정하세요.
+2. API와 워커 모두에서 공유 Redis 생성 스트림을 활성화하십시오(`USE_REDIS=true` 및 `USE_REDIS_STREAMS=true`, 동일한 Redis 저장소와 접두사를 공유). 외부 배치에서 프로세스 로컬 생성 스트림을 사용하면 워커 시작이 실패합니다.
+3. `npm run discord:worker`를 실행하며, API의 MongoDB, Redis, `librechat.yaml`, 암호화 설정(`CREDS_KEY`, `CREDS_IV`, 그리고 키 교체 중에는 `CREDS_KEY_PREVIOUS`)을 함께 사용합니다. 이 워커는 HTTP 포트를 바인딩하지 않으며, Agent Event 전달은 API 호스트에서 계속 처리됩니다.
+4. `AGENT_TRIGGERS_SELF_URL`을 워커가 다른 호스트에서 실행되거나 API가 `PORT=0`을 사용하는 경우 접근 가능한 API 오리진으로 설정하십시오. `PORT=0`인 경우 이 값이 없으면 시작에 실패합니다.
+
+`SIGTERM`은 워커를 드레인(drain)하고 데이터베이스 연결을 닫습니다. MongoDB 폴링은 놓친 Redis 웨이크업을 복구합니다. 모든 튜닝 옵션은 [`discord.worker`](/docs/configuration/librechat_yaml/object_structure/agents#discordworker) 및 [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer)를 참조하십시오.
+
+## 관리자: 애플리케이션 등록 및 설치 [#administrator-register-and-install-the-application]
+
+<Steps>
+<Step>
+
+**전용 Discord 앱 만들기.** [Discord Developer Portal](https://discord.com/developers/applications)에서 LibreChat 전용 애플리케이션을 새로 만들거나 기존 애플리케이션을 선택하세요.
+
+**Bot** 항목에서 봇을 생성하고 토큰을 복사하세요. **General Information**에서 **Application ID**를 복사하고, **OAuth2**에서 **Client secret**을 복사하세요.
+
+</Step>
+<Step>
+
+**OAuth 리디렉션 URL을 추가합니다.** LibreChat에서 **설정 > 통합**을 열고, **Discord**에서 **관리**를 선택한 다음 **Discord 앱 추가**를 선택합니다. 첫 번째 앱을 추가하기 전에는 이 버튼이 빈 상태에서 나타납니다.
+
+이 행은 Discord가 활성화되어 있거나(또는 앱이 존재하고) 관리자 권한이 있는 경우에만 표시됩니다. 대화 상자에서 **OAuth redirect URL**을 복사한 다음 Discord의 **OAuth2 > Redirects**에 추가하세요.
+
+</Step>
+<Step>
+
+**OAuth2 Code Grant 필수.** Developer Portal의 **Bot** 항목에서 **Requires OAuth2 Code Grant**를 켜세요. LibreChat은 이 설정이 없는 애플리케이션을 거부합니다.
+
+</Step>
+<Step>
+
+**LibreChat에 앱 자격 증명 저장하기.** **Add Discord app** 대화 상자에서 **Application ID**, 선택 사항인 **Name**, **Bot token**, **Client secret**을 입력한 다음 **Save**를 선택합니다. 자격 증명은 암호화되어 저장됩니다.
+
+나중에 자격 증명을 업데이트하려면 앱에서 **Manage**를 선택한 다음 **Credentials** 옆의 **Manage**를 선택하십시오. 필드를 비워 두면 저장된 값이 그대로 유지됩니다. 다른 관리자는 기존 앱의 봇 토큰을 입력하여 해당 앱을 인계받을 수 있습니다.
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-add-app-light.webp"
+  dark="/images/features/agent_channels/discord-add-app-dark.webp"
+  alt="Discord 앱 추가 대화 상자에는 복사 가능한 OAuth 리디렉션 URL, Application ID, 선택 사항인 이름, Bot token 및 Client secret 입력란, 그리고 취소 및 저장 버튼이 표시됩니다."
+  width={512}
+/>
+
+</Step>
+<Step>
+
+**Interactions Endpoint URL 설정.** 개발자 포털에서 **Interactions Endpoint URL**을 `https://<your public host>/discord/<application-id>/interactions`로 설정합니다.
+
+LibreChat에서 앱을 저장한 후 이 작업을 수행하세요. Discord는 저장 시 서명된 검증 요청을 보내며, 이 요청에는 등록된 애플리케이션만 응답할 수 있습니다.
+
+</Step>
+<Step>
+
+**슬래시 명령어 등록.** LibreChat으로 돌아가서 앱에서 **Manage**를 선택한 다음, **Slash commands** 옆의 **Register commands**를 선택합니다. LibreChat이 `/link`, `/status`, `/ask`를 등록합니다.
+
+만약 대화 상자에서 충돌이 보고되면, Developer Portal에서 해당 명령어를 삭제하거나 이름을 변경한 다음(또는 별도의 앱을 사용하여), 다시 등록하십시오.
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-register-commands-light.webp"
+  dark="/images/features/agent_channels/discord-register-commands-dark.webp"
+  alt="Support Bot 애플리케이션 대화 상자: 복사 가능한 Application ID, 등록 명령 버튼이 있는 슬래시 명령, 관리 버튼이 있는 자격 증명, 서버 연결이 있는 서버, 그리고 앱 제거"
+  width={512}
+/>
+
+</Step>
+<Step>
+
+**Discord 서버를 연결합니다.** **Connect a server**를 선택한 다음 **Open in Discord**를 선택합니다. 소유자이거나 **Manage Server** 또는 **Administrator** 권한을 가진 서버를 선택하세요.
+
+흐름이 완료되면 결과 페이지에서 서버가 확인되고 **Servers** 아래에 목록으로 표시됩니다. 다이얼로그 작업 버튼은 스크롤하는 동안에도 계속 표시됩니다.
+
+</Step>
+</Steps>
+
+취소, 연결 해제 및 세션 규칙:
+
+- **취소된 설치:** Discord에서 취소하면 상단 알림에 **Discord did not approve the connection.** 이 표시되고 대화 상자가 닫힙니다. **Connect a server**를 선택하여 다시 시도하세요.
+- **연결 해제 또는 제거:** 서버에서 **연결 해제**를 선택하고 **서버 연결을 해제하시겠습니까?** 확인 메시지에서 확인하면 해당 서버의 채널 바인딩이 중지됩니다. **앱 제거**를 선택하면 저장된 자격 증명이 삭제되고, 해당 앱의 모든 서버에서 에이전트가 중지됩니다.
+- **브라우저 세션 요구 사항:** 서버 설치는 설치를 시작한 브라우저에서, 같은 사용자가 로그인된 상태로 있어야만 완료됩니다. 세션이 종료되거나 다른 사용자가 로그인하면 다시 로그인한 후 설치를 재시작하세요.
+
+## Agent owner: 채널 바인딩 [#agent-owner-bind-a-channel]
+
+Discord에서 봇에게 바인딩하려는 모든 채널에 대해 채널 재정의(channel overrides)를 포함하여 **채널 보기(View Channel)** 권한을 부여하세요. 설치 시 기본적으로 다른 권한은 요청하지 않습니다.
+
+Discord 채널을 연결하거나 연결을 해제하려면 [Discord 관리자 권한](/docs/features/agent_channels/discord#who-does-what)과 에이전트에 대한 **공유(Share)** 권한이 모두 필요합니다.
+
+<Steps>
+<Step>
+
+**Open Discord channel settings for the agent.** 에이전트 빌더에서 저장된 에이전트를 엽니다. **Channels** 아래에서 **+ Add**를 선택하고 **Discord**를 선택합니다(또는 **Manage Discord channels**를 선택합니다).
+
+**Discord 채널 관리**는 읽을 수 있는 Discord 앱이 하나 이상 설정된 후에만 표시됩니다. 그 전까지는 Discord가 **+ 추가** 아래에 남아 있습니다. Discord가 비활성화되어 있거나 Discord 애플리케이션을 관리할 수 없는 경우에는 두 항목 모두 숨겨집니다.
+
+v0.9.0 이후 릴리스에서는 전체 에이전트 페이지에 **Manage Discord channels**가 표시되려면 최소 한 개의 앱에 토큰 오류가 보고되지 않아야 합니다. v0.9.0에서는 목록에 있는 앱이 하나라도 있으면 충분합니다.
+
+</Step>
+<Step>
+
+**Discord 서버와 채널을 선택합니다.** **Discord 서버**를 고른 다음, **Discord 채널 링크 또는 ID**를 붙여넣습니다. Discord에서 텍스트 채널을 마우스 오른쪽 버튼으로 클릭한 후 **채널 링크 복사**를 선택하세요.
+
+</Step>
+<Step>
+
+**확인 및 할당.** LibreChat이 채널을 확인합니다. 봇이 채널을 볼 수 있고 다른 에이전트가 해당 채널을 점유하고 있지 않으면 상태가 **사용 가능**으로 표시되며, **할당**을 선택합니다.
+
+<ThemeImage
+  light="/images/features/agent_channels/discord-bind-channel-light.webp"
+  dark="/images/features/agent_channels/discord-bind-channel-dark.webp"
+  alt="Agent Builder의 Discord 채널 대화상자로, 이 에이전트에 할당된 채널, 선택된 Discord 서버 Acme Demo, 상태가 Available로 표시된 붙여넣은 Discord 채널 링크, 그리고 Assign 버튼이 보입니다."
+  width={576}
+/>
+
+</Step>
+</Steps>
+
+특수 사례:
+
+- **할당 교체:** 각 채널에는 하나의 에이전트가 할당됩니다. 다른 에이전트로 교체하려면 두 에이전트 모두에 대한 **공유** 권한이 필요합니다. **할당 교체**를 선택한 후 확인하십시오.
+- **할당 제거:** 연결된 채널을 선택하고 **할당 제거**를 선택한 다음 **할당을 제거하시겠습니까?**를 확인합니다.
+- **서버가 아직 연결되지 않음:** 대화 상자에 **Open Discord settings** 버튼이 표시되며, 관리자는 이를 통해 **Settings > Integrations**에서 서버를 연결할 수 있습니다.
+
+## 멤버 연결 방식 선택 [#choose-how-members-link]
+
+`/link`는 Discord 멤버와 승인하는 LibreChat 브라우저 사용자가 동일인임을 증명합니다. 이 설정은 [`discord.linking`](/docs/configuration/librechat_yaml/object_structure/agents#discordlinking)에서 구성합니다. 멤버 절차는 [Discord에서 에이전트 사용하기](/docs/features/agent_channels/discord/using_discord#link-your-account)를 참조하세요.
+
+- **`oauth` (기본값):** LibreChat에서 승인한 후 Discord가 `identify` 스코프를 요청합니다. 링크는 `/link`를 실행한 것과 동일한 Discord 계정일 때만 활성화되며, 다른 계정이면 취소됩니다. `/api/channels/discord/oauth/callback`을 재사용하므로 추가적인 Developer Portal 설정은 필요하지 않습니다.
+- **`modal_pin`:** 브라우저에서 Discord 로그인을 완료할 수 없는 회원(예: 공용 기기나 보안이 강화된 기기 사용자)을 위한 방식입니다. 회원이 LibreChat에서 승인하면 LibreChat이 여섯 자리 코드를 표시하고, 회원 본인만 열 수 있는 Discord 양식에 이 코드를 입력합니다. `pinAttempts` 설정은 요청당 잘못된 코드 입력 횟수를 제한하며(기본값 `5`), 마지막 시도에서 잘못된 코드를 입력하면 해당 요청이 취소됩니다.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        linking:
+          mode: modal_pin
+          pinAttempts: 5
+```
+
+<Callout type="warning" title="코드는 공유할 수 있습니다">
+`modal_pin` 모드에서도 누군가가 다른 사람에게 자신의 코드를 읽어 주도록 설득될 수 있습니다. 이 경우 그 사람의 LibreChat 계정이 다른 사람의 Discord 계정과 연결됩니다. 사용자에게는 코드를 절대 공유하지 말라고 안내하고, 구성원이 브라우저에서 Discord에 로그인할 수 있는 경우에는 `oauth`를 사용하는 것을 권장하세요.
+</Callout>
+
+코드 버튼과 폼은 게이트웨이 큐에 들어가기 전에 API가 직접 응답합니다.
+
+## 요청 한도 관리 [#limit-management-requests]
+
+다음 항목을 기준으로 관리자별 읽기 및 쓰기 속도 제한, 선택적 메타데이터 캐싱, 프로세스별 거부 기억(잘못된 토큰이 읽기 요청마다 재시도되지 않도록)을 설정하세요. 설정 위치는 [`discord.management`](/docs/configuration/librechat_yaml/object_structure/agents#discordmanagement)입니다.
+
+```yaml filename="librechat.yaml"
+endpoints:
+  agents:
+    channels:
+      discord:
+        management:
+          readsPerMinute: 15
+          writesPerMinute: 30
+          metadataCacheMs: 45000
+          refusalMemoryMs: 10000
+          refusalMemorySize: 4096
+```
+
+- **기본값 및 비활성화:** 기본값, 범위, 그리고 `0`으로 개별 제한을 비활성화하는 방법은 [`discord.management`](/docs/configuration/librechat_yaml/object_structure/agents#discordmanagement)를 참조하세요.
+- **카운터 저장소:** `USE_REDIS`가 활성화되면 카운터는 Redis를 사용합니다. 카운터 저장소를 사용할 수 없는 경우 요청은 거부되지 않고 허용됩니다. 요청 횟수 제한에 걸린 사용자에게는 **요청이 너무 많습니다. 잠시 후 다시 시도하세요.**가 표시됩니다.
+- **REST 읽기 동시성:** [`discord.pacer`](/docs/configuration/librechat_yaml/object_structure/agents#discordpacer) 아래에서 워커 전체에 걸쳐 자격 증명(credential)당 봇 REST 읽기 요청의 동시 실행 수를 제한합니다. 이 설정에는 서킷 브레이커(circuit breaker) 및 요청 속도 조절(pacing) 옵션도 포함됩니다.
+
+## Discord 모니터링 [#monitor-discord]
+
+구조화된 로그:
+
+- LibreChat는 결정 하나당 `info` 로그 한 줄을 기록합니다: `discord.ingress.decision`(`path`: `ping`, `fast`, `durable`, 또는 `refused`), `discord.worker.decision`, 그리고 `discord.delivery.outcome`.
+- 각 로그에는 `correlationId`(상호작용 ID), 애플리케이션 ID, 그리고 고정된 `reason` 코드(예: `bad_signature`, `timestamp_skew`, `rate_limited`)가 포함됩니다. 로그에는 프롬프트, 토큰, 메시지 내용, 사용자, 서버 또는 채널 ID가 포함되지 않습니다.
+- The gateway는 일치하는 `traceId`와 함께 `discord_ingress_relayed`를 로그에 기록합니다.
+
+Prometheus 메트릭 (`METRICS_SECRET`이 설정된 경우):
+
+- **API `/metrics`:** `discord_ingress_requests_total`, `discord_ingress_latency_seconds`, `discord_worker_queue_lag_seconds`, `discord_worker_active_leases`, `discord_delivery_outcomes_total`, `discord_pacer_ratelimit_waits_total`, `discord_pacer_invalid_requests_total` 메트릭을 추가합니다.
+- **Gateway `/metrics`:** Adds `channel_gateway_discord_interactions_total` and `channel_gateway_discord_relay_seconds`. Requires `Authorization: Bearer <METRICS_SECRET>` and returns `401` if unset on the gateway (the Docker Compose overlay passes `METRICS_SECRET` through).
+
+게이트웨이 본문 읽기 제한:
+
+- 게이트웨이는 디스패치 슬롯을 점유하기 전에 각 요청 본문을 읽습니다.
+- `INGRESS_SOURCE_READERS`와 `INGRESS_READERS`를 설정하여 소스 주소별 및 전체 동시 읽기 수를 제한합니다(기본값: `ingress.ingressConcurrency`의 `2x` 및 `4x`).
+- `INGRESS_READ_TIMEOUT_MS`를 설정하여 본문 읽기 시간을 제한합니다(기본값: `ingress.interactionTimeoutMs`의 절반). 요청들이 하나의 소스 IP를 공유하는 리버스 프록시 뒤에서는 `INGRESS_SOURCE_READERS`를 높입니다.
+
+## 업그레이드 및 키 교체 [#upgrade-and-rotate-keys]
+
+봇 토큰, 클라이언트 시크릿, 대기열에 있는 상호작용은 `CREDS_KEY`에서 파생된 키로 봉인되며, 각 레코드에 바인딩됩니다.
+
+업그레이드할 때는 게이트웨이를 중지하고, 큐가 비워질 때까지 기다린 다음 API를 교체하세요. 같은 재시작에서 `CREDS_KEY`를 교체하지 마세요.
+
+<Callout type="warning" title="CREDS_KEY는 Discord보다 더 많은 것을 보호합니다">
+`CREDS_KEY`는 사용자 API 키, 플러그인 및 MCP 자격 증명, 연결된 계정과 OAuth 토큰, Slack 토큰, 저장된 관리자 재정의 시크릿, 2단계 인증 로그인 시크릿도 암호화합니다. 이들 중 어느 것도 이전 키를 읽는 기능이 없습니다.
+
+`CREDS_KEY`를 변경하면 해당 값들을 읽을 수 없게 됩니다. 사용자는 API 키와 연결된 계정을 다시 저장해야 하며, 이중 인증(2단계 인증) 로그인을 재설정해야 하고, 저장된 채널 또는 관리자 비밀 정보를 다시 입력해야 합니다. 이러한 데이터가 존재하지 않는 경우에만 키를 교체하고, 그렇지 않다면 데이터를 다시 입력한 뒤 이후에 이중 인증 로그인을 재설정하세요.
+</Callout>
+
+To rotate `CREDS_KEY` for Discord:
+
+<Steps>
+<Step>
+
+**게이트웨이를 중지하고 큐를 비웁니다.** 대기 중인 상호작용이 완료되거나 만료될 때까지 기다립니다(최대 15분).
+
+</Step>
+<Step>
+
+**`CREDS_KEY_PREVIOUS`를 추가하고 새 `CREDS_KEY`를 설정합니다.** 현재 `CREDS_KEY` 값을 `CREDS_KEY_PREVIOUS`에 복사한 다음, `CREDS_KEY`를 새로운 64자리 16진수 키로 설정한 후 LibreChat을 재시작하고 게이트웨이를 시작합니다.
+
+Discord는 두 키 중 어느 하나로 봉인된 값도 읽을 수 있으며, 새로운 값은 `CREDS_KEY`로 봉인합니다.
+
+</Step>
+<Step>
+
+**모든 Discord 애플리케이션을 다시 봉인합니다.** **Settings > Integrations > Discord**에서 각 앱을 열고, **Credentials** 옆의 **Manage**를 선택한 뒤 자격 증명 필드를 비운 상태로 저장합니다.
+
+자격 증명은 새 키로 다시 암호화되며, 등록된 명령어와 연결된 계정은 계속 작동합니다.
+
+</Step>
+<Step>
+
+**`CREDS_KEY_PREVIOUS` 제거.** 모든 앱이 저장되고 `discord.inbox.retentionMs`(기본값 24시간)가 경과한 후에는 `CREDS_KEY_PREVIOUS`를 제거하고 재시작하세요.
+
+</Step>
+</Steps>
+
+`CREDS_KEY_PREVIOUS`는 설정할 경우 반드시 64자리 16진수 키여야 합니다. 그 밖의 값이 설정되어 있으면, 문제가 해결되기 전까지 Discord가 저장된 데이터를 읽지 못합니다.
+
+## 다음 단계 [#next-steps]
+
+<Cards num={2}>
+  <Card title="Discord에서 에이전트 사용하기" href="/docs/features/agent_channels/discord/using_discord" arrow>
+    계정을 연결하고 에이전트에게 질문하세요.
+  </Card>
+  <Card title="보안 및 권한" href="/docs/features/agent_channels/security" arrow>
+    연결이 부여하는 것과 부여하지 않는 것
+  </Card>
+</Cards>

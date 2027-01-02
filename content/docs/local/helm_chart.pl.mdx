@@ -1,20 +1,29 @@
 ---
 title: Wykres Helm
+seoTitle: Wdróż LibreChat w Kubernetes za pomocą Helm
 icon: Ship
-description: Instrukcje wdrażania LibreChat na Kubernetes przy użyciu Helm
+description: >-
+  Wdróż LibreChat w Kubernetes za pomocą jego wykresu Helm: utwórz sekrety,
+  ustaw wartości, skonfiguruj TLS dla ingress oraz adres URL panelu
+  administracyjnego i bezpiecznie przeprowadź aktualizację.
 ---
 
-Proszę postępować zgodnie z tą instrukcją, aby wdrożyć LibreChat na Kubernetes przy użyciu Helm, dostosowując ją w razie potrzeby do własnego przypadku użycia. Inne wykresy Helm dostarczone przez społeczność zostały wymienione poniżej w sekcji [Community Helm Charts](#community-helm-charts).
+Ten przewodnik opisuje wdrażanie LibreChat w Kubernetes przy użyciu oficjalnego wykresu Helm. Dostosuj poniższe wartości do swojego klastra.
+
+Wykresy dodane przez społeczność są wymienione w sekcji [Community Helm Charts](#community-helm-charts).
 
 ## Wymagania wstępne [#prerequisites]
 
-* Działający klaster Kubernetes
-* _Lokalne_ instalacje `kubectl` oraz Helm
+- Działający klaster Kubernetes
+- Lokalne instalacje `kubectl` i `helm`
 
 ## Konfiguracja [#configuration]
 
-1. Użyj [Generatora poświadczeń](/toolkit/creds_generator), aby wygenerować bezpieczne wartości dla `CREDS_KEY`, `JWT_SECRET`, `JWT_REFRESH_SECRET` oraz `MEILI_MASTER_KEY`.
-Umieść je w obiekcie Kubernetes Secret w następujący sposób (jeśli zmienisz nazwę secretu, pamiętaj o aktualizacji swoich wartości Helm):
+**1. Utwórz Secret z poświadczeniami**
+
+Użyj [Generatora poświadczeń](/docs/toolkit/credentials-generator), aby wygenerować wartości dla `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET`, `JWT_REFRESH_SECRET` oraz `MEILI_MASTER_KEY`.
+
+Zapisz je w obiekcie **Secret** Kubernetes (obiekt przechowujący dane wrażliwe) w docelowej przestrzeni nazw. Jeśli zmienisz nazwę Secret, zaktualizuj odpowiednio wartości Helm.
 
 ```yaml
 apiVersion: v1
@@ -25,11 +34,32 @@ metadata:
 type: Opaque
 stringData:
   CREDS_KEY: <generated value>
+  CREDS_IV: <generated value>
   JWT_SECRET: <generated value>
   JWT_REFRESH_SECRET: <generated value>
   MEILI_MASTER_KEY: <generated value>
 ```
-2. Dodaj do tego samego secret wymagane klucze API dla dostawców LLM:
+
+Używaj stałych wartości i montuj ten sam Secret w każdej replice. Nie polegaj na lokalnych dla poda ani efemerycznych plikach z danymi uwierzytelniającymi w Kubernetes. Zmiana tych wartości może unieważnić sesje i sprawić, że istniejące zaszyfrowane rekordy staną się nieczytelne.
+
+Sekret o nazwie wskazanej w `global.librechat.existingSecretName` musi istnieć przed uruchomieniem LibreChat. Brakujący lub błędnie zapisany Secret blokuje uruchomienie poda zamiast przełączania się na tymczasowe, lokalne dla poda dane uwierzytelniające.
+
+Wykres nie sprawdza kluczy znajdujących się w tym Secret, dlatego upewnij się, że zawiera on `CREDS_KEY`, `CREDS_IV`, `JWT_SECRET` oraz `JWT_REFRESH_SECRET`.
+
+Ustaw `global.librechat.existingSecretName: ""` tylko wtedy, gdy wszystkie dane uwierzytelniające LibreChat są dostarczane w inny sposób:
+
+- **`librechat.configEnv`:** przyjmuje zwykłe wartości tekstowe dla **ConfigMap** (obiekt dla ustawień niewrażliwych).
+- **`global.librechat.env`:** akceptuje wpisy środowiskowe Kubernetes, takie jak `valueFrom.secretKeyRef`. W środowisku produkcyjnym preferuj odwołania do Secret.
+
+Dołączony Meilisearch odczytuje `meilisearch.auth.existingMasterKeySecret` oddzielnie. Domyślnie wskazuje na `librechat-credentials-env` i musi zawierać ten sam `MEILI_MASTER_KEY`, który został przekazany do LibreChat.
+
+Czyszczenie `global.librechat.existingSecretName` nie usuwa tego odwołania do Meilisearch. Jeśli wyłączysz wbudowane Meilisearch, skonfiguruj zewnętrzną usługę wyszukiwania oraz jej dane uwierzytelniające osobno.
+
+Gdy wbudowany Meilisearch jest włączony, wykres ustawia `SEARCH=true`, dzięki czemu wyszukiwanie i synchronizacja indeksu działają automatycznie. Dowolna wartość `SEARCH`, którą ustawisz w `librechat.configEnv` lub `global.librechat.env`, ma pierwszeństwo.
+
+**2. Dodaj klucze API dostawców LLM**
+
+Dodaj wszystkie wymagane klucze API dostawców do tego samego Secret:
 
 ```yaml
 apiVersion: v1
@@ -37,42 +67,271 @@ kind: Secret
 metadata:
   name: librechat-credentials-env
   namespace: <librechat-chart-namespace>
-. . . .
-
+type: Opaque
+stringData:
+  CREDS_KEY: <same generated value as above>
+  CREDS_IV: <same generated value as above>
+  JWT_SECRET: <same generated value as above>
+  JWT_REFRESH_SECRET: <same generated value as above>
+  MEILI_MASTER_KEY: <same generated value as above>
   OPENAI_API_KEY: <your secret value>
 ```
-3. Zastosuj Secret do klastra:
+
+**3. Zastosuj Secret w klastrze**
+
+Zapisz pełny manifest Secret jako `librechat-credentials.yaml` z wybraną przestrzenią nazw (namespace), a następnie zastosuj go:
+
+```bash
+kubectl apply -f librechat-credentials.yaml
+```
+
+**4. Sprawdź sondy kondycji (health probes)**
+
+Kubernetes używa **prób** (okresowych sprawdzeń HTTP), aby sprawdzić, czy pod jest aktywny i gotowy do obsługi ruchu:
+
+- **Sonda gotowości (`/readyz`):** zwraca `503` podczas uruchamiania, gdy Redis jest włączony, ale rozłączony, oraz podczas zamykania, dzięki czemu ruch trafia wyłącznie do gotowych podów.
+- **Sonda żywotności (`/health`):** sprawdza, czy proces działa, bez zależności od Redis.
+
+Wykresy przed wersją 3.2.4 również używały `/health` do sprawdzania gotowości. Jeśli używasz starszego wykresu lub nadpisujesz sondy, ustaw je w następujący sposób (`/livez` jest również dostępny do sprawdzania żywotności):
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 3080
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3080
+```
+
+Zobacz [Sprawdzanie stanu Redis](/docs/configuration/redis#health-checks), aby poznać informacje raportowane przez każdy punkt końcowy.
+
+**5. Zostaw czas na łagodne zamknięcie**
+
+Gdy pod otrzyma sygnał `SIGTERM`, LibreChat zamyka się etapami:
+
+- Oznacza się jako niegotowy i przestaje przyjmować nowe czaty (rozpoczęcie nowego czatu na pod w trybie wygaszania otrzymuje odpowiedź `503` z możliwością ponowienia; Stop nadal działa).
+- Czeka na zakończenie przesyłania strumieni aktywnych dostawców. Bezczynne połączenia HTTP z otwartych stron są zamykane co 500 ms bez przerywania aktywnych żądań. Pody zatrzymują się po zakończeniu aktywnej pracy.
+- Przejmuje i finalizuje pozostałe uruchomienia, przenosi zakolejkowane wskazówki (steers) do realizacji i wymusza zakończenie po 60 sekundach.
+
+`terminationGracePeriodSeconds` domyślnie wynosi `75`, dzięki czemu Kubernetes czeka dłużej niż ten 60-sekundowy budżet. Hook `preStop` w `lifecycle` uruchamia się przed `SIGTERM` i współdzieli ten okres karencji, dlatego jego czas trwania należy dodać do tej wartości.
+
+Ustawienie `terminationGracePeriodSeconds` na `null` powoduje powrót do domyślnej wartości Kubernetes wynoszącej 30 sekund. Jeśli Kubernetes zakończy pod przedwcześnie, jego uruchomienia pozostaną niezaklejone. Przy użyciu Redis inna replika odzyska je dopiero po upływie czasu nieaktywności (około 20 minut); bez Redis kolejkowane wiadomości steer zostaną utracone.
+
+### Czy LibreChat potrzebuje trwałego woluminu? [#does-librechat-need-a-persistent-volume]
+
+Domyślnie wykres tworzy trwałe żądanie woluminu (persistent volume claim) dla ścieżki `/app/client/public/images`. Jeśli przechowujesz obrazy w innym miejscu, ustaw `librechat.imageVolume.enabled: false`, aby pominąć to żądanie i montowanie. MongoDB i Meilisearch mają oddzielne ustawienia pamięci masowej.
+
+### Brakujące serwery MCP w Helm [#mcp-servers-missing-on-helm]
+
+Umieść zawartość pliku `librechat.yaml`, w tym [`mcpServers`](/docs/configuration/librechat_yaml/object_structure/mcp_servers), w `librechat.configYamlContent`. Alternatywnie ustaw `librechat.existingConfigYaml` na nazwę ConfigMap zawierającej klucz `librechat.yaml`. Istniejąca ConfigMap ma pierwszeństwo, jeśli ustawisz obie wartości.
+
+Sprawdź, czy pod LibreChat ma montowanie tylko do odczytu pod ścieżką `/app/librechat.yaml` oraz czy w logach startowych pojawia się komunikat `Custom config file loaded`. Jeśli ustawiono `CONFIG_PATH`, upewnij się, że wskazuje on na właściwy plik.
+
+Pody muszą zostać ponownie uruchomione po zmianie. Aktualizacja Helm automatycznie wykonuje ich ponowne uruchomienie, gdy zmienia się `configYamlContent`. Jeśli edytujesz istniejący ConfigMap, uruchom ponownie wdrożenie LibreChat oraz [agent host](/docs/configuration/agent_host), jeśli jest włączony.
+
+### Trust proxy [#trust-proxy]
+
+Ingress (router HTTP klastra) umieszcza proxy przed LibreChat, a chart nie ustawia zmiennej `TRUST_PROXY`.
+
+Przy jednym kontrolerze ingress i bez innego proxy przed nim ustaw `TRUST_PROXY` na `"1"`. Zachowaj cudzysłowy, ponieważ wartości w ConfigMap są ciągami znaków:
+
+```yaml
+librechat:
+  configEnv:
+    TRUST_PROXY: "1"
+```
+
+Bez tego LibreChat widzi adres IP kontrolera ingress dla każdego żądania. Limity żądań i blokady dla poszczególnych adresów IP wpływają wtedy jednocześnie na wszystkich użytkowników.
+
+Zobacz [Trust proxy](/docs/configuration/dotenv#trust-proxy), aby dowiedzieć się więcej o łańcuchach wielu proxy oraz ochronie przed podrobionymi nagłówkami. Jeśli udostępniasz LibreChat przez Service bez proxy przed nim, pozostaw tę wartość nieustawioną (domyślnie `0` od wersji v0.9.0).
+
+### Opcje usług i API RAG [#service-and-rag-api-options]
+
+Ingress jest domyślnie włączony. Aby udostępnić LibreChat za pośrednictwem usługi typu `LoadBalancer`, ustaw `service.type: LoadBalancer`.
+
+Możesz także ustawić `service.loadBalancerClass`, aby wskazać konkretny kontroler (na przykład `tailscale` lub `io.cilium/l2-announcer`). Chart pomija to pole, chyba że `service.type` ma wartość `LoadBalancer`, a klasa nie jest pusta.
+
+Subchart `librechat-rag-api` pozostawia domyślnie nieustawione **ServiceAccount** poda RAG API (tożsamość poda w klastrze). Aby podłączyć tożsamość obciążenia (taką jak EKS Pod Identity, IRSA lub GKE Workload Identity), ustaw `serviceAccount` w sekcji `librechat-rag-api` (lub w katalogu głównym przy wdrażaniu `helm/librechat-rag-api` jako samodzielnego chartu):
+
+```yaml
+librechat-rag-api:
+  enabled: true
+  serviceAccount:
+    create: true
+    automount: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/rag-api
+    # Optional: override the generated name, or set create: false with
+    # name: <existing-sa> to bind an existing ServiceAccount.
+    name: ""
+```
+
+Od wersji v0.9.0 większe wdrożenia mogą uruchamiać przebiegi agentów oraz serwery MCP typu `stdio` w osobnym Deployment, ustawiając `agentHost.enabled: true`. Zobacz [Agent Host](/docs/configuration/agent_host#setup-with-helm-kubernetes).
+
+### Programy MCP [#mcp-programs]
+
+W wydaniach po v0.9.0 chart może uruchamiać serwery MCP typu `stdio` w osobnym podzie, zamiast w podzie hosta LibreChat lub agenta. Ta funkcja jest domyślnie wyłączona. Aby ją włączyć, utwórz Secret z losowym tokenem o długości co najmniej 32 znaków pod kluczem `token` i podaj jego nazwę w swoich wartościach (values):
+
+```yaml
+mcpPrograms:
+  enabled: true
+  tokenSecret:
+    name: librechat-mcp-programs
+```
+
+Zanim to włączysz, sprawdź dwie rzeczy:
+
+- **Reguły klastra:** Pod uruchamia się jako `root`, aby każdy program mógł mieć własnego użytkownika. Standard bezpieczeństwa podów `baseline` na to pozwala. `restricted` oraz domyślna konfiguracja OpenShift odrzucają takiego poda. W tych środowiskach `mcpPrograms.separateUsers: false` uruchamia wszystkie programy jako jednego użytkownika, dlatego należy go używać wyłącznie z programami, którym ufasz w zakresie dostępu do swoich plików i zmiennych.
+- **Czego używają Twoje programy:** Dodawaj pliki za pomocą `volumes` i `volumeMounts` oraz prywatne adresy, takie jak wewnętrzna baza danych, za pomocą `networkPolicy.egress`.
+
+Aby zapoznać się ze wszystkimi ustawieniami, przejdź do sekcji [MCP programs in their own pod](https://github.com/LibreChat-AI/LibreChat/blob/dev/helm/librechat/readme.md#mcp-programs-in-their-own-pod) w pliku readme wykresu.
 
 ## Instalacja Helm Chart [#install-helm-chart]
 
-Aby zainstalować helm chart, uruchom:
+Zainstaluj oficjalny chart z domyślnymi wartościami:
 
-`helm install <deployment-name> oci://ghcr.io/librechat-ai/librechat-chart/librechat`
+```bash
+helm install <deployment-name> oci://ghcr.io/librechat-ai/librechat-chart/librechat
+```
 
 <details>
   <summary>Wersja deweloperska</summary>
 
-W katalogu głównym repozytorium uruchom:
+Z katalogu głównego repozytorium LibreChat uruchom:
 
-`helm install <deployment-name> ./helm/librechat`
+```bash
+helm install <deployment-name> ./helm/librechat
+```
+
 </details>
 
-Podobnie jak w przypadku innych wykresów Helm, istnieje [plik values](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml), który określa ustawienia domyślne i wskazuje, które opcje konfiguracji można modyfikować.
+Aby dostosować ustawienia, sprawdź domyślny [plik values](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml) i utwórz własny `values.yaml`, zawierający wyłącznie klucze, które chcesz nadpisać.
 
-Utwórz plik `values.yaml` wypełniony wartościami, które chcesz zmodyfikować względem wartości domyślnych.
+Następnie zainstaluj chart z Twoimi nadpisaniami:
 
-Zainstaluj wykres Helm: `helm install librechat oci://ghcr.io/librechat-ai/librechat-chart/librechat --values <values-override-filel>`
+```bash
+helm install librechat oci://ghcr.io/librechat-ai/librechat-chart/librechat --values <values-override-file>
+```
+
+Gdy wydanie będzie już dostępne i osiągalne, postępuj zgodnie z [Pierwszy czat](/docs/quick_start/first_chat), aby utworzyć konto, dodać klucz API modelu i wysłać pierwszą wiadomość.
 
 ## Odinstaluj Helm Chart [#uninstall-the-helm-chart]
 
-Aby odinstalować Helm Chart, użyj: `helm uninstall <deployment-name>`
+Aby usunąć wydanie, uruchom:
 
-Przykład: `helm uninstall librechat`
+```bash
+helm uninstall <deployment-name>
+```
+
+Na przykład:
+
+```bash
+helm uninstall librechat
+```
+
+## Aktualizacja do chart 3.x [#upgrading-to-chart-3x]
+
+Chart 3.0.0 włącza uwierzytelnianie domyślnie dla dołączonych podwykresów MongoDB i Redis.
+
+Wygenerowane hasła pozostają w sekretach (Secrets) podchartów i trafiają do LibreChat poprzez `secretKeyRef` (`MONGODB_ROOT_PASSWORD`, `REDIS_PASSWORD`). Deployment automatycznie buduje `MONGO_URI`.
+
+Niestandardowe hasła root MongoDB muszą być bezpieczne dla URL, ponieważ są osadzane w `MONGO_URI`.
+
+Użyj tych nadpisań, gdy Twoja konfiguracja różni się od domyślnych ustawień dołączonych do aplikacji:
+
+- **Zewnętrzna baza danych:** ustaw `librechat.configEnv.MONGO_URI` lub `librechat.configEnv.REDIS_URI`.
+- **Przywracanie nieuwierzytelnionych wbudowanych baz danych:** ustaw `mongodb.auth.enabled=false` lub `redis.auth.enabled=false` tylko wtedy, gdy potrzebujesz poprzedniego zachowania.
+- **Identyfikatory URI baz danych w `global.librechat.existingSecretName`:** ustaw `librechat.injectBundledCredentials.mongodb=false` (dla `MONGO_URI`) lub `librechat.injectBundledCredentials.redis=false` (dla `REDIS_URI` lub `REDIS_PASSWORD`). Chart nie jest w stanie sprawdzić zawartości Twojego Secret, więc wygenerowane wartości nadpisałyby ją. Te dwie flagi są niezależne od siebie.
+- **Dopasowywanie wbudowanych haseł:** jeśli nadal uruchamiasz wbudowane MongoDB lub Redis obok własnego Secret, wskaż w `mongodb.auth.existingSecret` lub `redis.auth.existingSecret` ten Secret albo ustaw odpowiednie hasło w `auth`. W przeciwnym razie baza danych zachowa wygenerowane hasło i LibreChat nie będzie mógł się uwierzytelnić.
+
+Pody odczytują dane uwierzytelniające tylko podczas uruchamiania. Po zmianie hasła do bazy danych uruchom ponownie każdy Deployment, który je odczytuje:
+
+```bash
+kubectl rollout restart deployment/<release>-librechat
+```
+
+### Zachowywanie wygenerowanych haseł podczas aktualizacji [#keeping-the-generated-passwords-across-upgrades]
+
+Domyślnie podcharty generują hasła podczas pierwszej instalacji. Późniejsze uruchomienia `helm upgrade` kończą się błędem `PASSWORDS ERROR`, chyba że powtórzysz te hasła lub wskażesz w `mongodb.auth.existingSecret` i `redis.auth.existingSecret` Sekrety zarządzane przez Ciebie.
+
+Odczytaj obecne hasło MongoDB i przekazuj je przy każdej aktualizacji:
+
+```bash
+kubectl get secret <release>-mongodb -o jsonpath='{.data.mongodb-root-password}' | base64 -d
+helm upgrade <release> ... --set-string mongodb.auth.rootPassword=<password>
+```
+
+Zrób to samo dla Redis, używając `redis-password` z Secret `<release>-redis` oraz `--set-string redis.auth.password=<password>`.
+
+Przy `mongodb.architecture=replicaset` należy również odczytać `mongodb-replica-set-key` z Secret `<release>-mongodb` i przekazać `--set-string mongodb.auth.replicaSetKey=<key>`.
+
+### Aktualizacja z niezabezpieczonej, dołączonej bazy MongoDB [#upgrading-from-an-unauthenticated-bundled-mongodb]
+
+Wydania zainstalowane przed tym, jak uwierzytelnianie stało się domyślne, mają wolumen danych bez użytkownika root. Aktualizacja nie inicjalizuje ponownie istniejących danych, więc LibreChat nie może uwierzytelnić się po wykonaniu `helm upgrade`.
+
+Wybierz jedną ścieżkę przed aktualizacją:
+
+1. **Zachowaj starą konfigurację bez uwierzytelniania:** przekaż `--set mongodb.auth.enabled=false`.
+2. **Najpierw utwórz użytkownika root:** na działającym podzie MongoDB sprzed aktualizacji uruchom polecenie `mongosh admin --eval 'db.createUser({user: "<rootUser>", pwd: "<password>", roles: ["root"]})'`. Tutaj `<rootUser>` to `mongodb.auth.rootUser` (domyślnie `root`), a `<password>` musi być bezpieczny dla adresów URL.
+
+Jeśli wybierzesz ścieżkę 2, wykonaj aktualizację z użyciem `--set-string mongodb.auth.rootPassword=<password>` (oraz tym samym `mongodb.auth.rootUser`, jeśli został zmieniony) i powtarzaj to hasło przy każdej kolejnej aktualizacji. Aktualizacja bez `mongodb.auth.rootPassword` zakończy się błędem `PASSWORDS ERROR`, ponieważ Secret jeszcze nie istnieje.
+
+Wykres nie jest w stanie wykryć w czasie renderowania woluminu bez uwierzytelnienia, dlatego plik `NOTES.txt` wyświetla przypomnienie przy każdej aktualizacji, gdy uwierzytelnianie jest włączone.
+
+### Ingress TLS [#ingress-tls]
+
+Ingress jest domyślnie włączony. Ustaw `ingress.tls` (wraz z `secretName` i `hosts`) w każdej instalacji nielokalnej.
+
+`helm install` wyświetla ostrzeżenie dla każdego hosta ingress, który nie jest objęty wpisem `ingress.tls`, ponieważ protokół HTTP bez szyfrowania udostępnia dane uwierzytelniające i ciasteczka sesji.
+
+### Adres URL panelu administratora [#admin-panel-url]
+
+Ustaw `librechat.adminPanelUrl` jako bazowy adres URL Panelu Administratora używany do przekierowań OAuth/SSO. Może zawierać ścieżkę, ale nie może kończyć się znakiem `/`. Zobacz [Panel Administratora](/docs/features/admin_panel).
+
+```yaml
+librechat:
+  adminPanelUrl: https://admin.example.com/admin
+```
+
+### Ponowne wykorzystanie wartości ze starszych wydań [#reusing-values-from-older-releases]
+
+`helm upgrade --reuse-values` do wykresu w wersji v0.9.0 (`3.2.7`, wykres RAG API `0.5.5`) działa, gdy wydanie zostało zainstalowane za pomocą wykresu z wersji v0.8.9: ustawienia brakujące w starszych wartościach otrzymują domyślne wartości wykresu, a same wartości domyślne nie uległy zmianie.
+
+W pliku `values.yaml` ustawienia `agentHost` oraz `terminationGracePeriodSeconds` (`75`) są teraz komentarzami stosowanymi przez szablony, więc `helm show values` wyświetla je wyłącznie jako komentarze.
+
+## Usługa dokumentów [#document-service]
+
+Od chartu `3.3.0` w wydaniach po v0.9.0 każdy pod LibreChat ma drugi kontener, `extraction`, który odczytuje przesłane dokumenty i renderuje ich podglądy. Przy włączonym `agentHost.enabled` pod hosta agentów również ma taki kontener. Nie otrzymuje on żadnych zmiennych, Secrets ani woluminów LibreChat i nie trzeba nic tworzyć.
+
+Są to wartości domyślne, również przy aktualizacji z `--reuse-values`. Ustaw tylko te wartości, które zmieniasz:
+
+```yaml
+extraction:
+  enabled: true
+  image:
+    registry: ghcr.io
+    repository: librechat-ai/code-interpreter-extraction
+    tag: "1.382" # keep the quotes
+  concurrency: 1
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 2560Mi }
+```
+
+- **Pamięć:** Każdy kontener żąda 256 MiB i może wykorzystać do 2,5 GiB. Uwzględnij to przy doborze rozmiarów węzłów i limitów. Jeden dokument może zużyć do 2 GiB, dlatego dodaj `2Gi` do limitu za każdy kolejny dokument, który `concurrency` pozwala przetwarzać w tym samym czasie.
+- **Wersja obrazu:** Pomiń `tag`, aby pobierać wersję odpowiadającą wykresowi (chart) przy każdej aktualizacji.
+- **Klastry, które nie mogą pobrać obrazu:** Wskaż w `image` kopię obrazu w swoim rejestrze lub ustaw `extraction.enabled: false` (i usuń ewentualny blok `fileConfig.extractionService` w `librechat.yaml` oraz `EXTRACTION_URL` w `librechat.configEnv`). LibreChat wtedy sam odczytuje dokumenty.
+- **Usługa działająca poza podem:** Ustaw `extraction.enabled: false` oraz [`fileConfig.extractionService`](/docs/configuration/librechat_yaml/object_structure/file_config#extractionservice). Wartości `EXTRACTION_URL` i `EXTRACTION_TOKEN_FILE` w `librechat.configEnv` mają pierwszeństwo przed wartościami z chartu.
+- **Kiedy usługa nie działa:** Ponieważ `extraction` nie ma sondy gotowości (readiness probe), opóźnienia uruchomienia lub błędy odczytu dokumentów powodują, że LibreChat pozostaje gotowy; podczas gdy Kubernetes restartuje kontener (na przykład po przekroczeniu limitu pamięci), pod nie jest gotowy do momentu ponownego uruchomienia. Zobacz [Kiedy usługa jest nieosiągalna](/docs/configuration/librechat_yaml/object_structure/file_config#when-the-service-is-not-reachable).
 
 ## Migracja 1.x -> 2.x [#migrate-1x---2x]
-Jeśli korzystałeś z wykresu przed wersją 2.x, być może będziesz musiał zaktualizować strukturę `value`.
 
-1. Przenieś konfigurację do librechat.configEnv:
+Jeśli używałeś wykresu przed wersją 2.x, zaktualizuj strukturę swojego `values.yaml`:
+
+1. Przenieś ustawienia środowiskowe do sekcji `librechat.configEnv`:
+
 ```diff
 - env:
 -     ALLOW_EMAIL_LOGIN: "true"
@@ -83,9 +342,10 @@ Jeśli korzystałeś z wykresu przed wersją 2.x, być może będziesz musiał z
 +     ALLOW_EMAIL_LOGIN: "true"
 ```
 
-2. Skonsoliduj wszystkie wartości Secret w jeden Secret, zgodnie z opisem w [Kroku konfiguracji 1](#configuration).
-3. Aby skorzystać z zewnętrznej instancji MongoDB, zapoznaj się z [plikiem values](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml) dla Chart, odpowiednio dezaktywuj komponenty i zmień FQDN instancji MongoDB. Jest to zalecane, jeśli dane już istnieją w tej zewnętrznie zarządzanej instancji MongoDB.
-  
+2. Połącz wszystkie wartości Secret w jeden Secret, jak pokazano w [Krok 1 konfiguracji](#configuration).
+3. Aby użyć zewnętrznej instancji MongoDB, sprawdź [plik values](https://github.com/LibreChat-AI/LibreChat/blob/main/helm/librechat/values.yaml) wykresu, wyłącz wbudowane MongoDB i ustaw w pełni kwalifikowaną nazwę domenową (FQDN) zewnętrznego MongoDB. Takie rozwiązanie jest zalecane, gdy dane już znajdują się w zewnętrznie zarządzanej bazie MongoDB.
+
 ## Społecznościowe wykresy Helm (Community Helm Charts) [#community-helm-charts]
-- [Blue Atlas Helm Charts](https://charts.blue-atlas.de/) # przestarzałe, ponieważ LibreChat udostępnia teraz oficjalny wykres
+
+- [Blue Atlas Helm Charts](https://charts.blue-atlas.de/) (przestarzałe, odkąd LibreChat udostępnia oficjalny chart)
 - Przesłane przez [@dimaby](https://github.com/dimaby) na GitHub: [PR #2879](https://github.com/LibreChat-AI/LibreChat/pull/2879)

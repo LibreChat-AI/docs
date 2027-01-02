@@ -1,15 +1,294 @@
 ---
-title: 消息过滤器对象结构
+title: 内容过滤器对象结构
+seoTitle: librechat.yaml 内容过滤设置
+description: '使用 librechat.yaml 中的过滤器屏蔽、审计或脱敏敏感内容:模式规则、覆盖的来源与字段、限制,以及旧版 messageFilter'
 icon: ShieldAlert
 ---
 
 ## 概述 [#overview]
 
-`messageFilter` 对象用于配置服务器端消息过滤器。在 v1.3.13 版本中，支持的过滤器类型为 `messageFilter.pii`。
+LibreChat 提供三种服务端内容保护配置：
 
-`messageFilter.pii` 会在文本到达审核、模型请求或消息持久化之前，拒绝匹配凭据类起始模式或操作员定义的正则表达式的已提交消息文本。
+- `filters` 将基于来源的策略应用于消息、提示词、智能体、文件、技能、记忆、工具以及其他可重用内容中的选定字段。
+- `messageFilter` 是旧版消息文本过滤器。现有部署可以在迁移到 `filters.messages` 的同时继续使用它。
+- `outputProtection` 目前处于实验阶段。它只检查一种特定类型的聊天回答,并会拒绝所有无法检查的聊天。在启用之前,请先参阅 [Output Protection](#output-protection)。
 
-## 示例 [#example]
+三者均为可选启用。同时配置 `filters` 和 `messageFilter` 时,两项策略均会生效。
+
+<Callout type="warning" title="仅基础配置">
+  `filters` 仅从基础 `librechat.yaml` 加载。数据库、角色、组和用户覆盖项无法添加、更改或删除它。在多副本部署中，请统一发布或重启所有副本，并在将策略视为生效之前，验证每个副本是否加载了相同的基础配置。
+</Callout>
+
+## 先试用策略,再正式执行 [#try-a-policy-then-enforce-it]
+
+从 `action: audit` 开始。它会报告策略将会发现的内容,但不会对使用 LibreChat 的人员产生任何改变。
+
+<Steps>
+<Step>
+
+### 审计 [#audit]
+
+指定你关心的模式，设置 `action: audit`，然后重启 LibreChat：
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    pii:
+      action: audit
+      starterPatterns: [email_address, payment_card, iban]
+  files:
+    pii:
+      action: audit
+      starterPatterns: [payment_card, iban]
+```
+
+</Step>
+<Step>
+
+### 阅读报告 [#read-the-reports]
+
+使用测试卡号(例如 `4242 4242 4242 4242`)发送一条消息。随后服务器日志中会出现一行级别为 `info` 的记录:
+
+```text
+[content-filter] Audit-only finding {"action":"audit","detectorId":"pii-pattern","ruleId":"payment_card","label":"payment card number","source":"message","field":"text","provenance":"user","occurrences":1}
+```
+
+报告会指明规则名称、匹配位置以及出现次数,但绝不包含匹配到的原始文本。设置 `CONSOLE_JSON=true` 后,这些值会以独立字段的形式输出,并附带 `request_id`。
+
+谨慎地统计报告。
+
+- 一条消息在发送给模型的过程中可能会被检查多次。具有相同 `request_id` 的日志行属于同一次请求。
+- 之前的消息会作为每次后续请求的一部分被发送，因此其中的匹配内容会被再次报告。
+- 如果某条规则报告的结果远超预期,它很可能匹配到了无害的文本。在正式执行之前,请缩小其匹配范围或将其删除。
+
+</Step>
+<Step>
+
+### 强制执行 [#enforce]
+
+当报告显示您想要阻止的内容时,将 `action` 更改为 `block`;对于消息,可更改为 `redact`(参见 [Redaction](#redaction))。各个来源相互独立,因此您可以对其中一个实施强制措施,同时继续审计另一个。
+
+</Step>
+</Steps>
+
+## 源感知过滤器 [#source-aware-filters]
+
+每个源都有一个可选的 `pii` 策略。省略 `filters`、某个源或其 `pii` 块即可禁用该范围。
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    unattributedAssistantContent: model_output
+    pii:
+      action: audit
+      fields: [text, summary, attachment_reference]
+      starterPatterns: [sk_prefix, bearer_header, api_key_header]
+      customPatterns:
+        - id: organization_identifier
+          label: Organization identifier
+          regex: 'ORG-[A-Z0-9]{12}'
+  files:
+    pii:
+      fields: [name, content, extracted_text, transcript]
+      uninspectable: block
+  skills:
+    pii:
+      fields: [name, description, instructions, imported_text, file_text]
+```
+
+### 模式配置 [#pattern-configuration]
+
+对于每个已启用的源：
+
+- 省略 `action` 或将其设置为 `block` 以拒绝匹配内容。设置 `action: audit` 可进行影子发布(shadow rollout),仅记录检测结果,而不拒绝、更改或编辑内容。设置 `action: redact` 可启用编辑功能(参见[编辑](#redaction))。
+- 省略 `fields` 以检查该源支持的所有字段。显式列表必须包含 1 到 256 个受支持的字段名称。
+- 省略 `starterPatterns` 即可启用三个入门模式。将其设置为 `[]` 可禁用这些模式,同时保留任何 `customPatterns`。[现成模式](#ready-made-patterns)仅在您指定时运行。
+- 配置 `customPatterns` 时需要提供 `id`、面向用户的 `label` 和 `regex`。可选地,可以将 `category` 设置为 `email`、`phone`、`name`、`payment_card`、`bank_account`、`government_id`、`credential` 或 `custom` 之一;它用于命名 `redact` 写入的标记。`payment_card`、`bank_account` 和 `government_id` 自 v0.9.0 起可用。
+
+  在 v0.9.0 之后的版本中,当 `librechat.yaml` 加载或重新加载时,`action: redact` 的来源会拒绝可以匹配空字符串的正则表达式(如 `a*`、`foo|`、`\b`),并报错 `Regex must not match an empty string when action is redact`;请将 `a*` 改写为 `a+`。在 v0.9.0 中,此类模式会在启动时正常加载,消息会被拒绝并提示 "Private details could not be protected. Nothing was sent to the model."(`block`、`audit` 以及省略 `action` 的情况不受影响)。
+- `maxCharacters`(1 到 262144,默认值 65536)用于限制每个转换会话中检查的文本总量,`maxMatches`(1 到 4096,默认值 256)用于限制每个会话中的匹配数量。两者均适用于 `redact`。
+
+审计模式会评估所有已配置的片段和规则,但不做任何更改。有关其写入的内容,请参阅[阅读报告](#read-the-reports)。除 `block`、`audit` 和 `redact` 之外的 action 值会在配置加载时被拒绝。
+
+Actions 是针对每个源独立配置的，因此一个源可以执行审计（audit），而另一个源可以执行拦截（block）。即使某个源的模式动作为 `audit`，`filters.files.pii.uninspectable: block` 仍然作为针对不透明或超大所选文件内容的独立“故障关闭”（fail-closed）规则存在。
+
+### 脱敏 [#redaction]
+
+`action: redact` 会在模型看到内容之前，将每个匹配项替换为一个标记。标记会注明数值的类型并为其编号，并以 ID 结尾，例如 `[EMAIL_1_…]`。
+
+`redact` 会替换新的纯文本网页聊天消息中的匹配内容。自 v0.9.0 起,它还覆盖 Agents API 用户消息、Agent Events 的 `input`,以及 A2A 消息。它同样适用于定时任务和订阅提示词、订阅事件数据、Slack 消息及其线程,以及 Discord `/ask` 问题。
+
+对于网页聊天,脱敏功能适用于所有端点,而不仅限于已保存的智能体。发送者仍可看到原始内容,并会收到提示,说明私密信息已对模型隐藏。自定义客户端向网页聊天路由发送请求时必须包含 `clientRequestId`,否则命中匹配规则的消息将被拒绝。
+
+- **侧边聊天:** 在 v0.9.0 之后的版本中,发送方在桌面端和手机端的侧边聊天中同样可以看到原始内容。在 v0.9.0 中,侧边聊天显示的是经过过滤的文本。
+- **长消息:** 在 v0.9.0 之后的版本中,超过 `maxCharacters` 的文本在其中不包含任何匹配内容时会被接受,而包含匹配内容时会被拒绝。这适用于新的网页聊天消息、Discord `/ask` 问题,以及定时任务和订阅提示词。在 v0.9.0 中,此类文本即使没有匹配内容也会被拒绝。
+
+在 `redact` 中替换匹配内容的位置以及阻止的位置:
+
+| 入口点 | 已替换 | 仍因匹配而被阻止 |
+| --- | --- | --- |
+| 不含文件或引用的新网页聊天消息 | 消息文本 | 已编辑或恢复的消息、文件、引用 |
+| 计划运行(手动或到期,新建或现有聊天) | 提示文本 | 含文件的提示、运行期间排队的消息 |
+| 事件订阅 | 订阅提示文本以及提供给模型的事件数据 | 超过 `maxCharacters` 或 `maxMatches` 的事件数据、事件数据中的字段名称、含文件的提示、运行期间排队的消息 |
+| Slack 消息和频道线程 | 消息文本和频道线程上下文 | 附加的文本文件、超过 `maxCharacters` 或 `maxMatches` 的消息 |
+| Discord `/ask` | 问题文本 | 超过 `maxCharacters` 或 `maxMatches` 的问题 |
+| `POST /api/agents/v1/chat/completions` | `user` 消息的文本 | `system` 消息、工具参数和结果、文件 |
+| `POST /api/agents/v1/responses`(前台或后台) | 字符串类型的 `input` 以及 `user` 消息的文本 | `instructions`、工具参数和结果、文件 |
+| `POST /api/agents/v1/events` | `input` | `event.payload` |
+| A2A `SendMessage` 和 `SendStreamingMessage` | 消息文本,包括对问题的回答 | 超过 `maxCharacters` 或 `maxMatches` 的消息 |
+| 带有 Slack 连接密钥的 `POST /api/agents/v1/responses` | 无(Slack 文本在此步骤之前已被编辑) | 其余匹配项,例如附加的文本文件;请求必须与已存储的 Slack 运行记录相匹配 |
+| 其他触发类型、其他 `messages` 字段以及所有其他来源 | 无 | 所有匹配项 |
+
+**智能体、工具和回答所能看到的内容：**
+
+- **Agent 和工具获得的是标记，而不是原始值。** 例如，Agent 无法向已被替换的地址发送电子邮件。如果您的 Agent 需要此类数值，请使用 `audit` 或不包含该模式。
+- **答案中可能包含该标记。** 随后，Slack 用户、API 调用方以及其他智能体会读取到该标记，因为模型从未接触过原始内容。
+- **导出、共享链接和搜索**使用带有标记的文本。
+
+服务器启动时的日志会记录说明:`redact` 会替换文本,并针对每个只能阻止(而无法替换)的来源发出警告。
+
+**Schedules、订阅与 Discord 行为:**
+
+- **所有者视图与已保存的提示词:** 模型接收到的是标记,而所有者在聊天中看到的是带有隐藏细节提示的原始文本。计划任务和订阅会保留其已保存的提示词原样,以便所有者进行编辑。
+- **队列存储：** 定时任务和订阅会将标记文本存储在 `agenttriggerdeliveries` 中（运行结束后保留 90 天），原文使用所有者的密钥加密。每次尝试都会打开原文；运行历史、管理员的失败投递列表和日志均不保留这些内容。在启用 `redact` 之前排队的记录，其文本最多会保留 90 天。
+- **失败代码:** 如果所有者的密钥已被删除,投递会立即以 `PRIVATE_TEXT_GONE` 结束,而不会重试。如果某个匹配项无法被替换(超出 `maxCharacters`、`maxMatches`,或被 `messageFilter.pii` 拦截),则不会存储任何内容,并以 `PRIVATE_TEXT_REFUSED` 结束。
+- **Subscription event data:** Matches in the JSON event data given to the model become deterministic markers (`[TYPE_N_<16 letters>]`). The letters come from a digest of the event data without its private details. Every turn and server writes the same block for prompt caching, while two events get different markers.
+- **事件存储与限制：** 事件本身按接收时的原样存储（最长 90 天），不为模型保留原始副本。LibreChat 的前导标签保持不变。仅替换数值：字段名称中出现匹配项时将拒绝运行。
+
+  超过 `maxCharacters` 或 `maxMatches` 的事件数据不会被替换,而是在匹配时被拒绝。发送到 `POST /api/agents/v1/events` 的事件 `payload` 仍会被阻止。
+- **滚动更新:**在旧版服务器上,已封存的队列行仍会向模型发送标记。然而,所有者的聊天界面也会显示这些标记,而无法受保护的提示词则以 `[withheld]` 形式运行。对于订阅事件数据,旧版服务器会保持其不变,并且其模型输入检查会在匹配时拒绝运行。
+
+**Slack 行为:**
+
+- **标记与存储:** 消息文本和频道话题文本使用由提问用户密钥生成的标记。重试、重复投递以及消息与话题之间的重复值都会获得相同的标记。`channelruns` 仅存储标记文本。
+- **无原文保留:** 消息在 Slack 中仍可正常阅读。在该对话的 LibreChat 网页聊天界面中,以及重复该值的回答里,用户会看到标记。
+- **附件文件及限制:** 附件文本文件中的匹配内容仍会被拒绝。当某个值无法被替换时(例如超过 `maxCharacters` 或 `maxMatches`),系统不会存储任何内容,Slack 会报告内容过滤器拦截。
+- **待处理的链接与较早的运行记录:** 等待账户链接确认的消息会保持原样,直至确认完成(最长不超过 `ticketLifetimeMs`)。该消息转为运行记录时会被脱敏。在启用 `redact` 之前存储的运行记录则保留其原始文本。
+- **滚动更新:** 网关无需更新。如果较旧的服务器接收到一个文本无法存储的运行,将发送 `[withheld]`。
+
+**API、事件与 A2A 行为:**
+
+- **响应头:** Chat Completions、Open Responses 和 Agent Events 在至少替换了一个匹配项时,会返回 `X-LibreChat-Redactions` 头,其值为被替换值的数量。
+- **无存储原始内容：** 由于调用方本身已持有 API、事件和 A2A 请求的原始内容，因此系统不会存储这些原始请求。
+- **按用户稳定的标记:** 标记 ID 由 16 个字母(不含数字)组成,其生成依据是该值以及 API 密钥所有者的密钥。重放的历史记录会保留相同的标记,因此提示词缓存和 `Idempotency-Key` 重放仍能正确匹配;而其他用户则会获得不同的标记。
+
+  能够读取同一用户的多个请求的人可以看出它们持有相同的值,但无法得知具体是哪一个值。
+- **限制与拒绝:** 如果某个匹配项无法被替换,LibreChat 会在存储或转发请求之前,以该路由的错误格式拒绝此请求。当超过 `maxCharacters`(默认 `65536`,最大 `262144`,针对所有用户消息的总和)或 `maxMatches`(默认 `256`)时,也会发生这种情况。当用户存储的密钥无法解密,或 `messageFilter.pii` 拦截了文本时,同样会发生拒绝。
+- **不可用的密钥:** 如果无法读取或存储用户的密钥,或者 `CREDS_KEY` 无效,匹配的请求将失败并返回可重试的服务器错误。Chat Completions、Responses 和事件接口返回 `503`(`service_unavailable`),A2A 返回 `UNAVAILABLE`,而不是过滤拦截。不会存储任何内容,也不会发送给模型。
+- **无匹配：** 没有匹配项的请求或较长的历史记录，无论长度如何，都会直接通过，且不会读取数据库。
+- **Slack 连接密钥:** API 级别的脱敏不会改动 Slack 连接密钥相关的请求,因为 Slack 消息和线程在运行被存储之前就已经完成脱敏。任何残留的匹配内容(例如附加的文本文件)都会被拒绝。
+
+脱敏功能需要有效的 `CREDS_KEY`。对于网页聊天,原始文本以加密、未建立索引的字段形式存储,并会随消息一同被删除或过期。消息文本仍为标准版本,并在普通导出中经过过滤。
+
+自 v0.9.0 起,每位用户都会拥有一个随机密钥,用于加密被脱敏的原始内容和标记 ID。LibreChat 会在用户首次发送匹配内容的消息时生成该密钥,并将其存储在 `usertextkeys` 中,使用从 `CREDS_KEY` 派生的密钥进行加密。早期版本中存储的原始内容仍可照常打开。
+
+- **浏览器监控:** 在 v0.9.0 之后的版本中,当消息文本的 `redact` 处于开启状态时,设置了 `RUM_ADVANCED_NETWORK_CAPTURE=true` 的[浏览器监控](/docs/configuration/dotenv#real-user-monitoring-browser)会记录包含聊天文本的路由上的请求,但不会记录这些请求的请求体和响应体。地址、耗时、状态和错误信息仍会保留。
+- **更改 `CREDS_KEY`:** 用户会获得新的密钥记录,并可继续发送消息。在之前的 `CREDS_KEY` 恢复之前,早期的原始内容将显示"原始内容不可用"。
+- **备份:** 请将 `usertextkeys` 与 `messages` 一起备份,并在任何服务器启动之前同时恢复两者。参见[带脱敏的备份](/docs/configuration/upgrade#details-for-some-setups)。
+- **损坏的密钥记录:** 如果当前 `CREDS_KEY` 下的某条记录无法解密,LibreChat 会拒绝该消息,并且从不覆盖该记录。删除该用户在 `usertextkeys` 中的那一行,即可让其重新发送消息;此前的原始内容将仍然无法读取。
+- **账户删除:** 删除账户时,系统会先删除用户记录,然后删除其 `usertextkeys` 记录。如果密钥删除失败,该账户仍会被视为已删除,服务器会记录用户 ID,以便手动删除相关记录。
+
+```yaml filename="librechat.yaml"
+filters:
+  messages:
+    pii:
+      action: redact
+      maxCharacters: 65536
+      maxMatches: 256
+      customPatterns:
+        - id: organization_identifier
+          label: Organization identifier
+          regex: 'ORG-[A-Z0-9]{12}'
+          category: custom
+```
+
+内置的 starter pattern ID 为：
+
+- `sk_prefix`: `sk-` 风格的令牌前缀。
+- `bearer_header`: 文本中的 bearer token。
+- `api_key_header`: `api-key` 标头格式文本。
+
+### 现成模式 [#ready-made-patterns]
+
+自 v0.9.0 起,可以在任何来源的 `starterPatterns` 中指定更多模式。除非你明确指定,否则这些模式都不会运行。指定部分模式会替换默认集合,因此如果你希望两者兼得,也需要把 starter 模式一并列出。
+
+| ID | 检测内容 | 标记中的类型 | 注意事项 |
+| --- | --- | --- | --- |
+| `email_address` | 电子邮件地址 | `EMAIL` | 类似 `name@git.main` 的软件包版本号可能会被误认为邮箱地址 |
+| `phone_international` | 以 `+` 和国家代码开头的电话号码 | `PHONE` | 不带 `+` 的号码不会被检测到 |
+| `phone_north_america` | 以分组形式书写的美国和加拿大号码,例如 `212-555-0123` | `PHONE` | `2125550123` 和 `212 555 0123` 不会被检测到;你自己以相同格式书写的号码也可能被匹配,因此请先使用 `audit` 进行测试 |
+| `payment_card` | 来自主要卡组织、校验位有效的卡号 | `PAYMENT_CARD` | 部分通过校验位验证的 16 位订单号或客户号也可能被匹配,因此请先使用 `audit` 进行测试 |
+| `iban` | 校验位有效的国际银行账号 | `BANK_ACCOUNT` | |
+| `us_ssn` | 以 `000-00-0000` 格式书写的美国社会安全号码 | `GOVERNMENT_ID` | 该格式没有校验位,你自己以相同格式书写的号码也可能被匹配:请先使用 `audit` 进行测试 |
+| `private_key` | 私钥块(`-----BEGIN … PRIVATE KEY-----`) | `CREDENTIAL` | |
+| `aws_access_key` | AWS 访问密钥 ID | `CREDENTIAL` | 检测的是 ID,而非密钥本身 |
+| `github_token` | GitHub 令牌 | `CREDENTIAL` | |
+| `slack_token` | Slack 令牌 | `CREDENTIAL` | |
+| `json_web_token` | JSON Web 令牌 | `CREDENTIAL` | |
+
+<Callout type="warning" title="先升级所有服务器,然后再修改配置">
+  在 v0.9.0 之前的版本中,当 `filters` 指定了预设模式时,服务会拒绝启动;若设置了 `CONFIG_BYPASS_VALIDATION=true`,则会以默认配置启动,且不应用任何过滤器。在 `messageFilter` 中,这些版本会忽略无法识别的名称,因此该模式不会匹配到任何内容。
+</Callout>
+
+一个模式（pattern）识别的是格式，它无法找出姓名、街道地址或以文字形式书写的数值，也无法判断某个地址是否属于私人信息。旧版的 `messageFilter` 同样接受这些名称，并且始终执行拦截。`outputProtection` 仅接受入门模式（starter patterns）。
+
+自定义模式使用 RE2JS 的有界线性时间正则表达式语法。不支持反向引用和前后查找(lookaround),并且某些转义写法与 JavaScript 正则表达式不同。LibreChat 在加载配置时会拒绝无效或不受支持的模式。在 v0.9.0 之后的版本中,对于 `action: redact` 的来源,还会拒绝可能匹配空字符串的模式;详见 [Pattern Configuration](#pattern-configuration)。
+
+### 支持的来源和字段 [#supported-sources-and-fields]
+
+| 来源 | 支持的字段 |
+| --- | --- |
+| `messages` | `name`, `text`, `summary`, `quote`, `answer`, `decision_response`, `decision_reason`, `content_part`, `attachment_reference`, `assembled_context` |
+| `prompts` | `name`, `description`, `oneliner`, `category`, `command`, `text`, `preset_text`, `system`, `context`, `instructions`, `additional_instructions`, `greeting`, `example_input`, `example_output` |
+| `agentInstructions` | `name`, `category`, `description`, `instructions`, `additional_instructions`, `edge_description`, `edge_prompt`, `edge_prompt_key`, `artifacts`, `support_contact_name`, `support_contact_email` |
+| `conversationStarters` | `text` |
+| `conversationTitles` | `title` |
+| `feedback` | `text` |
+| `skills` | `name`, `display_title`, `description`, `category`, `frontmatter`, `instructions`, `imported_text`, `file_name`, `file_text` |
+| `memories` | `key`, `value`, `summary` |
+| `files` | `name`, `content`, `extracted_text`, `transcript`, `uri` |
+| `toolArguments` | `name`, `arguments`, `output` |
+| `modelParameters` | `stop`, `request_fields`, `response_format`, `metadata` |
+| `actionMetadata` | `raw_spec`, `domain`, `privacy_policy_url`, `authorization_type`, `custom_auth_header`, `authorization_content_type`, `authorization_url`, `client_url`, `scope`, `token_exchange_method`, `api_key`, `oauth_client_id`, `oauth_client_secret` |
+
+### 消息来源 (Message Provenance) [#message-provenance]
+
+`filters.messages.unattributedAssistantContent` 控制如何分类没有来源的旧版 assistant 内容：
+
+- `model_output`（默认）：保留旧有行为，将未归属的助手内容视为模型输出。
+- `inspect`：将原本未归属的助手内容（包括选定的附件投影）视为已提交内容。明确标记为模型输出的助手内容则保持豁免。
+
+即使省略了 `filters.messages.pii`，此分类仍可能影响已启用的旧版 `messageFilter.pii` 策略。在依赖追溯性检查之前，请先盘点或迁移旧记录。
+
+### 无法检查的文件 [#uninspectable-files]
+
+`filters.files.pii.uninspectable` 控制 LibreChat 无法检查的所选文件内容，包括不透明或过大的内容：
+
+- `allow`（默认）：保持兼容性并允许该内容。
+- `block`：在提供商或存储端产生副作用之前拒绝它。
+
+谨慎地推出 `block`。在存在可检查文本之前，它可能会导致旧文件无法重复使用。
+
+### 存储与复用的内容 [#stored-and-reused-content]
+
+启用或更改策略不会重写或删除已存储的记录。当受保护的内容被提交、复制、共享、重用或与模型绑定时，LibreChat 会应用当前策略。
+
+安全的元数据编辑仍然可以成功，因此被拦截的记录仍然可以修复。在管理视图中，被拦截的 prompt 或预设字段可能为空，并显示 `contentFilterBlocked: true`；被拦截的 prompt 组在直接检索时会返回错误，并从集合和重用响应中被忽略。被拒绝的后台记忆更新可以被跳过，而主要的聊天响应则会继续进行。
+
+阻断源感知的文本匹配会返回 HTTP `400` 并附带 `content_filter_block`。无法检查的文件拒绝则使用 `content_filter_uninspectable`。自 v0.9.0 起,`content_filter_block` 响应还会包含 `rule`(内置模式 ID,或当 `redact` 无法保护隐私细节时为 `private-text`)或 `label`(用于自定义模式),以便 Web 界面在 **Content protection details** 下以读者的语言显示拒绝原因。
+
+在启动后被内容过滤器停止的运行(例如,已保存的记忆与某条规则匹配时),会存储相同的 `rule` 或 `label`,并设置 `started: true`,显示 **"This response was stopped by a content filter."** 以及本地化的 **Content protection details**;此前已存储的错误和 Agents API 响应保持其原有文本。
+
+### 限制 [#limits]
+
+- 每个源最多支持 256 个字段、起始模式或自定义模式。
+- 在整个配置中最多支持 256 个自定义模式。
+- Pattern ID 最长 256 个字符，标签最长 512 个字符，正则表达式最长 512 个字符。
+- 最多 8,192 个正则表达式字符和 8,192 条已编译的过滤指令。
+
+## 旧版 `messageFilter` [#legacy-messagefilter]
+
+`messageFilter.pii` 会在进行内容审核、模型请求或持久化之前，根据 `message_filter_pii_block` 拒绝匹配的调用方提供的消息文本。它仅支持拦截功能，不接受 `action` 参数。它不会检查文件内容或 `filters` 所涵盖的其他可重用来源。
 
 ```yaml filename="librechat.yaml"
 messageFilter:
@@ -24,61 +303,100 @@ messageFilter:
         regex: 'sk-ant-[A-Za-z0-9_-]{20,}'
 ```
 
-## 字段 [#fields]
+旧版过滤器会检查 OpenAI 兼容的 Chat Completions 和 Responses 请求中所有角色的聊天路由用户文本及调用方提供的文本。它使用上述相同的内置 ID 和线性时间自定义正则表达式规则。
 
-### messageFilter.pii
+在 v0.9.0 之后的版本中,`messageFilter.pii` 也适用于保存消息、编辑消息(包括编辑单个部分)、编辑 artifact 以及 Playground 消息,其规则顺序和回复内容与网页聊天保持一致,并且可以与 `filters.messages.pii` 同时使用。
+
+在 `messageFilter.pii.starterPatterns` 中,未知名称会被忽略且无法匹配任何内容。LibreChat 会在启动时记录一条警告,列出这些未知名称以及有效的 ID。相比之下,`filters` 在加载配置时会直接拒绝未知名称。
+
+## 输出保护 [#output-protection]
+
+<Callout type="warning" title="实验性功能,且大多数对话会被拒绝">
+  这是一个狭窄的试点配置,并非普通部署所用的过滤器。设置该项后,LibreChat 会拒绝所有无法检查的对话。为保护用户发送的内容,请改用 `filters`。
+</Callout>
+
+当它处于设置状态时，仍然可用的功能如下：
+
+| 设置 | 仅适用于 |
+| --- | --- |
+| `assistantText` | 发送给单个无工具、无文件、无子代理的智能体的新文本消息，使用 OpenAI Chat Completions 的 GPT-4o、GPT-4o mini 或 GPT-4.1（包括 mini 和 nano）。回答必须是纯文本段落。 |
+| `toolText` | 与单个 OpenAI Chat Completions 智能体的对话首条消息，且该智能体唯一的工具为计算器。 |
+
+在任一设置下,重新生成、编辑、恢复、定时运行以及 Agents API 均会被拒绝。
+
+`outputProtection` 在交互式流式运行期间检查模型生成的文本或工具输出，并阻止与已配置模式匹配的回复。它仅属于部署方拥有的 YAML 配置（基础配置；角色、组、用户和数据库的覆盖设置无法更改它）。
+
+配置 `version: 1`,并且**仅能二选一**设置 `assistantText` 或 `toolText`;若在同一配置中同时启用两者,启动时将被拒绝。
 
 <OptionTable
   options={[
+    ['version', 'Integer', '必填的策略架构版本。必须为 `1`。', 'Required'],
     [
-      'pii.starterPatterns',
-      'Array of Strings',
-      '可选的内置启动器模式 ID 子集，用于启用特定模式。省略此项则启用所有启动器模式。',
-      'starterPatterns: [sk_prefix, bearer_header]',
+      'assistantText',
+      'Object',
+      '检查原生流式助手正文内容,并拦截匹配的回复。与 `toolText` 互斥。',
+      '',
     ],
     [
-      'pii.customPatterns',
-      'Array of Objects',
-      '由操作员定义的模式。每个条目都需要 `id`、`label` 和 `regex`。',
+      'toolText',
+      'Object',
+      '检查交互式流式运行期间计算器工具的文本输出，并拦截匹配的输出。与 `assistantText` 互斥。',
       '',
     ],
   ]}
 />
 
-**内置的 starter pattern id：**
+### 来源选项(`assistantText` 和 `toolText`) [#source-options-assistanttext-and-tooltext]
 
-- `sk_prefix`：匹配 `sk-` 样式的令牌前缀。
-- `bearer_header`：匹配文本中的 bearer tokens。
-- `api_key_header`：匹配 `api-key` 标头格式的文本。
-
-### customPatterns
+`assistantText` 和 `toolText` 都接受以下键，并且至少需要启用一个模式（省略 `starterPatterns` 将启用内置目录；设置 `starterPatterns: []` 则要求 `customPatterns` 中至少有一个条目）：
 
 <OptionTable
   options={[
-    ['id', 'String', '用于日志记录和调试的稳定模式 ID。', 'id: anthropic_api_key'],
+    ['action', 'String', '执行动作。仅支持 `block`。', 'block'],
+    ['timeoutMs', 'Integer', '所需的检查超时时间(毫秒,范围 1 至 300000)。', 'Required'],
+    ['maxCharacters', 'Integer', '每次回复或工具输出中检查的最大字符数(1 至 262144)。', '65536'],
+    ['maxMatches', 'Integer', '每次检查收集的最大模式匹配数(1 至 4096)。', '256'],
     [
-      'label',
-      'String',
-      '拒绝消息中显示的人类可读标签。',
-      'label: Anthropic API key',
+      'starterPatterns',
+      'Array of Strings',
+      '内置模式 ID:`sk_prefix`、`bearer_header`、`api_key_header`。最多 256 个条目。省略此项即可启用所有内置模式,设置为 `[]` 则仅使用 `customPatterns`。',
+      'All built-in patterns',
     ],
     [
-      'regex',
-      'String',
-      'JavaScript 风格的正则表达式。LibreChat 会在配置加载时对其进行验证，并使用全局标志进行编译。',
-      "regex: 'sk-ant-[A-Za-z0-9_-]{20,}'",
+      'customPatterns',
+      'Array of Objects',
+      '具有 `id`、`label`、`regex` 以及可选 `category`(`email`、`phone`、`name`、`payment_card`、`bank_account`、`government_id`、`credential`、`custom`)的自定义线性时间正则表达式定义。最多 256 条。',
+      '',
+    ],
+    [
+      'batching',
+      'Object',
+      '仅适用于 `assistantText`。当 `starterPatterns` 为 `[]` 且每个自定义模式都是字面 ASCII 字符串(`[a-zA-Z0-9 _-]+`)时,按批次流式输出已检查的文本,而不是等待整个回复。子键:`batchBytes`(整数,2 到 524288;必须至少为 `2 * (width - 1)`,其中 `width` 为最长模式长度或 `8`,取较大者,因此最小值为 `14`)和 `flushMs`(整数,1 到 300000;不得超过 `timeoutMs`)。',
+      '',
     ],
   ]}
 />
 
-## 行为 [#behavior]
+```yaml filename="librechat.yaml"
+outputProtection:
+  version: 1
+  assistantText:
+    action: block
+    timeoutMs: 5000
+    maxCharacters: 65536
+    starterPatterns:
+      - sk_prefix
+      - bearer_header
+    customPatterns:
+      - id: internal_token
+        label: Internal token
+        regex: 'tok_[A-Za-z0-9]{20,}'
+        category: credential
+```
 
-当提交的消息文本匹配到已配置的 PII 模式时，LibreChat 将返回 HTTP `400` 状态码以及 `message_filter_pii_block`，并提示调用者移除匹配到的凭据类型。
+**适用范围与限制:**
 
-过滤器检查：
-
-- 通过 LibreChat UI 提交的聊天路由用户文本。
-- OpenAI 兼容的 Chat Completions 请求中所有调用者提供的消息角色对应的文本内容。
-- 在 OpenAI 兼容的 Responses 请求中，跨所有调用者提供的消息角色的文本内容。
-
-该过滤器会对请求体中提供的文本进行评估。它不会扫描文件内容。
+- 运行必须是交互式且流式的。当 `outputProtection` 处于启用状态时,非流式请求、Agents API 运行、摘要运行,以及使用推理输出、`ask_user_question` 或委派授权的运行都会被拒绝。
+- `assistantText` 不支持运行过程中的实时引导（steering）（返回 HTTP `501`，错误码为 `STEER_UNSUPPORTED`）。
+- `toolText` 目前仅适用于内置计算器工具，且仅限于单智能体运行、未启用子智能体、延迟或后台工具、代码环境或插件钩子的情况。
+- 结构化回复(JSON、代码块、SQL 语句或思考标签)不属于纯文本分类范畴,会被暂缓处理或直接拒绝。

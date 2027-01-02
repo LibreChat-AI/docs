@@ -1,0 +1,192 @@
+---
+title: Serveurs MCP avec connexion d'entreprise
+seoTitle: >-
+  Utiliser les serveurs MCP en tant qu'utilisateur connecté (Entra, Keycloak et
+  autres)
+icon: UserCheck
+description: >-
+  Laissez les serveurs MCP agir au nom de la personne connectée à LibreChat,
+  dans les conversations, les planifications, les canaux et les appels API, avec
+  Microsoft Entra ID, Keycloak et d'autres fournisseurs.
+---
+
+Un serveur MCP peut agir au nom de la personne connectée à LibreChat, sans que cette personne ait à se connecter également à ce serveur. Pour chaque appel d'outil, LibreChat échange le jeton d'accès OpenID de la personne auprès de votre fournisseur d'identité contre un jeton destiné à ce serveur MCP. Le serveur MCP ne reçoit jamais le jeton de la connexion LibreChat elle-même.
+
+Il existe deux formes de `obo` :
+
+| Votre fournisseur | Ce que vous définissez | Configuration |
+| --- | --- | --- |
+| Microsoft Entra ID | `scopes` | Les étapes ci-dessous |
+| Keycloak, Okta et autres avec l'échange de jetons standard (RFC 8693) | `grant_type: token-exchange` et `audience` | [Keycloak et autres fournisseurs](#keycloak-and-other-providers) à la place des étapes 1 et 2 |
+
+Cette page décrit LibreChat v0.9.0 et les versions ultérieures. Le deuxième formulaire nécessite une version postérieure à v0.9.0.
+
+## Avant de commencer [#before-you-start]
+
+- La connexion avec votre fournisseur fonctionne, par exemple [avec Entra ID](/docs/configuration/authentication/OAuth2-OIDC/azure) ou [avec Keycloak](/docs/configuration/authentication/OAuth2-OIDC/keycloak).
+- Le serveur MCP utilise `streamable-http` ou `sse` et accepte les jetons d'accès de votre fournisseur qui ont été émis pour celui-ci.
+- Vous pouvez modifier les deux enregistrements d'application (Keycloak : clients), ou connaître l'administrateur qui le peut.
+
+## 1. Configurer Entra ID [#1-set-up-entra-id]
+
+<Callout type="info" title="Testé avec un locataire en production">
+Nous avons suivi ces étapes avec un locataire Entra gratuit en décembre 2026 : connexion, appels d'outils dans un chat, clés d'API et planification. Nous n'avons pas testé les règles d'entreprise qui exigent un second facteur ou une nouvelle connexion après quelques heures. Voir aussi [la description du flux par Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow).
+</Callout>
+
+Vous avez besoin de deux enregistrements d'application : un pour LibreChat, que vous avez déjà, et un pour le serveur MCP. Si vous ne les voyez pas, ouvrez **Toutes les applications** sous **Inscriptions d'applications**.
+
+**Dans l'enregistrement d'application de LibreChat**, attribuez-lui une portée API qui lui est propre. Entra n'échange qu'un jeton qui a été émis pour l'application propre de LibreChat.
+
+1. Ouvrez **Expose an API** et définissez l'**Application ID URI** sur `api://<librechat-client-id>`.
+2. Sélectionnez **Add a scope**, nommez-le `access_as_user`, définissez **Who can consent?** sur **Admins and users** et enregistrez.
+3. Ouvrez **Autorisations d'API**, sélectionnez **Ajouter une autorisation** > **API utilisées par mon organisation**, recherchez votre application LibreChat et ajoutez `access_as_user` comme autorisation déléguée.
+
+**Dans l'enregistrement d'application du serveur MCP**, exposez le scope dont ses outils ont besoin, par exemple `api://<mcp-server-id>/Mcp.Tools.ReadWrite`.
+
+Le serveur MCP doit accepter l'émetteur (issuer) et l'audience (audience) des jetons qu'il reçoit. `requestedAccessTokenVersion` dans le manifeste de son enregistrement d'application détermine lesquels :
+
+| Valeur | Émetteur | Audience |
+| --- | --- | --- |
+| `2` | `https://login.microsoftonline.com/<directory-tenant-id>/v2.0` | `<mcp-server-id>` |
+| `null` ou `1` | `https://sts.windows.net/<directory-tenant-id>/` | `api://<mcp-server-id>` |
+
+Après une modification, Entra peut émettre les deux versions pendant quelques minutes. L'inscription d'application propre à LibreChat fonctionne avec l'une ou l'autre valeur.
+
+**Autoriser LibreChat à la demander.** De retour dans l'enregistrement de l'application LibreChat, ajoutez l'étendue du serveur MCP sous **Autorisations d'API** en tant qu'autorisation déléguée, puis sélectionnez **Accorder le consentement de l'administrateur**. Personne ne peut être sollicité pour un consentement pendant un appel d'outil ; il doit donc être accordé au préalable.
+
+## 2. Configurer LibreChat [#2-configure-librechat]
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email offline_access api://<librechat-client-id>/access_as_user"
+OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED=true
+```
+
+- `OPENID_REUSE_TOKENS` conserve les jetons OpenID de la personne pour la session. Voir [Réutilisation des jetons](/docs/configuration/authentication/OAuth2-OIDC/token-reuse).
+- `OPENID_SCOPE` doit contenir le scope propre à LibreChat. Avec seulement `openid profile email`, Entra émet un jeton pour Microsoft Graph, qui ne peut pas être échangé. `offline_access` permet à LibreChat de renouveler le jeton.
+- `OPENID_ON_BEHALF_FLOW_FOR_USERINFO_REQUIRED` est nécessaire, car le jeton n'est alors plus valide pour le point de terminaison userinfo.
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      scopes: 'api://<mcp-server-id>/Mcp.Tools.ReadWrite'
+```
+
+Chaque serveur possède ses propres `scopes`, vous pouvez donc en ajouter plusieurs. Avec Entra, `scopes` sert à choisir le serveur et non les droits : le jeton contient toutes les portées de ce serveur auxquelles l'utilisateur a consenti, quelle que soit celle que vous indiquez. Pour accorder moins de droits, faites consentir à moins de portées. N'ajoutez pas `oauth` à un serveur disposant d'un `obo` : c'est `obo` qui est utilisé, et personne n'est invité à se connecter au serveur. Consultez [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo) pour la référence.
+
+Redémarrez LibreChat. Les personnes connectées doivent se déconnecter puis se reconnecter une fois, car leur jeton actuel a été émis sans le nouveau scope.
+
+## Keycloak et autres fournisseurs [#keycloak-and-other-providers]
+
+<Callout type="info" title="Testé avec Keycloak">
+Nous avons exécuté ceci avec Keycloak 26.8.4 en décembre 2026 : appels d'outils dans un chat, clés d'API et planification, ainsi que ce qui se passe lorsqu'une session se termine ou qu'une personne est désactivée. Le realm a été configuré à partir d'un fichier ; les noms des boutons dans la console d'administration peuvent donc différer. Nous n'avons pas testé Okta ni d'autres fournisseurs.
+</Callout>
+
+**Dans Keycloak**, vous avez besoin de deux clients : celui avec lequel LibreChat authentifie les utilisateurs, et un pour le serveur MCP.
+
+1. Dans le client de LibreChat, activez **Échange de jetons standard**. Le client doit avoir l'authentification client activée.
+2. Laissez le client de LibreChat demander le client du serveur MCP : ajoutez un mappeur de type **Audience** à son scope client dédié, choisissez le client du serveur MCP, puis ajoutez-le au jeton d'accès.
+
+`audience` ne permet de choisir que parmi ce que le client de LibreChat peut déjà demander. Sans le mapper, ou un rôle ayant le même effet, Keycloak le refuse.
+
+**Dans LibreChat :**
+
+```bash filename=".env"
+OPENID_REUSE_TOKENS=true
+OPENID_SCOPE="openid profile email"
+```
+
+```yaml filename="librechat.yaml"
+mcpServers:
+  company-tools:
+    type: streamable-http
+    url: https://mcp.example.com/mcp
+    obo:
+      grant_type: token-exchange
+      audience: company-tools-mcp # the client ID of the MCP server in Keycloak
+```
+
+- `resource` et `scopes` sont facultatifs, pour les fournisseurs qui en ont besoin. Voir [`obo`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#obo).
+- Définissez `grant_type` uniquement une fois que chaque serveur exécute une version qui le prend en charge.
+- Avec Keycloak, le jeton désigne le client du serveur MCP comme audience et votre realm comme émetteur. Le serveur MCP doit vérifier les deux.
+
+Passez ensuite à l'étape 3.
+
+## 3. Activer les exécutions sans la personne [#3-turn-on-runs-without-the-person]
+
+Dans un chat, le jeton provient de la session du navigateur. Les planifications, les événements, Slack, Discord et les clés API n'ont pas de session de ce type. Pour ceux-ci, chaque personne laisse une [connexion en arrière-plan](/docs/configuration/authentication/OAuth2-OIDC/background-sign-in) distincte, que LibreChat stocke chiffrée et renouvelle.
+
+```yaml filename="librechat.yaml"
+backgroundSignIn:
+  enabled: true
+  runs: ['channels', 'automations']
+```
+
+| Où l'agent s'exécute | Quelle connexion il utilise | Ce dont vous avez besoin |
+| --- | --- | --- |
+| Chat dans le navigateur, avec des sous-agents | La session du navigateur | Rien de plus |
+| Suivi mis en file d'attente dans un chat | La session du navigateur depuis laquelle il a été envoyé | Rien de plus |
+| [Planifications](/docs/features/scheduled_chats) et [événements](/docs/features/agents_api#agent-events) | La connexion d'arrière-plan du propriétaire | `automations` dans `runs` |
+| Slack et Discord, comptes par utilisateur | La connexion d'arrière-plan de la personne qui a écrit | `channels` dans `runs` |
+| [API des agents](/docs/features/agents_api) avec une clé API | La connexion d'arrière-plan du propriétaire de la clé | `apiKeys` dans `runs` (non activé par défaut) |
+| API des agents avec le jeton OpenID de l'appelant | Le jeton envoyé par l'appelant | Rien de plus. LibreChat ne peut pas le renouveler |
+
+<Callout type="warning" title="Tout le monde en a besoin pour les exécutions que vous listez">
+Une fois `backgroundSignIn` activé, chaque utilisateur OpenID doit disposer d'une connexion enregistrée pour les types d'exécution listés dans `runs`, même si ses agents n'utilisent aucun serveur de ce type. Prévenez les utilisateurs avant de l'activer. Avec `apiKeys`, toutes les clés API d'une personne cessent de fonctionner tant que cette personne ne s'est pas connectée de cette manière.
+</Callout>
+
+Les utilisateurs se connectent via **Paramètres > Intégrations > Connexion en arrière-plan**, et doivent se reconnecter lorsqu'elle prend fin : après `maxAgeDays` (30 par défaut), ou après `idleDays` (14 par défaut) sans exécution.
+
+## Limites définies par votre fournisseur [#limits-your-provider-sets]
+
+- **Règles de connexion de votre entreprise.** Si une politique demande aux utilisateurs de se reconnecter après quelques heures, ou de confirmer avec un second facteur, une exécution sans la personne ne peut pas le faire. L'exécution échoue, et la personne se reconnecte.
+- **Supprimer une connexion en arrière-plan** la supprime dans LibreChat. Entra ne propose aucun moyen d'y mettre fin en même temps, et il en va de même pour la déconnexion.
+- **Arrêter les exécutions d'une personne depuis Entra :** désactiver le compte bloque immédiatement la délivrance de nouveaux jetons. **Révoquer les sessions** empêche le renouvellement, de sorte que les exécutions peuvent se poursuivre jusqu'à l'expiration du jeton d'accès en cours, soit jusqu'à environ 90 minutes. Après l'une ou l'autre de ces actions, la personne peut devoir ouvrir à nouveau une session en arrière-plan.
+- **Les jetons déjà émis** restent valides auprès du serveur MCP jusqu'à leur expiration.
+
+## Vérifier que ça fonctionne [#check-that-it-works]
+
+1. Déconnectez-vous de LibreChat, puis reconnectez-vous.
+2. Démarrez une conversation avec un agent qui utilise le serveur, puis demandez-lui d'appeler un outil.
+3. Si vous avez activé `automations`, laissez la connexion en arrière-plan, créez un planning avec cet agent et sélectionnez **Run now**.
+
+## Dépannage [#troubleshooting]
+
+| Ce que vous voyez | Cause habituelle |
+| --- | --- |
+| « Le fournisseur d'identité a rejeté l'échange de jeton OBO. » | `OPENID_SCOPE` ne contient pas le scope propre à LibreChat, la personne ne s'est pas reconnectée depuis que vous l'avez ajouté, `obo.scopes` est incorrect, ou LibreChat n'a pas reçu de consentement pour le scope du serveur MCP. Les journaux de connexion d'Entra indiquent la raison |
+| « Votre session de connexion a expiré et n'a pas pu être actualisée. Veuillez vous reconnecter. » | Le fournisseur a mis fin à la session, ou `offline_access` est absent de `OPENID_SCOPE` |
+| La connexion en arrière-plan « n'a pas été enregistrée » | Un autre compte a été utilisé que celui connecté à LibreChat, ou le fournisseur n'a pas fourni de jeton d'actualisation (`offline_access`) |
+| Une planification a été désactivée et demande une connexion | Le propriétaire n'a pas de connexion en arrière-plan, ou celle-ci a expiré. Après s'être reconnecté, il doit réactiver la planification |
+| Une planification indique qu'un administrateur doit configurer la connexion en arrière-plan | `backgroundSignIn` est désactivé, ou `automations` n'est pas dans `runs` |
+| Une clé API reçoit `401` avec `background_sign_in_required` | `apiKeys` est dans `runs`, et le propriétaire de la clé n'a pas de connexion enregistrée |
+| Le serveur MCP répond `401` alors que l'échange a réussi | Le serveur n'accepte pas le jeton : vérifiez l'audience et les scopes qu'il attend |
+
+Les journaux de connexion d'Entra affichent un numéro pour chaque requête refusée :
+
+| Numéro | Signification | Solution |
+| --- | --- | --- |
+| `65001` | Le consentement pour la portée est manquant, ou son nom est mal orthographié. Entra ne fait pas la différence entre les deux | Vérifiez `obo.scopes`, puis accordez le consentement |
+| `500011` | L'adresse `api://` dans `obo.scopes` n'existe pas dans votre tenant | Corrigez l'adresse |
+| `50013` | Le jeton de LibreChat a été émis pour une autre application | Ajoutez `api://<librechat-client-id>/access_as_user` à `OPENID_SCOPE`, redémarrez, puis reconnectez-vous |
+| `50173` | Les sessions de la personne ont été révoquées | Elle doit se reconnecter |
+| `50057` | Le compte est désactivé | Réactivez-le, puis la personne doit se reconnecter |
+| `7000215` | Le secret client est incorrect | Utilisez la **Valeur** du secret, et non son ID, puis redémarrez |
+
+Avec Keycloak, le journal de LibreChat indique la raison après « Failed to exchange token » ou « A run got no answer » :
+
+| Raison | Signification | Ce qui aide |
+| --- | --- | --- |
+| `invalid_client` | Aucun client n'a l'ID figurant dans `audience` | Corriger `audience` |
+| `invalid_request` | Le client de LibreChat n'est peut-être pas autorisé à demander cette audience, **l'échange de jetons standard** est désactivé pour lui, ou la session de la personne a pris fin | Keycloak renvoie la même réponse pour tous ces cas. Seul son propre journal indique lequel. Pour une session terminée, la personne se connecte de nouveau |
+
+Lorsque vous mettez fin à la session d'un utilisateur dans Keycloak ou que vous désactivez cet utilisateur, un jeton déjà détenu par le serveur MCP reste valide jusqu'à son expiration. Ensuite, l'utilisateur doit se reconnecter.
+
+Si les agents s'exécutent dans [un processus qui leur est propre](/docs/configuration/agent_host), LibreChat renouvelle la connexion d'une personne au plus une fois par minute. Après un échec de renouvellement, une exécution peut donc afficher le message générique « The identity provider rejected the OBO token exchange. » pendant une minute, alors que la personne doit simplement se reconnecter.
+
+## Serveurs que les utilisateurs ajoutent eux-mêmes [#servers-that-people-add-themselves]
+
+Par défaut, seuls les administrateurs peuvent configurer `obo` sur un serveur qu'ils ajoutent dans l'application. La permission est [`CONFIGURE_OBO`](/docs/configuration/access_control). LibreChat vérifie à chaque utilisation que la personne ayant ajouté le serveur possède toujours cette permission. Ces serveurs ne peuvent utiliser que `scopes`. `grant_type` et `audience` ne peuvent être définis que dans `librechat.yaml`.

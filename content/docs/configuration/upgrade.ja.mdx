@@ -1,0 +1,455 @@
+---
+title: アップグレードとローリングデプロイ
+seoTitle: 'LibreChat のアップグレード: 事前確認、ローリングデプロイ、ロールバック'
+icon: RefreshCw
+description: >-
+  LibreChatを安全にアップグレードする:
+  最初に確認すべきこと、ローリングデプロイのための互換性スイッチ、マイグレーション後にどこまでロールバックできるか
+---
+
+v0.9.0 以降のリリースにアップグレードする場合は、v0.9.0 を飛ばす場合でも、作業を始める前に[最初のクリーンアップで削除できるファイル](#file-cleanup-after-v090)を確認してください。
+
+## v0.9.0 への準備 [#preparing-for-v090]
+
+### アップグレード前に [#before-you-upgrade]
+
+以下の各項目は、既存のインストール環境でのサインイン、ツール、通信、またはデータへのアクセスを停止させる可能性があります。ご利用の環境に該当しない項目は読み飛ばしてください。[一部の構成に関する詳細](#details-for-some-setups)では、LDAP と SAML、カスタムエンドポイント、エージェントのシークレット、リダクションなどを扱っています。
+
+1. **全員:** [MongoDB](/docs/configuration/mongodb#where-the-data-is)（4.4 以降が必要）、`librechat.yaml`、および暗号化の認証情報をバックアップしてください。
+   - カスタムの Docker Compose ファイルでは、アクティブな実行が完了できるように、API サービスの `stop_grace_period` を 60 秒より長く設定してください(付属のファイルでは `75s` を使用しています)。
+   - もし独自の Compose ファイルや `docker run` コマンドで `clickhouse/librechat-admin-panel` を指定している場合は、`librechat-ai/librechat-admin-panel` に変更してください。古いアドレスは更新が提供されなくなっていますが、エラーは表示されません。
+   - v0.8.9のサーバーをすべて停止してから、新しいバージョンにトラフィックを流してください。両方のバージョンを同時に実行しないでください。ゴミ箱を利用される前に、v0.8.9のサーバーをすべて停止してください。古いサーバーでは、ゴミ箱に入ったファイルが引き続き表示され、利用できてしまいます。v0.9.0では、デフォルトで30日後（`fileTrashRetentionDays`）にファイルが完全に削除されます。これは、古いサーバーでそのファイルが再度利用されていた場合でも同様です。
+   - Helm チャートは、デフォルトでポッドを 1 つずつ置き換えるため、`helm upgrade` を実行する前に LibreChat のデプロイメントを `0` にスケールしてください。
+   - v0.9.0 で新しく追加された設定は、バージョンを切り替えるときにのみ `librechat.yaml` に追加してください。v0.8.9 では、それらの多くの設定があると起動できません。詳しくは[変更されたデフォルト値](/changelog/config_v1.3.20#changed-defaults)を参照してください。
+   - `endpoints.openAI.addParams.useResponsesApi` は引用符なしの `true` または `false` のみを受け付けます。それ以外の値を指定すると、起動が停止します。
+   - `MONGO_URI`から`useNewUrlParser`と`useUnifiedTopology`を削除してください。これらのオプションはもはや効果がなく、LibreChatは警告を出したうえで無視します。
+2. **LibreChat はリバースプロキシまたは Ingress の背後で動作する場合:** `TRUST_PROXY` にプロキシの数を設定してください。デフォルト値は `1` から `0` に変更されました。設定しない場合、レート制限と BAN がすべてのユーザーを同一として扱ってしまい、HTTPS 経由の OpenID サインインが失敗することがあります。詳細は [trust proxy](/docs/configuration/dotenv#trust-proxy) を参照してください。
+   - `docker-compose.yml` 自体が `0` を設定しているため、`.env` の値はそこでは効果がありません。[Compose オーバーライドファイル](/docs/configuration/docker_override)で設定してください。
+   - `deploy-compose.yml` は、独自の Nginx に `1` を設定し、ポート 3080 を公開しなくなりました。デフォルトでは 80 番ポート、TLS をそこで設定している場合は 443 番ポートの Nginx を経由して LibreChat を開いてください。前段に TLS プロキシを配置している場合は、Nginx も更新してください。詳細は [削除された設定と新しい要件](/changelog/config_v1.3.20#removed-settings-and-new-requirements) を参照してください。
+   - Helm チャートでは `TRUST_PROXY` は設定されていません。`librechat.configEnv` の下に追加してください。
+   - プロキシを使用しない場合は、`TRUST_PROXY=0` を設定してください。v0.8.9 からコピーした `.env` ファイルでは、まだ `1` が設定されています。
+3. **MCP サーバーまたは Actions がプライベートアドレス**(Docker のサービス名など)を持つ場合は、各プライベートな `host:port` を `librechat.yaml` の `mcpSettings.allowedAddresses` または `actions.allowedAddresses` に追加してください。Action のプライベートな OAuth 認可エンドポイントおよびトークンエンドポイントも含みます。`allowedDomains` を設定している場合は、各ホストがそこに定義されたルールにも一致する必要があります。
+   - MCP サーバーの URL ホストがユーザーごと、またはリクエストごとに指定され、かつ共有キーやヘッダーを送信する場合は、そのドメインを `mcpSettings.allowedDomains` に追加してください。詳しくは [送信リクエストとサインイン](/changelog/config_v1.3.20#outbound-requests-and-sign-in) を参照してください。
+4. **People sign in through a provider:** [サインインのルール](/changelog/config_v1.3.20#outbound-requests-and-sign-in) を確認してください。
+   - OpenID のロールは、トークンの `aud` が `OPENID_ROLE_TOKEN_AUDIENCE` に含まれている場合にのみ、アクセストークンから読み取られます。未設定の場合は `OPENID_AUDIENCE` が適用され、それも未設定の場合は `OPENID_CLIENT_ID` が適用されます。
+   - OpenID およびソーシャルログインは、プロバイダーがメールアドレスを検証済みと報告した場合にのみ、メールアドレスで既存のアカウントと照合されます。プロバイダーのユーザー ID をすでに保持しているアカウントには影響しません。
+   - SAML によるサインインは必ず LibreChat から開始してください。ダッシュボードのタイルは `${DOMAIN_SERVER}/oauth/saml` を指すように設定し、サイトをまたぐコールバックには HTTPS を使用してください。また、Redis キャッシュと `SAML_SESSION_SECRET` は API のレプリカ間で共有してください。
+   - パスワードによるサインインには、保存されたパスワードとローカルアカウント(プロバイダーが未設定の古いレコードを含む)が必要です。別のプロバイダーに紐付けられたアカウントは、そのプロバイダーを使用します。
+   - **LDAPと管理パネル:** `LDAP_URL`と`LDAP_USER_SEARCH_BASE`の両方が設定されている場合、管理パネルのパスワードサインインはローカルアカウントではなくLDAPに対して認証が行われます。そのため、ローカルの管理者アカウントはそこではログインを拒否されます。アップグレードする前に、LDAPユーザーまたは設定済みのSSOユーザーに管理者権限があることを確認してください。[管理パネル](/docs/configuration/admin_panel#single-sign-on)および[LDAP/AD](/docs/configuration/authentication/ldap)を参照してください。
+5. **共有エージェントが LibreChat で作成された MCP サーバーを使用している場合:** すべてのサーバーが新しいバージョンで稼働したら、データベースをバックアップし、`npm run migrate:agent-mcp-grants:dry-run` を実行してから、`npm run migrate:agent-mcp-grants` を実行してください。
+   - **Docker:** API コンテナ内の `/app` から両方を実行します。例: `docker compose exec -w /app api npm run migrate:agent-mcp-grants:dry-run`。
+   - **Kubernetes:** コンテナは `/app` にログを作成できないため、書き込み可能なログフォルダーを設定します: `kubectl exec deploy/<your LibreChat deployment> -- sh -c 'cd /app && LIBRECHAT_LOG_DIR=/tmp/logs npm run migrate:agent-mcp-grants:dry-run'`。
+   - **Redis使用時:** コマンドはレポートを出力した後も実行したままになる場合があります。Ctrl+C で停止してください。
+   - **必要な理由:** エージェントは、その所有者がサーバーを利用できる間に限ってサーバーを共有するようになりました。v0.8.9 のエージェントにはこの記録がありません。移行が完了するまで、エージェント経由でのみそのサーバーに到達するユーザーは、サーバーのツールを利用できません。[エージェント経由で到達する MCP サーバー](/changelog/config_v1.3.20#mcp-servers-reached-through-a-shared-agent)を参照してください。
+6. **OpenAI または Azure Assistants エンドポイントを使用している場合:** これらのエンドポイントは削除されるため、アップグレードの前にアシスタントを [エージェント](/docs/features/agents) として作り直してください。カスタムエンドポイントでは、大文字・小文字を問わず、`Assistants` や `azureAssistants` という名前を使用できません。古いチャットは引き続き閲覧できますが、継続することはできません。詳細は [削除された設定と新しい要件](/changelog/config_v1.3.20#removed-settings-and-new-requirements) を参照してください。
+7. **`modelSpecs.enforce` が有効で、`modelSpecs.list` が空でない場合:** API キー、A2A、または Slack から直接呼び出される各エージェントについて、その `preset.agent_id` を指定した Agents スペックを含めてください(メニューに表示しない場合は `showInMenu: false` を使用します)。[Agent API と連携](/changelog/config_v1.3.20#agent-api-and-integrations)では、別のエージェントから呼び出されるエージェントについてはこのチェックをスキップします。
+8. **管理パネルで保存された設定**には、プライベートアドレスや `${MY_KEY}` のような変数、コード実行環境などが含まれます。対応するエントリを `librechat.yaml` に追加してください(変数については、`librechat.yaml`、組み込みのプロバイダーマッピング、またはプラットフォーム管理者が保存した設定ですでにカバーされている場合を除き、`envDestinations` のペアも追加します)。一致するものがないエントリは除外されます。詳細は[管理パネルで保存された設定](/changelog/config_v1.3.20#settings-saved-in-the-admin-panel)を参照してください。
+9. **Slack アプリを使用している場合:** 独自の Slack ボットトークンを持つチャネルでは、`users:read` が有効になっていることを確認してください。追加した場合は、Slack でアプリを再インストールしてください(これがないとチャネルが応答しなくなります。ワークスペース共有のアプリには影響しません)。
+
+   v0.8.9 以降の Slack アプリでは、新しい[ボットスコープ](/docs/features/agent_channels/slack#slack-app-permissions)を追加し、アプリを再インストールして、チャネルゲートウェイの前にサーバーを更新してください。
+
+   v0.8.9 で Slack を使用しており、同じアプリに 2 つ目のワークスペースを追加する予定がある場合は、`npm run migrate:slack-workspaces:dry-run` を実行してください。出力で `legacyIndex` が true の場合は、古いサーバーが残っていない状態になったら `npm run migrate:slack-workspaces -- --writers-upgraded` を一度実行してください。
+
+オプションの作業です。Agent Marketplace の **Popular** ソートを利用する場合、起動ログに `AgentFavoriteCountMigration` という記述があれば、`npm run migrate:agent-favorite-counts:dry-run` を実行したうえで、`npm run migrate:agent-favorite-counts` を実行してください。それまでの間、LibreChat はページごとにお気に入り数を集計します。この警告によって起動が停止することはありません。
+
+[Docker](/docs/local/docker#updating-librechat) または [Helm](/docs/local/helm_chart) で更新してください。LibreChat サーバーを複数実行する場合は、[Redis](/docs/configuration/redis) を共有してください。
+
+v0.8.9に戻る前に:
+
+1. 一度限りのスケジュールと終了日のある繰り返しスケジュールのうち、未完了のものはオフにするか削除してください。v0.8.9 では、一度限りのスケジュールは毎年のスケジュールとして扱われ、終了日は無視されます。
+2. ゴミ箱にあるファイルのうち、残しておきたいものは復元してください。v0.8.9 では、ゴミ箱に残ったファイルは再び表示され、利用できるようになります。これは、すでにアクセス権を持っていた人が、共有されたエージェントやリンクを通じて利用する場合も含みます。
+3. すべての新しいサーバーを停止し、手順 1 でとったバックアップを復元してください。Redis を使用している場合は、`ROLES` キャッシュもクリアしてください。
+
+データベースを残したまま後でアップグレードする場合は、組み込みの `USER` ロールと `ADMIN` ロールの権限を確認してください。Projects など、v0.9.0 で新たに追加された権限はデフォルト値に戻ります。
+
+アップグレード後、サーバーログで `is not available`、`Summarization is disabled for agents on`、`Not connecting` を検索してください。各行には、確認すべき設定名が記載されています。
+
+起動、サインイン、設定、または移行に関するその他のエラーについては、[トラブルシューティング](/docs/configuration/troubleshooting)を参照してください。
+
+### 知っておくと良いこと [#good-to-know]
+
+[Config v1.3.21](/changelog/config_v1.3.21) では、v0.9.0-rc1 以降に追加された設定を一覧で確認できます。また、[Config v1.3.20](/changelog/config_v1.3.20) では、v0.8.9 以降に追加された新しい設定や変更されたデフォルト値を確認できます。これらの変更は、ユーザーが最も気づきやすいものです。
+
+**アプリ内で**
+
+- 他のサイトの画像は、チャット内でクリックするまで読み込まれません。
+- 管理者は、`interface.insights: false` を設定し、`ENABLE_INSIGHTS` をオフのままにしない限り、デフォルトで [Insights](/docs/features/insights) を表示します。
+- 保存された設定を持たないユーザーの場合、`interface.defaultPinnedTools` に `mcp` または設定済みのサーバー名が含まれていない限り、**MCP Servers** はピン留めされていない状態で開始されます。
+- `submit=true` で終わるリンクは、プロンプトを送信せずに入力欄へ入力します。送信させるには `interface.autoSubmitFromUrl: true` を設定してください。
+- 削除されたファイルは、30日間 [ごみ箱](/docs/features/my_files#delete-files-and-use-trash) に保持されます。この期間は `fileTrashRetentionDays` で変更できます。
+- エージェントの作成者が**Selected**で選択したスキルは、そのエージェントを使用し、そのスキルへのアクセス権を持つすべてのユーザーに対して、ユーザーが明示的にオフにしない限り、デフォルトで有効になります。[変更されたデフォルト設定](/changelog/config_v1.3.20#changed-defaults)を参照してください。
+- カスタムロールでエージェントにスキルを読み込むには、**Allow using Skills**を有効にする必要があります。詳しくは[カスタムロール](/docs/configuration/access_control#turn-on-skills-for-a-custom-role)をご覧ください。
+- アップグレード後も、回答または承認を待っているチャットは継続されます。
+
+**Agents API と Slack**
+
+- 1 人のユーザーまたは API キーは 1 分間に 40 件の実行を開始でき、1 人のユーザーは同時に 10 件まで実行できます。これを超える場合、または残高を使い切った場合、API は `429` を返します。詳細は [Agent API and integrations](/changelog/config_v1.3.20#agent-api-and-integrations) を参照してください。
+- `temperature`、`top_p`、ペナルティ、出力上限、`instructions`、`reasoning.effort` のリクエスト値が有効になります。範囲外の値の場合は `400` を返します。詳しくは [1回のリクエストで設定を変更する](/docs/features/agents_api#change-settings-for-one-request) を参照してください。
+- APIやイベントによって起動されたエージェントは、所有者がそれを有効にするまでメモリを取得しません。ただし、メモリツールを持っている場合は除きます。詳しくは [memories](/changelog/config_v1.3.20#memories) を参照してください。
+- Slack は、ネイティブな AI アプリとして動作します。ネイティブセッションが有効な場合（デフォルト）、組織の Slack アプリと手動で作成した Slack アプリの両方が `assistant:write` スコープを要求します。詳しくは [変更されたデフォルト設定](/changelog/config_v1.3.20#changed-defaults) を参照してください。
+
+**ファイル、モデル、プロキシ**
+
+- `fileConfig.endpoints.default` に基づく制限は、独自のエントリを持たない Agents、Anthropic、およびカスタムエンドポイントにも適用されるようになりました。詳しくは [変更されたデフォルト値](/changelog/config_v1.3.20#changed-defaults) を参照してください。
+- スキルの `references/` フォルダ内のファイルは、そのスキルにスクリプトがある場合に限り、コードサンドボックスに渡されます。詳細は [変更されたデフォルト設定](/changelog/config_v1.3.20#changed-defaults) を参照してください。
+- Code Interpreter のファイルアップロードには、サーバー上で `LIBRECHAT_CODE_BASEURL` または `LIBRECHAT_CODE_API_KEY` が必要です。詳細は [削除された設定と新しい要件](/changelog/config_v1.3.20#removed-settings-and-new-requirements) を参照してください。
+- 承認ツールフックが読み込めない、または実行できない場合は、承認を求めます。承認を求める相手がいない無人実行は拒否されます。詳細は[変更されたデフォルト](/changelog/config_v1.3.20#changed-defaults)を参照してください。
+- MCP サーバー自身の `proxy` は、そのサインインホストにも到達できる必要があります。SOCKS のログインでは、リテラルの `%` を `%25` と記述してください。詳細は [アウトバウンドリクエストとサインイン](/changelog/config_v1.3.20#outbound-requests-and-sign-in) を参照してください。
+- `summarization` で `provider` または `parameters.baseURL` を設定すると、要約はそのエンドポイントのサーバー側認証情報を使用します。`parameters.baseURL` を使用するには、対応する API キーをペアで指定するか、サーバー側で設定しておく必要があります。設定されていない場合、要約処理はスキップされ、警告がログに記録されますが、チャットは継続されます。詳細は [アウトバウンドリクエストとサインイン](/changelog/config_v1.3.20#outbound-requests-and-sign-in) を参照してください。
+- 出力の上限は、Chat Completions における GPT-5 に適用され、その推論トークンも含まれます。GPT-6 向けのゲートウェイは、ロール `developer` を受け付ける必要があります。詳しくは [models](/changelog/config_v1.3.20#generated-images-and-models) を参照してください。
+
+**サーバーとデプロイ**
+
+- Helm チャートは `/readyz` で準備状態を確認し、Pod に 75 秒の終了猶予時間を与えます。また、独自の Meilisearch が有効で `SEARCH` が未設定の場合、`SEARCH` を `true` に設定します。
+- ソースからインストールする場合は、Node.js 24.24.0が必要です。
+- LibreChat は `JWT_SECRET` または `JWT_REFRESH_SECRET` が `secret` の場合は起動しません。それぞれに一意の値を設定してください。
+- Amazon DocumentDB で `readPreference=secondaryPreferred` を使用する場合は、まずインデックスを確認し、不足しているコレクションを作成してください。詳細は[リポジトリのアップグレードガイド](https://github.com/LibreChat-AI/LibreChat/blob/main/UPGRADING.md#amazon-documentdb-and-secondary-reads)を参照してください。
+
+### いくつかの構成の詳細 [#details-for-some-setups]
+
+各部分は、そこで挙げられているものを使用する場合にのみ関係します。
+
+**Slack連携のための任意のメール認証照合**
+
+デプロイ管理者は、Slackアカウントをリンクする際に、SlackアカウントとLibreChatアカウントの検証済みメールアドレスが一致することを要求するために、`endpoints.agents.channels.requireSlackLinkEmailMatch: true` を設定できます。デフォルトは `false` で、既存のSlackスコープとリンク動作が維持されます。この設定を有効にすると `users:read.email` が追加されるため、共有ワークスペースは管理者による再接続が必要になり、専用アプリはマニフェストを更新して再インストールする必要があります。詳細は [Agent Channels security](/docs/features/agent_channels/security#account-links) を参照してください。
+
+**スカラー演算に限定された電卓**
+
+The built-in Calculator tool evaluates only bounded real-number scalar arithmetic expressions (up to 4,096 characters) and rejects symbolic math, variables, matrices, and units. See [Calculator](/docs/configuration/tools/calculator) for the supported operations and functions.
+
+**MCP**サインインプロバイダーのチェック
+
+LibreChat は、MCP サーバーから検出された OAuth メタデータおよびコールバックの `iss` パラメータ(RFC 9207)が、認可エンドポイントおよびトークンエンドポイントと一致しているかを検証します。
+
+- **UIで利用者自身が追加したサーバー:** 検出されたメタデータまたはコールバックの `iss` が、その発行元自身が公開しているメタデータで別の `token_endpoint` を示している場合、サインインは拒否されます。UIで作成されたサーバーでは、このチェックを無効にすることはできません。
+- **オペレーターが設定したサーバーで `protocol: auto` を使用する場合:** プロバイダーを確認できない場合はサインインが拒否されます。`authorization_response_iss_parameter_supported: true` を公表しているプロバイダーが、コールバックで `iss` を省略した場合も含まれます。
+- **信頼できるプロバイダーを許可する場合:** `librechat.yaml` または管理パネルでサーバーを設定し、`oauth.skip_issuer_check: true` を指定します。デフォルトの `protocol: legacy` を使用している運用者設定のサーバーでは、警告をログに出力したうえで処理を続行します。詳細は [MCP OAuth settings](/docs/configuration/librechat_yaml/object_structure/mcp_servers#oauth) を参照してください。
+
+**SharePoint ファイルピッカー**
+
+ピッカーは、アプリ登録に読み取り専用ではない委任されたアクセス許可(Microsoft Graph のものを含む)が付与されている場合、拒否されます。[スコープの要件](/docs/configuration/sharepoint#scope-requirements)を参照してください。
+
+**管理パネルのシングルサインオン**
+
+[Admin Panel のシングルサインオン](/docs/configuration/admin_panel#single-sign-on) は、同じブラウザで 5 分以内に完了させる必要があります。LibreChat と Admin Panel には HTTPS を使用してください。
+
+`JWT_SECRET` と Redis キャッシュを API レプリカ間で共有し、リバースプロキシの背後では `TRUST_PROXY` を設定してください。localhost 以外のプロダクション環境で平文 HTTP を使用する場合は、LibreChat で `SESSION_COOKIE_SECURE=false` を設定してください(Apple サインインは常に HTTPS が必要です)。SAML を使用する場合は、`SAML_SESSION_SECRET` もレプリカ間で共有し、クロスサイトのコールバックには HTTPS を使用してください。
+
+**ディレクトリプロファイルによるサインイン時の情報取得（LDAP、SAML、OpenID Connect）**
+
+[LDAP/AD](/docs/configuration/authentication/ldap) は、無効なメールアドレスを持つ新規アカウントを拒否し、欠落しているメールアドレスを生成します。すでにアカウントを持っているユーザーは、どちらの場合も保存済みのメールアドレスを維持します。`LDAP_ID` には一意の属性を選択してください。最初に値が入っている属性（`LDAP_ID`、次に `uid`、`sAMAccountName`、`mail` の順）の最初の値が空白でない文字列でない限り、サインインは失敗します（`AUTH_FAILED`）。
+
+[OpenID Connect](/docs/configuration/authentication/OAuth2-OIDC#required-profile-claims) では、`sub` に空でない文字列が必要です。`oid` を指定する場合は文字列である必要があり、アカウントを作成する場合や確認済みのメールアドレスを更新する場合には、有効なメールアドレスが必要です。
+
+[SAML](/docs/configuration/authentication/SAML#stable-identity-binding) では、新規アカウントの作成に有効なメールアドレスが1つ必要です。NameID が一致する既存アカウントは、クレームが使用できない場合でも保存済みのメールアドレスを維持します。`registration.allowedDomains` を設定している場合、クレームが存在している必要があり、クレームと保存済みのメールアドレスの両方がリストに含まれている必要があります。
+
+**LDAP証明書の検証(`LDAP_CA_CERT_PATH`の使用)**
+
+LibreChat は、`LDAP_CA_CERT_PATH` が設定されており、`LDAP_TLS_REJECT_UNAUTHORIZED` が未設定または `false` 以外の値である場合、デフォルトで LDAP サーバーの証明書を検証します。
+
+もしディレクトリ証明書がその CA によって発行されていない場合、またはホスト名と一致しない場合、更新後に LDAP サインインが機能しなくなります。更新前に、現在のバージョンで `LDAP_TLS_REJECT_UNAUTHORIZED=true` を設定し、サインインを 1 回テストしてください。詳細は [LDAP 認証](/docs/configuration/authentication/ldap) を参照してください。
+
+**エージェントは独自のプロセス(エージェントホスト)内で実行されます**
+
+You can run agent turns, Agents API runs, and `stdio` MCP servers in a second process of the same release. This is off by default. Configure `endpoints.agents.host` with `docker-compose.agent-host.yml` or `agentHost.enabled: true` in Helm.
+
+両方のプロセスを同時に更新し、アップグレード前に外部MongoDBの`agent-host`ロールの権限を更新してください。エージェントホストが処理を引き取るまで、キューに入ったスケジュール、イベント、チャットメッセージ、バックグラウンドの応答は、`endpoints.agents.host.startWithinMinutes`(デフォルトでは`60`分、`0`に設定すると数秒後に処理を断念します)の間待機します。詳細は[Agent Host](/docs/configuration/agent_host)を参照してください。
+
+**v0.9.0-rc1 で保存されたイベントトリガー**
+
+これは v0.9.0-rc1 でイベントトリガーを使用した場合にのみ該当します。イベントトリガーでは、エージェント全体ではなく、名前を指定して個別のツールやスキルを許可できるようになりました。また、トリガーを保存するとそのアクセス権が更新されます。詳細は [Event trigger tool access](/docs/configuration/scheduled_chats#event-trigger-tool-access) を参照してください。
+
+- **サインイン時の更新:** `endpoints.agents.events.renewGrantsOnSignIn: false` で無効化されていない限り、再度サインインすると、取り消されておらず変更もされていない有効なトリガーが更新されます。アクセス権は少なくとも168時間(または許可される最大時間が短い場合はその時間)付与されなければなりません。開いているタブでセッションが更新されることは、サインインとはみなされません。
+- **更新前のアクセス:** 更新前に作成された権限(エージェント全体、サーバー全体、またはすべてのスキル)は、サインイン時に更新されなくても有効期限まで引き続き機能します。所有者が次回保存すると、その時点で存在する個別のツールおよびスキルに変換されます。
+
+  v0.9.0-rc1 で保存されたトリガーで、ツール名またはサーバー名に `_mcp_` を含む単一の MCP ツールが許可されていた場合、そのツールは使用されず、所有者が再度選択して保存するまで、チェックされていない状態で開始されます。
+- **ローリングアップデート:** 新旧のサーバーが同時に稼働している間、古いサーバーはアクセス権を更新する保存要求を拒否します(データは失われません)。また、新しいブラウザーからは、ツールなしでトリガーを作成してしまうことがあります。さらに、単一項目のサーバーやスキルのエントリー、およびエージェントごとに256項目を超える権限付与は理解できません。ユーザーがトリガーを作成または保存する前に、すべてのサーバーの更新を完了してください。
+
+**サーバープロバイダー変数に依存するカスタムエンドポイント**
+
+`librechat.yaml`のカスタムエンドポイントは、サーバー環境変数から`OPENAI_ORG_ID`、`OPENAI_ORGANIZATION`、`OPENAI_PROJECT_ID`、`OPENAI_CUSTOM_HEADERS`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`を継承しなくなりました。
+
+唯一の例外は、サーバー側で設定されたアドレスが `openai.com` またはそのサブドメインにある OpenAI 互換のカスタムエンドポイントにおける `OPENAI_ORGANIZATION` です。必要なヘッダーは、各エンドポイントの [`headers`](/docs/configuration/librechat_yaml/object_structure/custom_endpoint#headers) で設定してください。組み込みの OpenAI、Anthropic、Azure エンドポイントは変更ありません。
+
+**人々は自分のコンピューターを接続できます**
+
+ユーザーは、`librechat.yaml` に `browserSetup` を設定しなくても、ブラウザ上でコンピューターを承認できます。これは、個人用コンピューターがすでに許可されており、Code Interpreter に `CODEAPI_BRIDGE_RECOVERY_SERVER_ID` が設定されている場合にのみ適用されます。
+
+- **ブラウザのアドレスを確認する:** `endpoints.agents.statefulCodeSessions.principalWorkers.browserSetup.instance`(未設定の場合は `DOMAIN_CLIENT`)が、ユーザーが開く `https://` のアドレスと一致していることを確認してください。
+- **ローリングアップデート中:** 進行中のセットアップが停止する場合があります。その後、再度実行してください。
+- **ペアリングコードのみを維持する:** `endpoints.agents.statefulCodeSessions.principalWorkers.browserSetup.enabled: false` を設定します。この設定は、すべてのサーバーを更新した後にのみ追加してください。古いバージョンでは、`instance` がない場合にこのブロックが拒否されます。詳しくは、[ユーザーが自分のコンピューターを接続できるようにする](/docs/configuration/tools/code_interpreter#let-people-connect-their-computers)を参照してください。
+
+**エージェント向けのシークレット**
+
+エージェントエディターは、プロンプトに値を含めることなく、コマンド、MCPサーバー、組み込みツールのために、デフォルトで[シークレット](/docs/features/agent_secrets)を保存できます。`endpoints.agents.capabilities`を自分で列挙している場合は、すべてのサーバーが更新された後で、`secrets`をリストに追加してください。古いバージョンでは、これを受け付けないためです。
+
+シークレットを無効にするには、`secrets` を除いてcapabilitiesを列挙します。保存済みのシークレットは残り、編集者はその名前を確認して削除できます。その後、コマンドはシークレットなしで実行されます。編集者がシークレットを選択したツールは、そのシークレットが削除されるまで実行されません。別のキーに切り替えることは決してないためです。
+
+コマンドは、十分に新しいワーカーを備えたコンピューターでのみシークレットを使用します。LibreChatを更新し、次にCode Interpreterをv1.29.12以降に更新し、各コンピューターで`@librechat/code`を0.2.0以降に更新してから、お使いのアクセスレベルで`lc-code access`を実行してワーカーを再起動してください。それまでは、コマンドはシークレットなしで従来どおり実行されます。
+
+MCPサーバーと組み込みツールは、LibreChatのみが必要です。LibreChatのすべてのサーバーが新しいバージョンで動作したら、エージェントホストを使用している場合はそのホストでも、いずれかのシークレットを最初に選択してください。
+
+**Organization Slack アプリとチャンネルゲートウェイ**
+
+LibreChat APIサーバーをチャネルゲートウェイより先に更新し、両方を一緒に更新してください。更新前に接続されたアプリは、変更の必要はありません。
+
+両方が更新されている場合、**Add Slack app** を開いてから1時間以内に組織アプリを作成すると、Slack の Events URL 検証で赤いエラーが表示されずに通過するはずです。片方のみが更新されている場合、またはロールバック後は、次のとおりです:
+
+| 状態 | 動作 |
+| --- | --- |
+| **古いゲートウェイ、新しいLibreChat** | すでに接続されているアプリは従来どおり動作します。最初の **Create in Slack** リンクにはコールバックアドレスが含まれません。事前のアドレス確認が導入される前のゲートウェイでは、認証情報を保存して **Retry** を選択するまで、Slackに赤いEvents URLエラーが引き続き表示されます。 |
+| **新しいゲートウェイ、古いLibreChat** | コールバックURLにアプリIDが含まれて接続済みのアプリは従来どおり動作します。アプリIDのないコールバックアドレスを使用する新しいアプリは、LibreChatが更新されるまでアドレス確認に失敗し、名前のないリクエスト(`503`)も発生します。まだ何も受信しません。 |
+| **ゲートウェイを古いバージョンにロールバック** | 新しいリンクから作成されたアプリは、ゲートウェイが再度更新されるか、完全なマニフェストを貼り付けるまで何も受信しません。ロールバック後最大2分間は、新しい **Create in Slack** リンクにもアプリIDのないコールバックアドレスが含まれます。 |
+
+**Web チャット以外での機密情報のマスキング**
+
+これは `filters.messages.pii.action` が `redact` の場合にのみ適用されます。`redact` は、スケジュール、イベントサブスクリプション、Slack、Discord、Agents API、A2A 内の一致箇所も置換します。これらの実行が開始されると、モデル、そのツール、および回答には、値の代わりにマーカーが適用されます。
+
+- **まず、すべてのサーバーを更新してください。** ローリング更新中は、古いサーバーがマッチを拒否したり、本来オーナーに表示されるべき内容の代わりにマーカーを表示したりする場合があります。
+- **以前に保存されたテキストはそのまま残ります。** `redact` を有効にしたり設定を更新したりしても、既存のデータは書き換えられません。スケジュールやサブスクリプションのキューに入っている実行や完了済みの実行は、最長 90 日間テキストを保持します。Slack のメッセージは、その会話が削除されるまでテキストを保持します。
+- **API の呼び出し元は `503` を受け取ることがあります。** データベースに一時的に接続できない場合、一致するリクエストには `503` と、コード `service_unavailable`（A2A の場合は `UNAVAILABLE`）が返されます。何も保存されず、モデルにも送信されていないため、呼び出し元は同じリクエストを再送できます。
+
+[Redaction](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction) で、各箇所で何が置き換えられるかを確認してください。
+
+**バックアップ（秘匿化あり）**
+
+これは `filters.messages.pii.action` が `redact` である場合、または過去にそうであった場合に適用されます。各ユーザーの暗号化された元データは、`usertextkeys` コレクション内のそのユーザー自身の鍵でのみ開くことができます。
+
+- **`usertextkeys` は `messages` と一緒にバックアップしてください。** データベース全体をバックアップするか、`messages` の後に `usertextkeys` を取得して、すべてのメッセージに対応するキーが揃うようにしてください。あわせて `CREDS_KEY` も保管してください。このキーがないと、キーを復号できません。
+- **どのサーバーも起動する前に鍵を復元してください。** すべてのサーバーを停止し、両方のコレクションを復元してから、再度起動します。そうしないと、LibreChat はユーザーの次のメッセージに対して一致する新しい鍵を作成してしまい、その後の `mongorestore` ではそのユーザーの古い鍵がスキップされ、以前のオリジナルが「Original unavailable」と表示されるようになります。
+- **アカウントを再度削除する。** 古いバックアップを復元した後、そのバックアップの作成以降に削除されたすべてのアカウントを、再度削除してください。
+
+**ストレージ、データベース、MCPの詳細**
+
+- **Docker アップデートスクリプト(`npm run update` / `npm run update:docker`):** アップデートスクリプトを使用する Docker インストールでは、Docker Compose v2.15.0 以降が必要です。古いバージョンの場合、スクリプトはコンテナーやイメージを変更する前に停止します。実行する前に Docker Compose をアップグレードしてください。詳細は [LibreChat のアップデート](/docs/local/docker#updating-librechat) を参照してください。
+- **`{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` を使用する MCP サーバー:** オペレーターが設定した（例えば `librechat.yaml` 内の）サーバーを、OpenID アカウントを持たないユーザーと共有している場合、`{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` を含むヘッダーはそれらのユーザーに対して省略されます。また、`url`、`args`、`env`、または `oauth` でこの値が要求されている場合は、何も送信されず、そのサーバーは当該ユーザーに対して動作しません（v0.8.9 ではプレースホルダーのテキストがそのまま送信されていました）。Graph トークンを取得できなかった OpenID ユーザーには、再度サインインするか、再試行するよう求められます。非 OpenID アカウントでも使用されるサーバーの場合は、`{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` をヘッダーにのみ配置してください。詳細は [MCP server headers](/docs/configuration/librechat_yaml/object_structure/mcp_servers#headers) を参照してください。
+- **`LIBRECHAT_` で始まる保存済み MCP 変数名:** `customUserVars` を持つ MCP サーバーで、名前が `LIBRECHAT_` で始まる変数は、保存された値が実行時に無視され、新しい値の保存も拒否されます（`400`）。これらの変数は、名前が `LIBRECHAT_` で始まらないように変更してください。詳細は [`customUserVars`](/docs/configuration/librechat_yaml/object_structure/mcp_servers#customuservars) を参照してください。
+- **Azure Blob Storage で SAS 接続文字列を使用する場合:** `AZURE_STORAGE_CONNECTION_STRING` に `SharedAccessSignature=` が含まれている場合、MongoDB 内の古いファイルおよびアバターのレコードには、SAS クエリ文字列が残っていることがあります。データベースをバックアップし、`npm run migrate:azure-blob-urls:dry-run` を実行してから `npm run migrate:azure-blob-urls` を実行し、SAS トークンをローテーションしてください。プライベートコンテナ(`AZURE_STORAGE_PUBLIC_ACCESS=false`)では、マイグレーションによって古いレコードがクリーンアップされるまで、他のユーザーが一部の古いユーザーアバターやエージェントアバターを表示できない場合があります。詳細は[SAS 接続文字列からの URL の移行](/docs/configuration/cdn/azure#migrating-urls-from-a-sas-connection-string)を参照してください。
+- **Firebase Storageルール:** `fileStrategy: "firebase"` を使用している場合、画像以外のアップロードは `/images/{userId}/{fileName}` の代わりに `/uploads/{userId}/{fileName}` に保存されるようになりました。Firebase Storageルールで `/images/{userId}/{fileName}` のみを許可している場合、画像以外のアップロードは拒否されます。その場合は、`/uploads/{userId}/{fileName}` のルールを追加してください。既存のファイルは現在の場所に残ります。詳細は [Storageルールの更新](/docs/configuration/cdn/firebase#update-storage-rules) を参照してください。
+- **`RAG_API_URL` が未設定のサーバーでのプロジェクトファイル:** `RAG_API_URL` が未設定のサーバーでは、チャットプロジェクトにファイルを添付すると `409`(`Project file search is disabled`)が返されます。ユーザーがプロジェクトにファイルを添付する場合は、RAG API を設定してください。詳細は [Projects](/docs/features/projects#what-it-needs) を参照してください。
+- **制限付きの MongoDB または DocumentDB ユーザー:** データベースユーザーが名前付きコレクションに制限されている場合、データベースのクロックを使用するロックが失敗することがあります。新しい `resourceLockClocks` コレクションへの読み取りおよび書き込みアクセス権を付与してください。詳しくは [コレクションに制限されたデータベースユーザー](/docs/configuration/mongodb/mongodb_auth#collection-restricted-database-users) を参照してください。
+- **MCP OAuth の別オリジンでの失効:** 構成済みの OAuth クライアントを持つ MCP サーバーで、検出された失効エンドポイント（revocation endpoint）のオリジンがトークンエンドポイントのオリジンと異なる場合、切断時にトークンはローカルでのみ削除され、プロバイダー側では失効されません。そのサーバーでは `oauth.revocation_endpoint` を明示的に設定してください。詳細は [MCP OAuth settings](/docs/configuration/librechat_yaml/object_structure/mcp_servers#oauth) を参照してください。
+- **セルフマネージドMongoDBのインデックス(`MONGO_AUTO_INDEX=false`)**: 新しいv0.9.0のスキーマインデックスがない場合、新しい一意性の保証が欠落し、一部のリストの表示が遅くなります。アップグレードの前または直後に、`roles`(一意、スパースな`names`)、`files`、`agents`に新しいインデックスを作成してください。LibreChatは、不足している場合に`sharedlinks`のclaimインデックスを自動的に作成します。`agents`については、`npm run migrate:agent-favorite-counts`([アップグレード前の確認](#before-you-upgrade)にある**Popular**ソートの注記を参照)が作成するのはお気に入り数のインデックスのみであるため、その他の新しい`agents`インデックスは自分で作成してください。詳細は[MongoDBスキーマの設定](/docs/configuration/dotenv#mongodb-schema-configuration)を参照してください。
+- **Langfuse fanout メトリクスのラベル:** `langfuse_fanout_trace_exports_total` に対するダッシュボードやアラートがある場合は、クエリのラベルを `tenant_id` から `librechat_tenant_id` に更新してください。詳細は [Export Diagnostics](/docs/configuration/langfuse#export-diagnostics) を参照してください。
+
+## v0.9.0 以降のリリース [#releases-after-v090]
+
+これらの変更は v0.9.0 には含まれていません。
+
+### File cleanup is on by default [#file-cleanup-after-v090]
+
+**アップデート後に最初に実行される定期クリーンアップにより、ファイルが完全に削除される場合があります。** これには期限切れのファイルやゴミ箱の日付を過ぎたファイルが含まれ、Code Interpreter のコピーがあるファイルも対象になります。使用中のファイルは残ります。定期クリーンアップが対象ファイルを一度も拒否したことがない場合、そのファイルは最初にクリーンアップが対象に到達した時点で削除されます。
+
+更新する前に、[ファイルライブラリ](/docs/user_guides/files#manage-your-files-in-the-file-library)を確認するよう案内してください。v0.9.0 では、**ゴミ箱**に**削除日**が表示されます。削除日が過ぎたファイルはこの一覧から消えることがあるため、削除予定のすべてが表示されるわけではありません。
+
+**Code Interpreter**と**File Search**のコピーの削除を行わないようにするには、**アップデート前に**、すべてのサーバーの`librechat.yaml`で次の設定を行ってください。`fileConfig.retainedFileCleanup`のデフォルト値が`false`から`true`に変更されます。
+
+```yaml
+fileConfig:
+  retainedFileCleanup: false
+```
+
+テナント、ロール、グループ、ユーザーごとに保存されたオーバーライドも確認してください。スケジュールされたクリーンアップは、ファイル所有者の設定を使用するようになり、これは`librechat.yaml`の設定よりも優先される場合があります。
+
+設定が`false`の間は、どちらのコピーであっても、ファイルの完全削除は失敗します。そのファイルはゴミ箱に残り、所有しているアカウントを削除することはできません。それ以外の期限切れファイルについては、クリーンアップによる削除が引き続き行われます。
+
+**データベースをバックアップし、新しいバージョンを起動する前に、v0.8.9 および v0.9.0 のインスタンスをすべて含む、古いサーバーとワーカーをすべて停止**してください。バージョンを並行して実行することは絶対に避けてください。古いサーバーは、ファイルが使用中であることを見逃す可能性があります。
+
+サーバーは起動時に設定ソースを読み込めない場合、デフォルト値で処理を続行するのではなく、停止します。
+
+古いバージョンの定期クリーンアップが、期限切れのファイルやゴミ箱の保持期間を過ぎたファイルの削除を拒否していた場合、そのファイルは対象になった時点でゴミ箱の保持期間がもう一度だけ追加されます。待機期間にはファイル所有者の `fileTrashRetentionDays` が使用され、上限は30日です。サーバーログには日付が表示されます。日付が異なる場合は、最初の日付と最後の日付が表示されます。
+
+File Searchのファイルは、`fileConfig.vectorOwnershipTrackingStart`に、v0.8.9以降のサーバーのみがファイルを書き込んだUTC時刻を設定するまで保護されたままになります。未来の時刻は決して使用しないでください。また、LibreChatには完全な所有権レコードと`RAG_API_URL`も必要です。詳細は[File Searchの要件と復旧](/docs/configuration/librechat_yaml/object_structure/file_config#file-search-requirements)を参照してください。
+
+**v0.8.8 以前のバージョンに戻す前に**、中断された削除処理をすべて完了させ、`fileConfig.retainedFileCleanup` を `false` に設定してください。それらのバージョンでは、削除が途中で終わった際に残されたレコードを読み取ることができません。クリーンアップを無効にするだけでは、これらの状態は修復されません。
+
+### v0.9.0 以降のその他の変更 [#other-changes-after-v090]
+
+- **エージェントホスト:** [`endpoints.agents.host`](/docs/configuration/agent_host#configuration-keys-and-environment-variables) を使用している場合は、両方のプロセスで `BAN_VIOLATIONS` の値が一致していること、そして `url` と `webUrl` がそれぞれのサービスを直接指していることを確認してください。更新された Compose オーバーレイは、`.env.agent-host` で `BAN_VIOLATIONS` が設定されていても、`.env` の値を使用します。[先にWebプロセスを更新](/docs/configuration/agent_host#updating-rolling-updates-mixed-versions-and-rollback)し、その後にエージェントホストを更新してください。
+
+- **サインインのコールバック URL:** v0.9.0 以降のリリースでは、OAuth2、OpenID Connect、SAML(通常のサインインおよび管理パネルのサインインの両方)において、コールバックパスを結合する前に `DOMAIN_SERVER` 末尾のスラッシュが削除されます。`DOMAIN_SERVER` が `/` で終わっており、プロバイダー側でダブルスラッシュ(`//`)を含むコールバック URL を登録している場合は、代わりにシングルスラッシュの URL を登録してください。詳細は [Callback URLs](/docs/configuration/authentication/OAuth2-OIDC#callback-urls) を参照してください。
+
+- **SharePoint ファイルピッカー:** v0.9.0 以降のリリースでは、`.Read.Shared` で終わるものなど、さらに多くの[読み取り専用の権限名](/docs/configuration/sharepoint#read-only-permission-names)が受け入れられるようになりました。書き込み、管理、または送信が可能な権限は、引き続きピッカーによって拒否されます。
+
+- **拒否されたアップロード:** v0.9.0 以降のリリースでは、拒否された多くのアップロードが `500` `Error processing file` の代わりに `4xx` ステータスと理由を返すようになりました。`/api/files`、`/api/files/images`、`/api/files/images/avatar`、`/api/files/speech/stt` を呼び出し、`500` を期待している独自のスクリプトがある場合は、それらを更新してください。
+
+- **音声認識（Speech to text）モデル:** OpenAI は 2027 年 2 月 26 日に `whisper-1` および `gpt-4o` の文字起こしモデルを終了します。LibreChat では、指定したモデルを引き続き使用できます。v0.9.0 以降のリリースでは、OpenAI の場合 `speech.stt.openai.model` は省略可能であり、デフォルトは `gpt-transcribe` になります。詳細は [音声認識のキー](/docs/configuration/librechat_yaml/object_structure/speech#stt) を参照してください。
+
+- **S3の画像:** v0.9.0以降のリリースでは、S3に保存されたチャット画像やアバターは[LibreChat経由で読み込まれる](/docs/configuration/cdn/s3#how-pictures-load)ため、リバースプロキシで`/images/`を通過させる必要があります。初回起動時に、バックグラウンドで`files`に対する2つのインデックスが作成されます(`MONGO_AUTO_INDEX=false`の場合は、手動で作成してください)。
+
+- **Insights の件数:** v0.9.0 以降のリリースでは、[ツールおよびエージェントの件数](/docs/user_guides/insights#how-runs-and-calls-are-counted)に、より多くの失敗と呼び出しが含まれるようになりました。また、停止された実行は失敗としてカウントされなくなりました。過去の実行データは修正されないため、期間同士を比較する際はご注意ください。
+
+- **共有チャット内のアーティファクト:** アーティファクトのアーカイブ解除時に、そのアーティファクトを含む共有チャットも検索されるようになりました。初回起動時に、この検索用に `sharedlinks` へインデックスが追加されます(`MONGO_AUTO_INDEX=false` の場合は、次のインデックスを自分で作成してください: `{ "artifacts.artifactId": 1, tenantId: 1 }`。`artifacts.artifactId` が存在するドキュメントに限定する部分インデックスです)。
+- **非表示の組み込みツール:** [`filteredTools` と `includedTools`](/docs/configuration/librechat_yaml/object_structure/config#filteredtools) は、保存済みのエージェントにも適用されるようになりました。そのため、アップデート後はエージェントから非表示の組み込みツールが外れます。そのツールが再び表示され、エージェントに保存されたままであれば、移行作業やエージェントの編集を行わなくても元に戻ります。
+- **自動 OpenID サインイン:** `OPENID_AUTO_REDIRECT=true` を設定すると、利用規約またはプライバシーポリシーのリンクが公開されている場合でも、ログインページは[プロバイダーへ直接移動](/docs/configuration/dotenv#openid-connect)するようになりました。`modalAcceptance` を使用している場合は、代わりにサインイン後に利用者が規約に同意します。
+- **組み込みモデルリストとフォールバックモデル:** v0.9.0 以降のリリースでは、プロバイダーによって 2026 年 12 月 29 日以前に提供終了となったモデルが、OpenAI、Anthropic、Google、AWS Bedrock、Vertex AI の LibreChat 組み込みリストから削除されます。
+
+  フォールバックのデフォルトモデルが変更されます。Anthropic の場合は `claude-sonnet-5-6` になり(v0.9.0 では `claude-3-5-sonnet-latest`)、Google の場合は `gemini-3.5-flash-lite` になります(v0.9.0 では `gemini-1.5-flash-latest`)。管理者が設定した明示的なリスト(`OPENAI_MODELS`、`ANTHROPIC_MODELS`、`GOOGLE_MODELS`、`BEDROCK_AWS_MODELS`、または `librechat.yaml` の `models`)、トークン上限、料金、機能チェックは変更されません。
+
+  保存されたチャット、プリセット、エージェント、およびモデルスペックのうち、削除されたモデルを指定しているものは、UI上で依然としてそのモデルを表示します。明示的なモデル一覧を持たないサーバーキーのエンドポイントでは、そのモデルへのリクエストは `illegal_model_request` によって拒否されますが、ユーザー提供のキーの場合はこのチェックをバイパスします。
+
+- **ドキュメントサービス:** デフォルトの Compose ファイルと Helm チャート（`3.3.0` から）では、アップロードされたドキュメントを読み取る 2 つ目のコンテナが起動します。
+  - **Docker:** サーバーがイメージをプルできる必要があります。できない場合、`docker compose up` は何も起動する前に停止します。コンテナは最大 2 GB のメモリを使用することがあります。`api` が `network_mode: host` で動作しているインストールでは、先に変更が必要です。詳しくは [Document service](/docs/local/docker#document-service) を参照してください。
+  - **Kubernetes:** LibreChat の各 Pod は、メモリを 256 MiB 多くリクエストし、最大で 2.5 GiB まで使用する場合があります。詳しくは [Document service](/docs/local/helm_chart#document-service) を参照してください。
+- **`command`を持つMCPサーバー:** Composeファイルでは、これらを独自のコンテナで実行することができます。これはデフォルトでは無効になっています。LibreChatは起動時に、そのようなサーバーがLibreChatコンテナのフォルダーまたはアドレスを使用していることを示す行をログに出力する場合があります。
+
+  問題はありません。次のリリースでコンテナがデフォルトで有効になりますが、その行には、それまでに何を追加すればよいかが書かれています。今すぐ使用する場合は`.env`に`MCP_PROGRAMS=1`を設定し、サーバーを現在の場所で実行し続ける場合は`MCP_PROGRAMS=0`を設定してください。詳細は[MCP Programs](/docs/local/docker#mcp-programs)を参照してください。
+- **APIのバックグラウンドツール:** `run_in_background`機能を有効にすると、APIやSlack、Agent2Agent(A2A)経由で呼び出されたエージェントはバックグラウンドツールを利用でき、応答に最大10分ほど余分にかかる場合があります。ストリーミングを使用しないクライアントのHTTPタイムアウトを延長するか、`endpoints.agents.backgroundTasks.runEndWaitMs`を短くしてください。詳しくは[APIのバックグラウンドツール](/docs/features/agents_api#background-tools-over-the-api)を参照してください。
+- **バックグラウンドの応答でリソースを作成するツール:** スケジュール、サブスクリプション、またはエージェントビルダー用のツールを持つエージェントは、バックグラウンドの応答および Agent2Agent (A2A) タスクでこれらのツールを使用できます。APIキーの所有者がブラウザで承認するまで、応答は一時停止します。
+
+  1人のキーを複数の人が共有する場合は、**このキーが参加したチャットのみ**に制限されたキーを使用してください。このキーにはこれらのツールは提供されません。詳しくは [スケジュール、サブスクリプション、エージェント](/docs/features/background_responses#schedules-subscriptions-and-agents) を参照してください。
+- **ブラウザ監視とリダクション:** `filters.messages.pii` で `action: redact` を使用している場合、チャットテキストを含むルートではリクエストボディとレスポンスボディは除外されます。詳しくは [リダクション](/docs/configuration/librechat_yaml/object_structure/message_filter#redaction) を参照してください。
+- **ゴミ箱と古いサーバー:** 古いサーバーでゴミ箱にあるファイルを使用していた場合、定期クリーンアップはそのファイルを復元するか、さらに1期間ゴミ箱に残します。ただし、すべての使用を検知できるわけではありません。ルールについては [`fileTrashPurgeIntervalHours`](/docs/configuration/librechat_yaml/object_structure/config#filetrashpurgeintervalhours) を参照してください。
+  - 日付付きのチャットアップロードを復元すると、そのアップロードはさらに少なくとも1日間保持されます。その後は、そのアップロードを使用しているチャットのうち最も遅い終了日が適用されます(永続チャットの場合は保持され、未使用のステージング済みアップロードは元のアップロードの有効期限を維持します)。
+- **エージェントからファイルを削除する場合:** エージェントビルダーで自分が所有するファイルを削除すると、他で使用されていない限り、`fileConfig.retainedFileCleanup` がオフの場合でもゴミ箱に移動されます。v0.9.0 では、削除によってファイルが完全に削除される場合があります。
+
+  それがチャット、別のエージェント、プロジェクト、スケジュール、保存されたバージョン、共有リンク、プリセット、またはスキルで使用されている場合、ファイルはファイルライブラリに残ります。[エージェントからファイルを削除する](/docs/user_guides/agents#remove-a-file-from-an-agent)を参照してください。
+- **カスタムPIIパターンで`action: redact`を指定した場合:** `filters.<source>.pii.customPatterns`の下で、空文字列にマッチし得る正規表現(`a*`、`foo|`、`\b`など)は、起動を停止させ、Admin Panelの再読み込みも失敗させるようになりました(`Regex must not match an empty string when action is redact`)。v0.9.0では、このような正規表現も読み込まれ、処理時にメッセージを拒否していました。
+
+  更新する前に、`action: redact` を指定したすべてのソースの `customPatterns` を確認し、パターンを厳密化してください（例：`a*` の代わりに `a+` を使用し、少なくとも 1 文字を必須にします）。`block`、`audit`、および `action` の省略については変更はありません。詳細は [Pattern Configuration](/docs/configuration/librechat_yaml/object_structure/message_filter#pattern-configuration) を参照してください。
+- **テナントインデックスの移行 (`groups`):** `npm run migrate:tenant-indexes` は、既存の一意インデックス `name_1` を `groups` から削除するようになりました。一方、一意でない `name_1` インデックスには変更を加えません。v0.9.0 以前では、一意の `groups.name_1` インデックスを持つデータベースについて、手動でこれを削除する必要があります。詳細は [テナントインデックスの移行](/docs/configuration/mongodb/tenant_index_migration#safety-and-recovery) を参照してください。
+
+## v0.8.9 に向けた準備 [#preparing-for-v089]
+
+ローカルインストールでは、Node.js **24.22.3** を使用してください。バージョンを変更する前に、MongoDB、`librechat.yaml`、および暗号化資格情報をバックアップしてください。`CREDS_KEY` と `CREDS_IV` は保持してください。これらを置き換えることは移行ではありません。候補となる [Config v1.3.18](/changelog/config_v1.3.18) を基準とした変更点については、[Config v1.3.19](/changelog/config_v1.3.19) を確認してください。
+
+すべての LibreChat API レプリカを、古いレプリカでは適用できない機能を有効にする前にアップグレードしてください。互換性のあるクライアント、Code API サービス、接続されたワーカーは、それぞれ個別に更新してください。LibreChat イメージを更新しても、独立してデプロイされた Code API やそこにインストールされた言語パッケージはアップグレードされません。
+
+### 異なるバージョン間の互換性 [#mixed-version-compatibility]
+
+| Surface | 非互換のレプリカまたはクライアントが残っている間 | ロールアウト後 |
+| --- | --- | --- |
+| 保存されたユーザー資格情報 | 各レプリカのデプロイ用 YAML で `credentials.writeFormat: legacy` を設定します。 | オーバーライドを削除すると、値ごとにランダムな IV を使う `v3` 形式で書き込まれます。本リリースは両方の形式を読み取れます。 |
+| 二要素認証のバックアップコード | 古いバックエンドやクライアントが強力なコードを読み取れない場合、各レプリカで `TWO_FACTOR_BACKUP_CODE_FORMAT=legacy` を設定します。 | 削除すると、128 ビットのランダムで個別にソルトされたコードが発行されます。従来のコードは再生成されるまで有効なままです。 |
+| メールアドレスの変更 | `emailChange.enabled: false` または `ALLOW_EMAIL_CHANGE=false` を設定します。YAML のフラグが優先されます。 | すべてのノードがアドレスに紐づくパスワードリセットリンクをサポートしてから有効にします。そうしないと、古いノードからのリンクがメールアドレス変更後も有効なままになる可能性があります。 |
+| チャットごとのマシン選択 | `CODE_ENVIRONMENT_DECISION_VERSION=0` または `endpoints.agents.statefulCodeSessions.allowEnvironmentSelection: false` を設定します。 | 決定プロトコル v1 とマシン選択はデフォルトで有効です。明示的なマシン許可リストを持つエージェントだけが選択肢を提示できます。 |
+| 保存済みチャットのワークスペース変更 | `statefulCodeSessions.conversationMoves.enabled` はオフのままにします。`allowAttachDetach` は別途のオプトインです。 | すべての API レプリカおよび互換性のある Code API とワーカーでプロトコル v1 を有効にした場合にのみ有効にします。その後、クライアントを更新します。 |
+| 記憶されたツール承認 | `endpoints.agents.toolApproval.agentModes: false` のままにします。 | すべてのレプリカがそのモードをサポートした後に、明示的にオプトインします。管理者による確認および拒否ルールは引き続き優先されます。 |
+| バッチ処理されるバックグラウンド完了 | 古いレプリカがトラフィックを処理している間は、`endpoints.agents.backgroundTasks.completionReceiptBatching: false` を設定します。 | オーバーライドを削除すると、完了した結果がまとめて配信されます。 |
+| 実行中のチャットの名前変更 | 古いタイトル生成ジョブが完了するまで、`interface.runningChatRename: false` を設定します。 | オーバーライドを削除すると、実行中またはプレースホルダーのタイトルが付いたチャットの名前変更が可能になります。 |
+
+書き込み形式のスイッチを元に戻しても、すでに保存されているデータは変換されません。古いリリースでは、`v3` として保存された認証情報や新しく発行された強力なバックアップコードを読み取ることができません。ロールバックする前に、暗号化キーをローテーションするのではなく、互換性のないデータを意図的に置き換えるか移行してください。
+
+### 認証とセキュリティポリシー [#authentication-and-security-policy]
+
+[パスキーでのサインイン](/docs/configuration/authentication)はオプトインであり、`ALLOW_PASSKEY_LOGIN=true` で有効になります。本番環境では HTTPS が必要です。`PASSKEY_RP_ID` は安定した値を維持してください。変更すると既存の登録が無効になる可能性があります。`passkeys.perUserMax` は `MAX_PASSKEYS_PER_USER` を上書きし、デフォルトは `20` です。
+
+`ENFORCE_TWO_FACTOR_AUTHENTICATION` のデフォルトは `false` です。有効にすると、メール/パスワードおよび LDAP のアカウントは完全なセッションを取得する前に登録を完了する必要があります。フェデレーテッドプロバイダーは独自に MFA を処理します。一時コードの試行回数の上限(`TWO_FACTOR_TEMP_MAX`、`TWO_FACTOR_TEMP_WINDOW`)は、セットアップ手順の試行回数の上限(`TWO_FACTOR_SETUP_MAX`、`TWO_FACTOR_SETUP_WINDOW`)とは別個に管理されます。
+
+システム付与の割り当てと、リソース共有範囲を広げる変更は、変更前の監査ログ書き込みに失敗した場合、デフォルトでフェイルクローズ(閉じる側に倒す)となります。取り消し操作は監査の障害によってブロックされません。また、`AUDIT_LOG_FAIL_CLOSED=false` のみがこの保護を無効にします。その他の管理者による変更操作では、操作ごとに固有の監査順序が適用されるため、監査エラーが必ずしもロールバックを意味するとは限りません。
+
+### 管理者設定とシークレット [#admin-configuration-and-secrets]
+
+**プロファイルの優先順位とトゥームストーン**
+
+アクティブなデータベースの Base プロファイルは、Base の数値優先度に関係なく、ロール、グループ、ユーザープロファイルよりも先に、上書き可能なデプロイ用 YAML フィールドを上書きします。デプロイ専用のフィールドは引き続き YAML から取得され、Base によって上書きされることはありません。その他のアクティブなプロファイルは、優先度の昇順でマージされ、同順位の場合は決定的な順序で処理されます。
+
+オーバーライドを削除すると継承が復元され、一方でトゥームストーンは継承された値を抑制します。通常の配列は全体が抑制され、サポートされているキー付きコレクションでは、名前付きの個別エントリを非表示にすることもできます。そのトゥームストーンを削除すると、継承が復元されます。
+
+**アトミックなバッチ書き込み**
+
+管理者設定の `changes` エンドポイントは、1 つのプロファイルに対するバッチを不可分(アトミック)に適用します。`dryRun` を使って検証し、`expectedRevision` で楽観的同時実行制御を行います(古いリビジョンの場合は `409` を返します)。保護された設定は、バッチ全体が拒否されることなく未適用のまま残る場合があるため、無視された結果を必ず確認してください。ロール名の変更のような複数ドキュメントにまたがる管理者操作は、アトミックではありません。
+
+**環境変数の許可リスト**
+
+管理者が記述する `${ENV_VAR}` の参照は、デプロイ用 YAML で使用される名前、組み込みエンドポイントの認証情報、および `CONFIG_OVERRIDE_ENV_ALLOWLIST`(カンマまたはスペース区切り)で使用される名前に限定されます。未知の名前は書き込み時に拒否され、実行時には何にも解決されません。
+
+Vertex AI のオーバーライドは対象が絞り込まれています。`endpoints.anthropic.vertex` で使用できるのは、デプロイ用 YAML の Vertex 設定で参照されている環境変数名のみであり、一般的な許可リストは適用されません。リテラルのテキストフィールドは例外です。対象は `interface`、`modelSpecs`、エンドポイントのタイトル・アクティビティ・推論ラベルのプロンプト、要約プロンプト、メモリの指示、および Firecrawl の変更追跡プロンプトです。
+
+**送信先に紐づくシークレット**
+
+保存されたWeb検索、MCP、Azureの認証情報は、それぞれの接続先に紐付けられます。紐付けられた接続先を変更または削除する書き込みでは、同じ書き込みの中で保存済みのキーを再入力するか削除しなければなりません。`secret_reentry_required` が返された場合は、古いキーを新しいURLに対して黙って再試行するのではなく、シークレットを改めて入力してもらってください。管理者プロファイルによって、環境変数で管理された認証情報やユーザーが所有する認証情報の接続先を変更することはできません。
+
+**再導出エンドポイント（`CONFIG_REDERIVE_ENDPOINTS`）**
+
+`CONFIG_REDERIVE_ENDPOINTS` は、このリリースではデフォルトでオフになっています。Azure グループ、`endpoints.anthropic.vertex`、および（v0.8.9 における）Azure Assistants スイッチのプロファイル上書きは、有効にするまで保存されたまま無効な状態となります。v0.9.0 では [Assistants エンドポイント](/docs/configuration/pre_configured_ai/assistants) とそのスイッチが削除されます。
+
+影響を受けるプロファイルおよび解決できないグループについて、すべてのレプリカで`CONFIG_REDERIVE_ENDPOINTS`を有効にする前に、起動時の診断結果を確認してください。プロファイルのVertex設定は、デプロイメントのYAMLでVertexが設定されている場合にのみ適用され、デプロイメントが管理するキーファイルとリージョンを使用します。
+
+**役割の名称変更と削除**
+
+カスタムロールの名前を変更すると、そのテナント内でメンバー、設定プロファイル、権限付与、ACLエントリが移動されます。カスタムロールを削除すると、メンバーは `USER` に再割り当てされ、依存する設定と権限付与は削除されます。これらの複数ドキュメントにまたがる変更は、単一のアトミックなトランザクションではありません。失敗した後は、再試行する前に現在の状態を確認してください。すでに取り消されたアクセスは、取り消されたままになる場合があります。
+
+### 厳格なテナント認証 [#strict-tenant-authentication]
+
+`TENANT_ISOLATION_STRICT=true` の場合、認証およびアカウント関連のルートは、ユーザーを検索する前に、実在する非システムテナントを必要とします。テナントコンテキストが欠けている場合は、`TENANT_CONTEXT_REQUIRED` を伴う `403` を返し、OAuth フローは失敗時のリダイレクトを使用します。
+
+信頼されたプロキシまたは認証境界で、サインインおよびリフレッシュのルートを含むテナントルーティングを検証してください。テナントが見つからない場合に、厳格な分離を無効化したり、任意の公開ヘッダーを信頼したりして回避しないでください。
+
+デプロイメント全体を対象とする起動時チェック、インデックス同期、および権限移行は、明示的なシステムスコープで実行されます。移行処理がリソースを書き込む際には、そのリソースのテナントパーティションが維持されます。これらのチェックが、通常の認証リクエストに対してシステムテナントへのフォールバックを与えることはありません。
+
+### トリガー配信ポーリングのインデックス [#trigger-delivery-polling-indexes]
+
+起動時には、新しいバックグラウンド配信ポーリング用インデックスに対して短い名前 `trigger_delivery_background_poll` を使用し、Cosmos DB の128文字の制限を回避します。既存の同等のインデックスは、名前、キー、および有効な照合順序をそのまま維持するため、削除や名前変更は必要ありません。
+
+互換性のないインデックス定義や、メタデータまたは権限の失敗は、引き続きエラーとして表示されます。この起動時の修正は、以下の MCP 予約移行とは別のものです。
+
+### MCP名の予約移行 [#mcp-name-reservation-migration]
+
+MCP名は、`{ name, tenantId }` の一意インデックスによってテナントごとに予約されるようになりました。テナントIDを持たない既存の予約は、グローバルなトゥームストーンとして残ります。元の所有者を安全に特定することはできないため、これらを削除したり別の所有者に再割り当てしたりしないでください。
+
+以下の内容を移行する場合、チャットを利用可能な状態に保ったまま `mcpnames` のみを移行するには:
+
+1. データベースをバックアップし、お使いのデータベースエンジンとバージョンで事前に予行演習を行ってください。MongoDB でのテストやドライランだけでは、DocumentDB との互換性は証明されません。
+2. エッジで MCP の作成、MCP の削除、およびアカウントの消去を一時的にブロックします。ベースパスのエイリアスも対象に含めます。対象は `POST /api/mcp/servers`、`DELETE /api/mcp/servers/:serverName`、`DELETE /api/user/delete` です。あわせて、CLI、管理者、バックグラウンド、フォーク固有の予約書き込み処理も一時停止し、受理済みの操作を排出します。このゲートは運用上の仕組みであり、組み込みのトグルではありません。チャットと読み取りは稼働したままで構いません。
+3. すべてのAPIレプリカとライターを、書き込みを再開する前にアップグレードしてください。イメージのダイジェストを検証し、古いプロセス、ジョブ、スクリプトを排出し、古いイメージへのロールバックやオートスケーリングが行われないようにしてください。
+4. デプロイ環境の書き込み用 `MONGO_URI`、認証情報、TLS 設定を使用して、更新後のイメージから保守用コンテナを 1 つ起動します。`/app` で以下のコマンドを実行してください。`--writers-upgraded` は、すべての書き込み側がアップグレード済みであることを確認するためのフラグです。このコマンドは古いレプリカを検出したり、隔離したりすることはできません。
+
+```bash
+npm run migrate:mcp-reservations:dry-run
+npm run migrate:mcp-reservations -- --writers-upgraded
+```
+
+5. Exit status がゼロであることを要求します。`db.mcpnames.getIndexes()` を確認し、完全な一意インデックス `name_1_tenantId_1` が存在し、レガシーの `name_1` が存在しないことを確かめてください。一時的なゲートを削除する前に、テナントをまたいだ同名の作成と、単一および一括の削除をリハーサルしてください。
+
+このコマンドは、古い制約を削除する前に置き換え先の制約を検証し、ドキュメントとカスタムインデックスを保持します。また、処理中は自動インデックス作成を無効にします。ドライランはインデックスの存在のみを確認し、インデックスの作成や権限の検証は行いません。
+
+失敗した場合は、ゲートを閉じたまま、残りのインデックスを確認し、原因を修正してから再実行してください。完了済みの移行は冪等ですが、インデックスの構築はリソースを消費したり、レイテンシを増加させたりする可能性があります。より広範な `migrate:tenant-indexes` の手順では、すべての書き込み処理を停止しておく必要があります。稼働中のデプロイメントに対して決して実行しないでください。詳細は[上流のアップグレード手順](https://github.com/LibreChat-AI/LibreChat/blob/main/UPGRADING.md#mcp-name-reservations)を参照してください。
+
+### 共有パッケージの互換性 [#shared-package-compatibility]
+
+更新された共有パッケージは Zod 4 を使用します。LibreChat のスキーマをインポートして組み合わせているカスタム連携では、Zod の使い方を更新し、対応するパッケージバージョンに合わせて再ビルドする必要があります。これらのパッケージを Zod 3 に戻すオーバーライドは行わないでください。
+
+このリリースでは、省略された任意の設定フィールドと検証診断情報が保持されます。ライブラリの移行に際して、YAMLバージョンの更新や設定の一括書き換えは必要ありません。
+
+カスタムフロントエンドで、削除された `@librechat/client` のコントロール（`Select`、`SelectDropDown`、`Dialog`、`DialogTemplate`、および Radix の `DropdownMenu`）をインポートしている場合は、保守されているコントロールへ移行する必要があります。ダイアログには `OGDialog` または `OGDialogTemplate` を、単一値のセレクターには `Dropdown` を、アクションメニューには `DropdownPopup` または Ariakit のプリミティブを使用してください。LibreChat 自身の呼び出し元はすでに移行済みであり、セルフホスティングのデプロイメントで設定を書き換える必要はありません。
+
+### ブラウザのテレメトリ [#browser-telemetry]
+
+RUM、クライアントログ、セッションリプレイは、それぞれ独立したオプトインです。YAMLの `telemetry.rum.enabled` および `telemetry.rum.sessionReplay.enabled` は環境変数によるフォールバック設定より優先されます。これらを省略した場合は環境変数の設定がそのまま使用され、空の `sessionReplay: {}` を指定するとリプレイが無効になります。
+
+- `RUM_CLIENT_LOGS=true` は、認証付きプロキシモードでのみ、マスキング処理済みのクライアント診断ログを有効にします。
+- `RUM_SESSION_REPLAY_ENABLED=true` は、RUM が有効な場合にリプレイ機能へオプトインするもので、非推奨となった逆の設定である `RUM_DISABLE_REPLAY` によるフォールバックよりも優先されます。
+- `RUM_PROXY_BODY_LIMIT` のデフォルト値は `3mb` です。トレースとログは認証済みユーザーごとの同じリクエスト上限を共有します(`RUM_PROXY_USER_WINDOW=1` 分あたり `RUM_PROXY_USER_MAX=240` 回)。上限を超えたリクエストには `429` が返されます。
+- Replay はテキストと入力値をマスクし、サインイン画面を除外しますが、**汎用的な DLP（情報漏えい防止）機能ではありません**。実際のユーザーを記録する前に、合成データを使ってテストしてください。公開トークンによる直接取り込みはサーバー側の Replay フィルタリングを迂回するため、独自のコレクターポリシーが必要です。
+
+トレースのエクスポートでは、Authorization、Cookie、APIキー、トークン、署名のヘッダーを、対応するカスタムヘッダー名も含めて除去します。また、認証および認証情報関連のエンドポイントでは、ボディを省略します。通常のボディは、高度なキャプチャを有効にしている場合に引き続き利用できます。高度なキャプチャを有効にしていた場合は、保持されているテレメトリーとコレクターへのアクセスを確認し、露出した認証情報を失効させ、保持ポリシーに従って影響を受けたデータを削除してください。
+
+`LOG_REDACTION_MAX_NODES=5000` は、サーバーログのレコードごとに実行されるマスキング処理の上限を設定します。オブジェクトや長さに応じて重み付けされた文字列がこの処理の上限を消費し、上限を超えたフィールドは、マスキングされないまま出力されるのではなく、置き換えられます。この設定はプロセス全体に適用され、ロガーの初期化時に読み込まれます。
+
+### 接続されたコーディングとMCP Apps [#connected-coding-and-mcp-apps]
+
+Stateful Code セッションは依然として非常に実験的な機能です。ブラウザで承認された登録だけでは、すべてのエージェントにマシンへのアクセス権が付与されるわけではありません。添付の環境を設定し、principal-worker 登録と `browserSetup.enabled` を有効にし、正規の公開 `instance` を設定し、互換性のあるワーカーを起動して、エージェントの明示的なマシン許可リストを保存してください。新しいチャットでは、この許可リストからのみ選択できます。既存のチャットは、記録された決定をそのまま維持します。
+
+オプションの `endpoints.agents.pullRequests` 連携には、git の状態を報告できる互換性のあるワーカー、Code API の `CODEAPI_BRIDGE_LANE_GIT=true`、リポジトリのスコープ、そしてスコープが限定されたプロバイダートークンが必要です。GitHub では、Pull requests、Checks、Contents への読み取り専用アクセスが必要です。GitLab と Bitbucket では、それぞれのプロバイダー固有の認証情報を使用します。ユーザーごとの OAuth は、個別にオプトインする別の設定です。
+
+新しい MCP Apps を使用するには、`mcpSettings.apps: true` を設定する必要があります。この項目を省略すると従来のインラインHTMLの動作が維持され、`false` を指定すると両方が無効になります。MCP App サンドボックスは専用のオリジンにデプロイし、`/api/mcp/sandbox` にルーティングしてください。デプロイ時のサンドボックスポリシーは、ロール、グループ、ユーザーごとの上書き設定ではありません。サンドボックスのオリジンとビルド時のセットアップについては、[MCP設定ガイド](/docs/configuration/librechat_yaml/object_structure/mcp_settings)に従ってください。
+
+### ファイルクリーンアップの展開 [#file-cleanup-rollout]
+
+v0.9.0 以降のリリースへ直接アップグレードする場合は、新しいバージョンを起動する前に[ファイルのクリーンアップがデフォルトで有効になりました](#file-cleanup-after-v090)を参照してください。
+
+**v0.8.9 および v0.9.0 に限り**、Code Interpreter と File Search のコピーのクリーンアップはデフォルトで無効になっています。これを有効にするには、ロールバックの可能性があるすべてのサーバーとすべてのバージョンが v0.8.9 以降である場合に限り、`librechat.yaml` で `fileConfig.retainedFileCleanup` を `true` に設定してください。
+
+それらのバージョンでは、定期的なクリーンアップは各ファイル所有者のオーバーライドを確認しません。初回実行時に、待機期間なしで期限切れのファイルを削除する可能性があります。追加のFile Search要件と復旧手順については、[ファイルを削除できない場合](/docs/configuration/librechat_yaml/object_structure/file_config#retained-file-and-vector-cleanup)を参照してください。
+
+### その他の変更されたデフォルト値 [#other-changed-defaults]
+
+- デフォルトでは Enter キーでメッセージが送信されます。ユーザーは設定画面でこの設定を変更できます。
+- ブラウザでの画像リサイズは、`fileConfig.clientImageResize.enabled` を省略した場合はデフォルトで有効になります。明示的に `true` または `false` を指定すると、デプロイ全体での設定が強制されます。
+- `interface.retentionMode: ephemeral` は、すべてのチャットを一時的なものとして強制します。`temporary` に戻す前に、期限切れにしたくないレコードから保持期限を削除してください。既存の期限は自動的には移行されません。
+- 一時的なチャット（エフェメラルモードのチャットを含む）は、`langfuse.trace.temporaryChats` が有効になっていない限り、トレースもフィードバックのスコア付けも行われません。
+- `interface.historyCacheTtlMs` のデフォルトは `60000`、`historyCacheRecent` のデフォルトは `1`、`historyCacheMaxBytes` のデフォルトは `8388608` バイトです。これらにより、直前に離れた会話履歴がキャッシュに残る時間と量が制限されます。
+- `toolCallPreviews` は、プレビューを要求するクライアントに対して、制限付きのプレビューをデフォルトで返します(`outputChars` と `argsChars` のデフォルトはどちらも `512` です)。エクスポートやプレビューを要求しないクライアントには、完全な内容がそのまま返されます。
+
+既存のオプションについては、[インターフェースのリファレンス](/docs/configuration/librechat_yaml/object_structure/interface)、[Agentsのリファレンス](/docs/configuration/librechat_yaml/object_structure/agents)、および[環境変数のリファレンス](/docs/configuration/dotenv)をご覧ください。
