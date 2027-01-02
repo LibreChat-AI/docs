@@ -663,7 +663,13 @@ describe('product and version number preservation', () => {
         'Claude Sonnet 5 is available through Anthropic.',
         'Claude 3.5 Sonnet ist über Anthropic verfügbar.',
         'block',
-        /product version (?:added|missing)/i,
+        /product version changed \(sonnet\)/i,
+      ],
+      [
+        'Use Claude 3.5 Haiku and Claude 3.7 Sonnet.',
+        'Use Claude 3.7 Haiku and Claude 3.5 Sonnet.',
+        'block',
+        /product version changed \(haiku\)/i,
       ],
       [
         'DocumentDB versions before 8.0.2 do not support retryable writes.',
@@ -753,6 +759,12 @@ describe('product and version number preservation', () => {
       [
         'Supports Node.js 20 and 22 for local builds.',
         'Supports Node.js 20 and 18 for local builds.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
+      [
+        'Use Node.js 20 and 22 versions.',
+        'Use Node.js 20 and 18 versions.',
         'block',
         /product version changed \(node\)/i,
       ],
@@ -993,6 +1005,15 @@ describe('product and version number preservation', () => {
         'Unterstützt Node.js 20 und Node.js 22 für lokale Builds.',
         'block',
       ],
+      ['Supports Node.js 20 and 22 releases.', 'Unterstützt Node.js 20 und 22.', 'block'],
+      ['Use Opus 4.6 or 4.7.', '使用 Opus 4.6 或者 4.7。', 'block'],
+      ['Use Opus 4.6 and 4.7.', '使用 Opus 4.6 以及 4.7。', 'block'],
+      ['Use Claude 3.5 Haiku.', 'Verwende Claude Haiku 3.5.', 'block'],
+      [
+        'Use Claude 3.5 and 3.7 Sonnet.',
+        'Verwende Claude Sonnet 3.5 und Claude Sonnet 3.7.',
+        'block',
+      ],
       [
         'This includes direct DeepSeek and Mistral connections in v0.9.0.',
         'Dotyczy to także bezpośrednich połączeń z DeepSeek i Mistral w wersji v0.9.0.',
@@ -1081,6 +1102,10 @@ describe('product and version number preservation', () => {
     expect(collectProductVersions('Use GPT-5 and 2 other models.')).toEqual(['gpt:5'])
     expect(collectProductVersions('Use GPT-5 and 2-3 other models.')).toEqual(['gpt:5'])
     expect(collectProductVersions('GPT-5 및 2가지 방법')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Claude 3.5 Haiku and Claude 3.7 Sonnet')).toEqual([
+      'haiku:3.5',
+      'sonnet:3.7',
+    ])
   })
 
   it('ignores heading anchors in whole-file validation while catching version changes in body, headings, and frontmatter', () => {

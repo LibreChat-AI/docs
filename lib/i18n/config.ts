@@ -73,14 +73,15 @@ export const GLOSSARY = [
 export const VERSIONED_PRODUCT_FAMILIES: ReadonlyArray<{
   readonly family: string
   readonly names: readonly string[]
+  readonly parentFamily?: string
 }> = [
   // AI model families
   { family: 'claude', names: ['Claude'] },
-  { family: 'sonnet', names: ['Sonnet'] },
-  { family: 'opus', names: ['Opus'] },
-  { family: 'haiku', names: ['Haiku'] },
-  { family: 'fable', names: ['Fable'] },
-  { family: 'mythos', names: ['Mythos'] },
+  { family: 'sonnet', names: ['Sonnet'], parentFamily: 'claude' },
+  { family: 'opus', names: ['Opus'], parentFamily: 'claude' },
+  { family: 'haiku', names: ['Haiku'], parentFamily: 'claude' },
+  { family: 'fable', names: ['Fable'], parentFamily: 'claude' },
+  { family: 'mythos', names: ['Mythos'], parentFamily: 'claude' },
   { family: 'gpt', names: ['GPT'] },
   { family: 'chatgpt', names: ['ChatGPT'] },
   { family: 'dall-e', names: ['DALL-E', 'DALL·E'] },

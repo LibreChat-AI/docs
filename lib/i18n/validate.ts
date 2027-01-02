@@ -322,10 +322,19 @@ function escapeRegExp(s: string): string {
 
 const NAME_TO_FAMILY = new Map<string, string>()
 const FAMILY_NAMES = new Map<string, readonly string[]>()
-for (const { family, names } of VERSIONED_PRODUCT_FAMILIES) {
+const subfamiliesByParent = new Map<string, string[]>()
+for (const { family, names, parentFamily } of VERSIONED_PRODUCT_FAMILIES) {
   FAMILY_NAMES.set(family, names)
   for (const name of names) {
     NAME_TO_FAMILY.set(name.toLowerCase(), family)
+  }
+  if (parentFamily) {
+    let list = subfamiliesByParent.get(parentFamily)
+    if (!list) {
+      list = []
+      subfamiliesByParent.set(parentFamily, list)
+    }
+    for (const name of names) list.push(name.toLowerCase())
   }
 }
 
@@ -333,6 +342,24 @@ const FAMILY_ALT = [...NAME_TO_FAMILY.keys()]
   .sort((a, b) => b.length - a.length)
   .map(escapeRegExp)
   .join('|')
+
+// Matches a trailing subfamily name after a parent-brand version (e.g.
+// `Claude 3.5 Haiku`, `claude-3-5-sonnet`, `Claude 3.5 and 3.7 Sonnet`) so it
+// normalizes to the same specific family as `Claude Haiku 3.5`.
+const SUBFAMILY_AFTER_RE = new Map<string, RegExp>()
+for (const [parent, names] of subfamiliesByParent) {
+  const alt = names
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join('|')
+  SUBFAMILY_AFTER_RE.set(
+    parent,
+    new RegExp(
+      `^[ \\t-]+(${alt})(?:[ \\t]*[\\/／・][ \\t]*(${alt}))?(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)`,
+      'i',
+    ),
+  )
+}
 
 const PRERELEASE_LABEL = '(?:rc|alpha|beta|preview)'
 const PRERELEASE_SUFFIX = `-(?:${PRERELEASE_LABEL})(?:[.-]?\\d+[a-z0-9]*)?(?![A-Za-z0-9])`
@@ -409,12 +436,15 @@ const QUANTITY_UNIT_CASE_RE = /^(?:[ \t-]+)(?:[KMGT]o|B|Tag)(?![\p{Script=Latin}
 // Coordinated version list continuation after a product+version match, so compact
 // lists ("Opus 4.6 and 4.7", "Gemini 3.6/3.7/3.8", "Fable/Mythos 5 or 5.1") match
 // translations that write the family out ("Opus 4.6 und Opus 4.7") and vice versa.
-const LIST_CONJUNCTION = '(?:and|or|und|oder|et|ou|y|e|o|en|of|i|lub|oraz|và|hoặc|dan|atau|ve|veya)'
+const LIST_CONJUNCTION =
+  '(?:and|or|und|oder|sowie|et|ou|y|e|o|u|en|of|i|lub|oraz|albo|và|hoặc|hay|dan|atau|ve|veya|ya[ \\t]+da)'
+const CJK_LIST_CONJUNCTION =
+  '(?:以及|或者|或是|还是|還是|抑或|和|与|與|及|或|および|または|もしくは|あるいは|ならびに|や|と|그리고|또는|혹은|이나|및|와|과)'
 const LIST_CONTINUATION_RE = new RegExp(
   `^(?:` +
     `[ \\t]*[\\/／・][ \\t]*(${PRODUCT_VERSION})` +
     `|(?:[ \\t]*[,、，][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
-    `|[ \\t]*[,、，]?[ \\t]*(?:和|与|及|或|と|および|または|및|또는|와|과)[ \\t]*(${PRODUCT_VERSION})` +
+    `|[ \\t]*[,、，]?[ \\t]*${CJK_LIST_CONJUNCTION}[ \\t]*(${PRODUCT_VERSION})` +
     `|[ \\t]*[,、，][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
     `|[ \\t]*[,、，][ \\t]*(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
     `)${VERSION_END}`,
@@ -426,7 +456,7 @@ const LIST_CONTINUATION_RE = new RegExp(
 // count modifying a following noun (e.g. `Use GPT-5 and 2 other models.`,
 // `Verwende GPT-5 und 2 weitere Modelle.`, `使用 GPT-5 和 2 个其他模型`).
 const BARE_INT_LIST_AFTER_RE =
-  /^[+＋]?(?:$|[\r\n.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|[ \t]+(?:[.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|(?:and|or|for|in|on|with|without|to|from|at|by|via|through|as|than|if|when|while|before|after|since|until|above|below|under|over|only|also|still|not|are|is|was|were|be|will|would|can|could|may|might|must|should|do|does|did|have|has|had|supports?|requires?|uses?|works?|runs?|offers?|includes?|provides?|remains?|refuses?|rejects?|handles?|und|oder|für|auf|mit|ab|vor|nach|als|bei|über|unter|nur|nicht|sind|ist|werden|können|unterstützen|et|ou|pour|dans|sur|avec|de|à|par|avant|après|ne|sont|est|peuvent|y|o|para|en|con|por|antes|después|no|son|es|están|pueden|e|per|su|da|di|prima|dopo|non|sono|è|em|com|depois|não|são|é|of|voor|op|met|van|bij|niet|zijn|kunnen|i|lub|oraz|dla|w|na|z|do|od|przed|po|nie|są|jest|và|hoặc|cho|trong|với|trước|sau|không|được|là|có|dan|atau|untuk|pada|dengan|sebelum|setelah|tidak|adalah|dapat|tersedia|ve|veya|için|ile|öncesi|sonrası|üzerinde|tarafından|kullanılabilir|desteklenir|lts|flash|pro|mini|nano|turbo|ultra|lite|max|thinking|instant|fast|preview)(?![\p{Script=Latin}\d]))|[ \t]*(?:は|が|を|に|で|の|と|も|へ|から|まで|より|以降|以前|(?:은|는|이|가|을|를|의|에|로|도|만|와|과|일|에서|에게|으로|까지|부터|에는|에도|로는|이상|이하|이후|이전)(?![\p{Script=Hangul}])|的|在|可|是|均|都|支持|需要|适用|兼容|以上|以下|之前|之后|版本))/iu
+  /^[+＋]?(?:$|[\r\n.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|[ \t]+(?:[.,;:!?)\]}"'\u2019»」』）)】》、。，；：！？/(（]|(?:and|or|for|in|on|with|without|to|from|at|by|via|through|as|than|if|when|while|before|after|since|until|above|below|under|over|only|also|still|not|are|is|was|were|be|will|would|can|could|may|might|must|should|do|does|did|have|has|had|supports?|requires?|uses?|works?|runs?|offers?|includes?|provides?|remains?|refuses?|rejects?|handles?|versions?|releases?|builds?|runtimes?|editions?|series|branches?|generations?|variants?|tiers?|lineups?|und|oder|sowie|für|auf|mit|ab|vor|nach|als|bei|über|unter|nur|nicht|sind|ist|werden|können|unterstützen|versionen?|ausgaben?|generationen?|varianten?|laufzeiten?|serien?|et|ou|pour|dans|sur|avec|de|à|par|avant|après|ne|sont|est|peuvent|éditions?|générations?|séries?|y|o|u|para|en|con|por|antes|después|no|son|es|están|pueden|versi[oó]n(?:es)?|lanzamientos?|ediciones?|generaciones?|e|per|su|da|di|prima|dopo|non|sono|è|version[ei]|rilasci?|edizioni?|generazioni?|varianti?|serie|em|com|depois|não|são|é|vers(?:ão|ões)|lançamentos?|edições?|gerações?|of|voor|op|met|van|bij|niet|zijn|kunnen|versies?|uitgaven?|generaties?|i|lub|oraz|albo|dla|w|na|z|do|od|przed|po|nie|są|jest|wersj[aeięy]|wydani[ae]|generacj[aei]|wariant(?:y|ów)?|seri[aei]|và|hoặc|hay|cho|trong|với|trước|sau|không|được|là|có|phiên|bản|dan|atau|untuk|pada|dengan|sebelum|setelah|tidak|adalah|dapat|tersedia|versi|rilis|edisi|generasi|varian|seri|ve|veya|için|ile|öncesi|sonrası|üzerinde|tarafından|kullanılabilir|desteklenir|sürümleri?|sürüm|versiyonları?|versiyon|nesil|serisi?|lts|flash|pro|mini|nano|turbo|ultra|lite|max|thinking|instant|fast|preview)(?![\p{Script=Latin}\d]))|[ \t]*(?:は|が|を|に|で|の|と|も|へ|から|まで|より|以降|以前|バージョン|リリース|世代|(?:은|는|이|가|을|를|의|에|로|도|만|와|과|일|에서|에게|으로|까지|부터|에는|에도|로는|이상|이하|이후|이전)(?![\p{Script=Hangul}])|버전|릴리스|세대|的|在|可|是|均|都|支持|需要|适用|兼容|以上|以下|之前|之后|版本|发行版|系列|版))/iu
 
 const BLOCKQUOTE_PREFIX_RE = /^([ \t]*(?:>[ \t]*)+)(.*)$/
 const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/
@@ -549,6 +579,21 @@ function hasFamilyMention(cleaned: string, family: string): boolean {
   return new RegExp(`(?<![A-Za-z0-9_])(?:${alt})(?![A-Za-z0-9_])`, 'i').test(cleaned)
 }
 
+function matchSubfamiliesAfter(
+  families: string[],
+  rest: string,
+): { families: string[]; length: number } | null {
+  if (families.length !== 1) return null
+  const subRe = SUBFAMILY_AFTER_RE.get(families[0])
+  if (!subRe) return null
+  const sub = subRe.exec(rest)
+  if (!sub) return null
+  const sub1 = NAME_TO_FAMILY.get(sub[1].toLowerCase())
+  if (!sub1) return null
+  const sub2 = sub[2] ? NAME_TO_FAMILY.get(sub[2].toLowerCase()) : undefined
+  return { families: sub2 && sub2 !== sub1 ? [sub1, sub2] : [sub1], length: sub[0].length }
+}
+
 function extractProductVersionsFromCleaned(cleaned: string): {
   tokens: string[]
   remainder: string
@@ -563,7 +608,7 @@ function extractProductVersionsFromCleaned(cleaned: string): {
       const fam1 = NAME_TO_FAMILY.get(m[1].toLowerCase())
       if (!fam1) continue
       const fam2 = m[2] ? NAME_TO_FAMILY.get(m[2].toLowerCase()) : undefined
-      const families = fam2 && fam2 !== fam1 ? [fam1, fam2] : [fam1]
+      let families = fam2 && fam2 !== fam1 ? [fam1, fam2] : [fam1]
       const sep = m[3]
       let rawVer = m[4]
       let cursor = re.lastIndex
@@ -580,7 +625,18 @@ function extractProductVersionsFromCleaned(cleaned: string): {
 
       const ver = normalizeVersionToken(rawVer)
       if (isQuantityInteger(ver, cleaned.slice(cursor))) continue
-      for (const fam of families) tokens.push(`${fam}:${ver}`)
+
+      // Rebind legacy parent+version+subfamily spellings (`Claude 3.5 Haiku`,
+      // `claude-3-5-sonnet`) to the named subfamily so they normalize identically
+      // to `Claude Haiku 3.5` and catch cross-subfamily swaps.
+      const subBefore = matchSubfamiliesAfter(families, cleaned.slice(cursor))
+      if (subBefore) {
+        families = subBefore.families
+        cursor += subBefore.length
+        re.lastIndex = cursor
+      }
+
+      const versions = [ver]
 
       // Expand coordinated version lists (`Opus 4.6 and 4.7`, `Gemini 3.6/3.7/3.8`,
       // `Fable/Mythos 5 or 5.1`, `Node.js 20, 22, and 24`) under the same family.
@@ -610,10 +666,24 @@ function extractProductVersionsFromCleaned(cleaned: string): {
         ) {
           break
         }
-        for (const fam of families) tokens.push(`${fam}:${nextVer}`)
+        versions.push(nextVer)
         inList = true
         cursor = nextEnd
         re.lastIndex = cursor
+      }
+
+      // Also handle coordinated legacy lists (`Claude 3.5 and 3.7 Sonnet`).
+      if (!subBefore) {
+        const subAfter = matchSubfamiliesAfter(families, cleaned.slice(cursor))
+        if (subAfter) {
+          families = subAfter.families
+          cursor += subAfter.length
+          re.lastIndex = cursor
+        }
+      }
+
+      for (const v of versions) {
+        for (const fam of families) tokens.push(`${fam}:${v}`)
       }
       consumed.push([start, cursor])
       continue
@@ -624,8 +694,17 @@ function extractProductVersionsFromCleaned(cleaned: string): {
     if (preVer && preFamName) {
       const fam = NAME_TO_FAMILY.get(preFamName.toLowerCase())
       if (fam) {
-        tokens.push(`${fam}:${normalizeVersionToken(preVer)}`)
-        consumed.push([start, re.lastIndex])
+        let families = [fam]
+        let cursor = re.lastIndex
+        const subAfter = matchSubfamiliesAfter(families, cleaned.slice(cursor))
+        if (subAfter) {
+          families = subAfter.families
+          cursor += subAfter.length
+          re.lastIndex = cursor
+        }
+        const ver = normalizeVersionToken(preVer)
+        for (const f of families) tokens.push(`${f}:${ver}`)
+        consumed.push([start, cursor])
       }
       continue
     }
