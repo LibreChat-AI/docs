@@ -719,6 +719,19 @@ describe('product and version number preservation', () => {
         'block',
         /product version changed \(v\)/i,
       ],
+      ['Use Node.js 24.', '使用 20 版本的 Node.js。', 'block', /product version changed \(node\)/i],
+      [
+        'Use Node.js 24.',
+        'Utilisez la version 20 de Node.js.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
+      [
+        'Use MongoDB 5.0.',
+        '4.0 버전의 MongoDB를 사용합니다.',
+        'block',
+        /product version changed \(mongodb\)/i,
+      ],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -865,6 +878,12 @@ describe('product and version number preservation', () => {
         'Haz una copia de seguridad de MongoDB (versión 4.4 o posterior requerida).',
         'block',
       ],
+      // Pre-product version phrasing (CJK, Turkish, and European word orders)
+      ['Use Node.js 24.', '使用 24 版本的 Node.js。', 'block'],
+      ['Use Node.js 24.', 'Verwende Version 24 von Node.js.', 'block'],
+      ['Use Node.js 24.', 'Utilisez la version 24 de Node.js.', 'block'],
+      ['Use MongoDB 5.0.', '5.0 버전의 MongoDB를 사용합니다.', 'block'],
+      ['Use MongoDB 5.0 or later.', '使用 5.0 及以上版本的 MongoDB。', 'block'],
       [
         'This includes direct DeepSeek and Mistral connections in v0.9.0.',
         'Dotyczy to także bezpośrednich połączeń z DeepSeek i Mistral w wersji v0.9.0.',

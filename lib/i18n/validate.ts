@@ -351,17 +351,34 @@ const VERSION_CONNECTOR =
 
 const PRODUCT_SEP = `(?:[ \\t]+(?:の[ \\t]*)?${VERSION_CONNECTOR}[ \\t]+|[ \\t]*(?:の)?(?:版本|バージョン|버전)[ \\t]*|[ \\t]*-[ \\t]*|[ \\t]+|)`
 
+const PRODUCT_VERSION = `[vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?`
+
+// Optional comparator words and particles when a language places the version
+// before the product name (e.g. "24 版本的 Node.js", "5.0 及以上版本的 MongoDB",
+// "24 버전의 Node.js", "Version 24 von Node.js", "version 24 de Node.js").
+const POST_VERSION_MOD =
+  '(?:[ \\t]*(?:及以上|以上|以下|之前|以前|之后|以後|以降|이상|이하|이전|이후|ve[ \\t]+üzeri|öncesi|sonrası))?'
+const POST_VERSION_WORD =
+  '(?:版本(?:的)?|バージョン(?:の)?|버전(?:의)?|sürüm(?:ü(?:nün|ndeki)?|lü)?)'
+const PRE_PRODUCT_PREP =
+  '(?:[ \\t]+(?:of|de|du|des|di|da|do|von|van|của|dari)[ \\t]+|[ \\t]*の[ \\t]*)'
+
 // Single-pass matcher so product-qualified versions (e.g. "Docker Compose v2.15.0",
-// "Node.js version 24", "MongoDB ab Version 5.0") are consumed once under their
-// product family instead of also emitting a duplicate standalone release tag.
+// "Node.js version 24", "MongoDB ab Version 5.0", "24 版本的 Node.js", "version 24
+// of Node.js") are consumed once under their product family instead of also emitting
+// a duplicate standalone release tag.
 const PRODUCT_OR_RELEASE_RE = new RegExp(
   // Branch 1: `<family>(/<family>)? <sep> <version>`
-  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*\\/[ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})([vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?)(?![\\dA-Za-z]|\\.\\d)` +
-    // Branch 2: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
+  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*\\/[ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})(?![\\dA-Za-z]|\\.\\d)` +
+    // Branch 2: pre-product `<version> <post-version-word> <family>` (CJK/Turkish)
+    `|(?<![\\d.A-Za-z_])(${PRODUCT_VERSION})${POST_VERSION_MOD}[ \\t]*${POST_VERSION_WORD}[ \\t]*(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
+    // Branch 3: pre-product `<version-connector> <version> <prep> <family>`
+    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*(${PRODUCT_VERSION})${PRE_PRODUCT_PREP}(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
+    // Branch 4: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
     `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)` +
-    // Branch 3: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
+    // Branch 5: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
     `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})(?![\\dA-Za-z]|\\.\\d)` +
-    // Branch 4: explicit localized version phrase with a dotted release ("version 4.6")
+    // Branch 6: explicit localized version phrase with a dotted release ("version 4.6")
     `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)`,
   'gi',
 )
@@ -480,7 +497,18 @@ function extractProductVersionsFromCleaned(cleaned: string): {
       continue
     }
 
-    const releaseVer = m[5] ?? m[6] ?? m[7]
+    const preVer = m[5] ?? m[7]
+    const preFamName = m[6] ?? m[8]
+    if (preVer && preFamName) {
+      const fam = NAME_TO_FAMILY.get(preFamName.toLowerCase())
+      if (fam) {
+        tokens.push(`${fam}:${normalizeVersionToken(preVer)}`)
+        consumed.push([start, re.lastIndex])
+      }
+      continue
+    }
+
+    const releaseVer = m[9] ?? m[10] ?? m[11]
     if (releaseVer) {
       tokens.push(`v:${normalizeVersionToken(releaseVer)}`)
       consumed.push([start, re.lastIndex])
