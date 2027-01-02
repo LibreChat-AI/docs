@@ -401,10 +401,11 @@ const QUANTITY_UNIT_RE =
 const LIST_CONJUNCTION = '(?:and|or|und|oder|et|ou|y|e|o|en|of|i|lub|oraz|và|hoặc|dan|atau|ve|veya)'
 const LIST_CONTINUATION_RE = new RegExp(
   `^(?:` +
-    `[ \\t]*\\/[ \\t]*([vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?)` +
-    `|(?:[ \\t]*[,、][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+([vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?)` +
-    `|[ \\t]*[,、，]?[ \\t]*(?:和|与|及|或|と|および|または|및|또는|와|과)[ \\t]*([vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?)` +
+    `[ \\t]*\\/[ \\t]*(${PRODUCT_VERSION})` +
+    `|(?:[ \\t]*[,、][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
+    `|[ \\t]*[,、，]?[ \\t]*(?:和|与|及|或|と|および|または|및|또는|와|과)[ \\t]*(${PRODUCT_VERSION})` +
     `|[ \\t]*[,、][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?|v\\d+${PRERELEASE})` +
+    `|[ \\t]*[,、][ \\t]*(\\d{1,2}(?:${PRERELEASE}|o)?)` +
     `)(?![\\dA-Za-z]|\\.\\d)`,
   'i',
 )
@@ -417,11 +418,17 @@ function stripNonProseForVersions(text: string): string {
       // Pinned Fumadocs heading anchors (`[#gpt-56-...]`, `[#gemini-4-output-limits]`)
       // are slugs added to translated headings, not prose product names.
       .replaceAll(/\[#[^\]]+\]/g, ' ')
-      // Destinations are already validated byte-for-byte by `collectUrls`.
+      // Flatten Markdown links/images (`[Node.js](https://nodejs.org) 22.21+` ->
+      // `Node.js 22.21+`) so destinations are dropped (already checked by
+      // `collectUrls`) without leaving delimiters between a product name and version.
+      .replaceAll(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
       .replaceAll(/\b(?:src|href)\s*=\s*(["'])[\s\S]*?\1/gi, ' ')
-      .replaceAll(/\]\(\s*[^)\s]+/g, '](')
       .replaceAll(/^\s*\[[^\]]+\]:\s*\S+/gm, ' ')
       .replaceAll(/\bhttps?:\/\/[^\s<>()[\]"'`]+/gi, ' ')
+      // Flatten emphasis delimiters (`**Node.js** 24` -> `Node.js 24`) while
+      // leaving interior underscores inside identifiers untouched.
+      .replaceAll(/\*+/g, '')
+      .replaceAll(/(?<=^|[\s([{"'«「『])_+|_+(?=$|[\s.,;:!?)\]}"'»」』])/g, '')
       // Normalize non-breaking/thin spaces, Unicode hyphens, and fullwidth digits.
       .replaceAll(/[\u00a0\u202f\u2007\u2009]/g, ' ')
       .replaceAll(/[\u2010\u2011\u2012\u2013\u2212\uff0d]/g, '-')
@@ -480,16 +487,22 @@ function extractProductVersionsFromCleaned(cleaned: string): {
       for (const fam of families) tokens.push(`${fam}:${ver}`)
 
       // Expand coordinated version lists (`Opus 4.6 and 4.7`, `Gemini 3.6/3.7/3.8`,
-      // `Fable/Mythos 5 or 5.1`) under the same family.
+      // `Fable/Mythos 5 or 5.1`, `Node.js 20, 22, and 24`) under the same family.
+      let inList = false
       while (cursor < cleaned.length) {
         const cont = LIST_CONTINUATION_RE.exec(cleaned.slice(cursor))
         if (!cont) break
-        const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4]
-        const nextVer = normalizeVersionToken(nextRaw)
         const nextEnd = cursor + cont[0].length
+        // A bare comma-only integer (`MongoDB 8.0, 2 replicas`) is only part of a
+        // version list when we are already in a list or another list item follows
+        // (e.g. `Node.js 20, 22, and 24` or `Node.js 20, 22, 24`).
+        if (cont[5] && !inList && !LIST_CONTINUATION_RE.test(cleaned.slice(nextEnd))) break
+        const nextRaw = cont[1] ?? cont[2] ?? cont[3] ?? cont[4] ?? cont[5]
+        const nextVer = normalizeVersionToken(nextRaw)
         // Ignore bare 3+-digit integers (such as years) or quantity-unit numbers.
         if (/^\d{3,}$/.test(nextVer) || isQuantityInteger(nextVer, cleaned.slice(nextEnd))) break
         for (const fam of families) tokens.push(`${fam}:${nextVer}`)
+        inList = true
         cursor = nextEnd
         re.lastIndex = cursor
       }

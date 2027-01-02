@@ -732,6 +732,24 @@ describe('product and version number preservation', () => {
         'block',
         /product version changed \(mongodb\)/i,
       ],
+      [
+        'Users need [Node.js](https://nodejs.org) 22.21+.',
+        'Users need [Node.js](https://nodejs.org) 18.0+.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
+      [
+        'Use **Claude Sonnet** 5 for fast replies.',
+        'Use **Claude Sonnet** 3.5 for fast replies.',
+        'block',
+        /product version changed \(sonnet\)/i,
+      ],
+      [
+        'Supports Node.js 20, 22, and 24.',
+        'Supports Node.js 20, 18, and 24.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -884,6 +902,24 @@ describe('product and version number preservation', () => {
       ['Use Node.js 24.', 'Utilisez la version 24 de Node.js.', 'block'],
       ['Use MongoDB 5.0.', '5.0 버전의 MongoDB를 사용합니다.', 'block'],
       ['Use MongoDB 5.0 or later.', '使用 5.0 及以上版本的 MongoDB。', 'block'],
+      // Inline Markdown links and emphasis around product names
+      [
+        'Users need [Node.js](https://nodejs.org) 22.21+.',
+        'Benutzer benötigen [Node.js](https://nodejs.org) 22.21+.',
+        'block',
+      ],
+      // Comma-separated integer lists expanded or kept compact without eating clause numbers
+      [
+        'Supports Node.js 20, 22, and 24.',
+        'Unterstützt Node.js 20, Node.js 22 und Node.js 24.',
+        'block',
+      ],
+      ['Supports Node.js 20, 22, 24.', 'Unterstützt Node.js 20, Node.js 22, Node.js 24.', 'block'],
+      [
+        'In MongoDB 8.0, 2 replicas handle failover.',
+        'In MongoDB 8.0 übernehmen zwei Replikate das Failover.',
+        'block',
+      ],
       [
         'This includes direct DeepSeek and Mistral connections in v0.9.0.',
         'Dotyczy to także bezpośrednich połączeń z DeepSeek i Mistral w wersji v0.9.0.',
