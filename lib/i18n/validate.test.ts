@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { validatePreservedText, validateTranslation } from './validate'
+import { collectProductVersions, validatePreservedText, validateTranslation } from './validate'
 
 const SOURCE = `---
 title: Hello
@@ -750,6 +750,25 @@ describe('product and version number preservation', () => {
         'block',
         /product version changed \(node\)/i,
       ],
+      ['Use Node.js 24.', 'Use Node.js\n20.', 'block', /product version changed \(node\)/i],
+      [
+        'If the model is GPT-5, enable this setting.',
+        '모델이 GPT-4일 경우 이 설정을 활성화하세요.',
+        'block',
+        /product version changed \(gpt\)/i,
+      ],
+      [
+        'With Gemini 4 you can adjust the token limit.',
+        'W Gemini 3 można ustawić limit tokenów.',
+        'block',
+        /product version changed \(gemini\)/i,
+      ],
+      [
+        'Pull the Node 24 tag.',
+        'Pull the Node 20 tag.',
+        'block',
+        /product version changed \(node\)/i,
+      ],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -931,6 +950,60 @@ describe('product and version number preservation', () => {
         'Das Kontextfenster beträgt 1.048.576 Token und das Limit ist 16.777.216 Bytes.',
         'block',
       ],
+      // Soft line breaks between products, versions, and connectors in prose
+      ['Use Node.js 24.', 'Use Node.js\n24.', 'block'],
+      [
+        'Use Node.js 24. Otherwise install nvm.',
+        'Use Node.js\n24. Otherwise install nvm.',
+        'block',
+      ],
+      [
+        '> Install the runtime and\n> use Node.js 24.',
+        '> Installiere die Laufzeit und verwende Node.js\n> 24.',
+        'block',
+      ],
+      [
+        'Users need [Node.js](https://nodejs.org) 22.21+.',
+        'Users need [Node.js](https://nodejs.org)\n22.21+.',
+        'block',
+      ],
+      // Separate list items and headings must not merge across newlines
+      [
+        '1. Install Claude\n2. Configure API key',
+        '1. Installiere Claude\n2. API-Schlüssel einrichten',
+        'block',
+      ],
+      [
+        '- Install Claude\n- 5 minutes setup',
+        '- Installiere Claude\n- 5 Minuten Einrichtung',
+        'block',
+      ],
+      // Korean copula `-일`, Polish `można`, Japanese compounds, and English `tag`/`go`
+      [
+        'If the model is GPT-5, enable this setting.',
+        '모델이 GPT-5일 경우 이 설정을 활성화하세요.',
+        'block',
+      ],
+      [
+        'When using Sonnet 5, keep streaming enabled.',
+        'Sonnet 5일 때는 스트리밍을 활성화하세요.',
+        'block',
+      ],
+      [
+        'With Gemini 4 you can adjust the token limit.',
+        'W Gemini 4 można ustawić limit tokenów.',
+        'block',
+      ],
+      [
+        'GPT-5 Japanese documentation is available.',
+        'GPT-5日本語ドキュメントが利用可能です。',
+        'block',
+      ],
+      [
+        'Retained receipts whose 90-day MongoDB TTL has elapsed.',
+        'MongoDB 90일 TTL이 지난 영수증이 보관됩니다.',
+        'block',
+      ],
       // Inline title
       ['Claude Sonnet 5 guide', 'Claude Sonnet 5 指南', 'inline'],
     ]
@@ -938,6 +1011,15 @@ describe('product and version number preservation', () => {
     for (const [src, out, kind] of goodCases) {
       expect(validatePreservedText(src, out, kind), `${src} -> ${out}`).toEqual({ ok: true })
     }
+
+    // Direct extraction checks so symmetric false positives cannot cancel out
+    expect(collectProductVersions('> Use Node.js\n> 24.')).toEqual(['node:24'])
+    expect(collectProductVersions('1. Install Claude\n2. Configure API key')).toEqual([])
+    expect(collectProductVersions('### Claude\n1. First step')).toEqual([])
+    expect(collectProductVersions('* Install Claude\n* 5 minutes setup')).toEqual([])
+    expect(collectProductVersions('MongoDB 90일 동안')).toEqual([])
+    expect(collectProductVersions('모델이 GPT-5일 경우')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Use GPT-5 go to settings.')).toEqual(['gpt:5'])
   })
 
   it('ignores heading anchors in whole-file validation while catching version changes in body, headings, and frontmatter', () => {

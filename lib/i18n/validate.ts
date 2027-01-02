@@ -390,10 +390,18 @@ const HYPHEN_MINOR_RE = /^-(\d{1,2})(?![\dA-Za-z])/
 
 // Measurement, size, or time units right after a plain integer mark a quantity
 // rather than a version (e.g. "MongoDB 16 MB limit", "MongoDB 16 MB制限",
-// "TTL MongoDB 90 ngày"). ASCII units use `(?![A-Za-z0-9])` so CJK characters
-// immediately following an ASCII unit (like `16 MB制限`) still match.
+// "TTL MongoDB 90 ngày"). ASCII units use `(?![\p{Script=Latin}\d])` so CJK
+// characters immediately following an ASCII unit (like `16 MB制限`) still match
+// while accented Latin words (like Polish `Gemini 4 można`) do not. Single-char
+// CJK/Korean units require a unit-compatible context so grammatical suffixes
+// (such as Korean copula `GPT-5일 경우` / `GPT-5일 때`) and compound nouns
+// (such as Japanese `GPT-5日本語` / `GPT-5分野`) never discard model versions.
 const QUANTITY_UNIT_RE =
-  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)?b|mo|go|ko|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?|tokens?|chars?|characters?)(?![A-Za-z0-9])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tage?n?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|天|日|小时|時間|分|秒|일|시간)/iu
+  /^(?:[ \t-]+)(?:(?:k|ki|m|mi|g|gi|t|ti)b|bytes?|octets?|bits?|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|px|pixels?|tokens?|chars?|characters?)(?![\p{Script=Latin}\d])|^(?:[ \t-]+)(?:ngày|hari(?:nya)?|tagen?|stunden?|minuten?|sekunden?|jours?|heures?|días?|dias?|horas?|giorni?|ore|dagen?|uur|dni|godzin|gün|saat)(?![\p{L}\d])|^[ \t]*(?:%|小时|時間|시간|分钟|分間|日間|天(?:(?![\p{Script=Han}])|[后後前以内的之間间期数數过過保到])|日(?:(?![\p{Script=Han}])|[間後前以内目分超未])|分(?:(?![\p{Script=Han}])|[钟鐘間间後后前以内])|秒(?:(?![\p{Script=Han}])|[間间後后前以内的])|일(?:(?:간|마다|부터|까지|씩|짜리|째|의|을|에|로|은|도|만|이|인)|과(?![\p{Script=Hangul}])|(?=$|[\r\n.,;:!?)\]}"'»」』）)】》、。/])|[ \t]+(?:TTL(?![\p{Script=Latin}\d])|동안|이내|이하|미만|초과|이후|이전|만에|정도|가량|보관|유지|만료|(?:후|뒤|전|내|간|이상)(?:(?![\p{Script=Hangul}])|에|의|부터|까지|으로|은|는|이|가|을|를|도|만))))/iu
+
+// Case-sensitive quantity units whose lowercase spellings collide with ordinary
+// words (French `Mo`/`Go`/`Ko`/`To`, byte `B`, German singular `Tag`).
+const QUANTITY_UNIT_CASE_RE = /^(?:[ \t-]+)(?:[KMGT]o|B|Tag)(?![\p{Script=Latin}\d])/u
 
 // Coordinated version list continuation after a product+version match, so compact
 // lists ("Opus 4.6 and 4.7", "Gemini 3.6/3.7/3.8", "Fable/Mythos 5 or 5.1") match
@@ -410,20 +418,93 @@ const LIST_CONTINUATION_RE = new RegExp(
   'i',
 )
 
+const BLOCKQUOTE_PREFIX_RE = /^([ \t]*(?:>[ \t]*)+)(.*)$/
+const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/
+const THEMATIC_BREAK_RE = /^(?:(?:[-*_][ \t]*){3,}|=+|-+)$/
+const PURE_TAG_LINE_RE = /^<\/?[A-Za-z][^>]*>$/
+const UNORDERED_LIST_RE = /^[-*+][ \t]+/
+const ORDERED_LIST_RE = /^(\d+)[.)][ \t]+\S/
+
+/**
+ * Collapse Markdown soft line breaks within the same prose run into single
+ * spaces so wrapped pairs (`Use Node.js\n24.`, `> Use Node.js\n> 24.`) match
+ * unwrapped prose without merging separate headings, list items, table rows,
+ * thematic breaks, or JSX block tags.
+ */
+function normalizeSoftLineBreaks(text: string): string {
+  const lines = text.split('\n')
+  const out: string[] = []
+  let canContinue = false
+  let prevQuoteDepth = 0
+  let prevHasPipe = false
+  let inListItem = false
+  let listIndent = 0
+
+  for (const raw of lines) {
+    const qm = BLOCKQUOTE_PREFIX_RE.exec(raw)
+    const quoteDepth = qm ? (qm[1].match(/>/g)?.length ?? 0) : 0
+    const body = qm ? qm[2] : raw
+    const indent = body.length - body.trimStart().length
+    const trimmed = body.trim()
+
+    const isBlank = trimmed.length === 0
+    const isHeading = ATX_HEADING_RE.test(trimmed)
+    const isBreak = THEMATIC_BREAK_RE.test(trimmed)
+    const isPureTag = PURE_TAG_LINE_RE.test(trimmed)
+    const isLeadingPipe = trimmed.startsWith('|')
+    const hasPipe = trimmed.includes('|')
+    const isUnorderedList = UNORDERED_LIST_RE.test(trimmed)
+    const orderedMatch = ORDERED_LIST_RE.exec(trimmed)
+    const isOrderedInterrupt =
+      orderedMatch !== null && (orderedMatch[1] === '1' || (inListItem && indent <= listIndent))
+
+    const startsNewBlock =
+      isBlank ||
+      isHeading ||
+      isBreak ||
+      isPureTag ||
+      isLeadingPipe ||
+      (prevHasPipe && hasPipe) ||
+      isUnorderedList ||
+      isOrderedInterrupt
+
+    if (canContinue && !startsNewBlock && quoteDepth === prevQuoteDepth) {
+      out[out.length - 1] = `${out[out.length - 1].trimEnd()} ${trimmed}`
+      prevHasPipe ||= hasPipe
+      continue
+    }
+
+    out.push(raw)
+    prevQuoteDepth = quoteDepth
+    prevHasPipe = hasPipe
+    canContinue = !isBlank && !isHeading && !isBreak && !isPureTag && !isLeadingPipe
+    if (isUnorderedList || orderedMatch !== null) {
+      inListItem = true
+      listIndent = indent
+    } else {
+      inListItem = false
+      listIndent = 0
+    }
+  }
+
+  return out.join('\n')
+}
+
 function stripNonProseForVersions(text: string): string {
+  const withoutNonProse = stripFencedBlocks(text.replaceAll('\r\n', '\n'))
+    // Inline code is already validated byte-for-byte by `collectInlineCode`.
+    .replaceAll(/`[^`\n]+`/g, ' ')
+    // Pinned Fumadocs heading anchors (`[#gpt-56-...]`, `[#gemini-4-output-limits]`)
+    // are slugs added to translated headings, not prose product names.
+    .replaceAll(/\[#[^\]]+\]/g, ' ')
+    .replaceAll(/\b(?:src|href)\s*=\s*(["'])[\s\S]*?\1/gi, ' ')
+    .replaceAll(/^\s*\[[^\]]+\]:\s*\S+/gm, '')
   return (
-    stripFencedBlocks(text)
-      // Inline code is already validated byte-for-byte by `collectInlineCode`.
-      .replaceAll(/`[^`\n]+`/g, ' ')
-      // Pinned Fumadocs heading anchors (`[#gpt-56-...]`, `[#gemini-4-output-limits]`)
-      // are slugs added to translated headings, not prose product names.
-      .replaceAll(/\[#[^\]]+\]/g, ' ')
+    normalizeSoftLineBreaks(withoutNonProse)
       // Flatten Markdown links/images (`[Node.js](https://nodejs.org) 22.21+` ->
       // `Node.js 22.21+`) so destinations are dropped (already checked by
       // `collectUrls`) without leaving delimiters between a product name and version.
       .replaceAll(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
-      .replaceAll(/\b(?:src|href)\s*=\s*(["'])[\s\S]*?\1/gi, ' ')
-      .replaceAll(/^\s*\[[^\]]+\]:\s*\S+/gm, ' ')
       .replaceAll(/\bhttps?:\/\/[^\s<>()[\]"'`]+/gi, ' ')
       // Flatten emphasis delimiters (`**Node.js** 24` -> `Node.js 24`) while
       // leaving interior underscores inside identifiers untouched.
@@ -443,7 +524,9 @@ function normalizeVersionToken(raw: string): string {
 }
 
 function isQuantityInteger(version: string, after: string): boolean {
-  return /^\d+$/.test(version) && QUANTITY_UNIT_RE.test(after)
+  return (
+    /^\d+$/.test(version) && (QUANTITY_UNIT_RE.test(after) || QUANTITY_UNIT_CASE_RE.test(after))
+  )
 }
 
 function hasFamilyMention(cleaned: string, family: string): boolean {
