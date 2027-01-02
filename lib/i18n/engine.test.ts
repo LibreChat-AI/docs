@@ -2,19 +2,43 @@ import { describe, it, expect } from 'vitest'
 import {
   translate,
   buildSystemPrompt,
+  buildTranslateRequest,
   stripWrappingFence,
+  stripSourceMarkers,
   outputTokenBudget,
   assertNotTruncated,
+  SOURCE_OPEN,
+  SOURCE_CLOSE,
+  CONTEXT_OPEN,
+  CONTEXT_CLOSE,
   type TranslateModel,
 } from './engine'
 
-const echo: TranslateModel = { generate: async ({ prompt }) => prompt.split('\n').at(-1) ?? '' }
+const extractSource = (prompt: string) =>
+  prompt.match(/<translate_source>\n([\s\S]*?)\n<\/translate_source>/)?.[1] ?? ''
+
+const echo: TranslateModel = { generate: async ({ prompt }) => extractSource(prompt) }
 
 describe('engine', () => {
-  it('buildSystemPrompt names the target language and lists glossary terms', () => {
+  it('buildSystemPrompt names the target language, markers, and glossary terms', () => {
     const sys = buildSystemPrompt('German', 'block')
     expect(sys).toContain('German')
     expect(sys).toContain('LibreChat')
+    expect(sys).toContain(SOURCE_OPEN)
+    expect(sys).toContain(SOURCE_CLOSE)
+    expect(sys).toMatch(/never a message/i)
+    expect(sys).toMatch(/short/i)
+  })
+
+  it('buildTranslateRequest wraps source and optional context in markers', () => {
+    const req = buildTranslateRequest({
+      text: '**Prompt**',
+      locale: 'de',
+      kind: 'block',
+      context: 'Previous paragraph.',
+    })
+    expect(req.prompt).toContain(`${SOURCE_OPEN}\n**Prompt**\n${SOURCE_CLOSE}`)
+    expect(req.prompt).toContain(`${CONTEXT_OPEN}\nPrevious paragraph.\n${CONTEXT_CLOSE}`)
   })
 
   it('stripWrappingFence removes a model-added wrapping fence', () => {
@@ -27,6 +51,34 @@ describe('engine', () => {
     // middle fence/prose. Must be returned unchanged.
     const s = '```js\na\n```\n\nprose\n\n```js\nb\n```'
     expect(stripWrappingFence(s)).toBe(s)
+  })
+
+  it('stripSourceMarkers removes clean wrapping markers but leaves partial or mixed output intact', () => {
+    expect(stripSourceMarkers(`${SOURCE_OPEN}\nHallo\n${SOURCE_CLOSE}`)).toBe('Hallo')
+    expect(stripSourceMarkers(`${SOURCE_OPEN}Hallo${SOURCE_CLOSE}`)).toBe('Hallo')
+    // Commentary outside markers or duplicated/unclosed markers must stay intact so
+    // the validator rejects them instead of silently truncating.
+    const mixed = `Here is the translation:\n${SOURCE_OPEN}\nHallo\n${SOURCE_CLOSE}`
+    expect(stripSourceMarkers(mixed)).toBe(mixed)
+    const partial = `${SOURCE_OPEN}\nHallo`
+    expect(stripSourceMarkers(partial)).toBe(partial)
+    const duplicated = `${SOURCE_OPEN}\na\n${SOURCE_CLOSE}\n${SOURCE_OPEN}\nb\n${SOURCE_CLOSE}`
+    expect(stripSourceMarkers(duplicated)).toBe(duplicated)
+  })
+
+  it('translate strips wrapping markers and fences in either order', async () => {
+    const fencedMarkers: TranslateModel = {
+      generate: async () => `\`\`\`md\n${SOURCE_OPEN}\n# Hallo\n${SOURCE_CLOSE}\n\`\`\``,
+    }
+    const markedFence: TranslateModel = {
+      generate: async () => `${SOURCE_OPEN}\n\`\`\`md\n# Hallo\n\`\`\`\n${SOURCE_CLOSE}`,
+    }
+    expect(
+      await translate({ text: '# Hello', locale: 'de', kind: 'block', model: fencedMarkers }),
+    ).toBe('# Hallo')
+    expect(
+      await translate({ text: '# Hello', locale: 'de', kind: 'block', model: markedFence }),
+    ).toBe('# Hallo')
   })
 
   it('translate passes the block to the model and returns its cleaned output', async () => {

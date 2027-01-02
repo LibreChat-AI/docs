@@ -222,7 +222,7 @@ export async function runTranslation(opts: RunOptions): Promise<RunStats> {
         tm.delete(hash)
       }
       const pending = ctx.staged.get(hash)
-      if (pending !== undefined) {
+      if (pending !== undefined && validatePreservedText(text, pending, kind).ok) {
         stats.cachedBlocks++
         return pending
       }

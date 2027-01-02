@@ -383,6 +383,9 @@ export function collectBlockStructure(body: string): {
   tables: string[]
   quotes: string[]
   headings: string[]
+  paragraphs: number
+  listItems: number
+  breaks: number
 } {
   const withoutFences = stripFencedBlocks(body)
   const quotes: string[] = []
@@ -396,24 +399,33 @@ export function collectBlockStructure(body: string): {
     const h = raw.match(/^ {0,3}(#{1,6})\s/)
     if (h) headings.push(h[1])
   }
-  // Table shape from the AST: per table, the column count and each row's cell
-  // count (e.g. `2:2,2`). A translation that drops/merges a pipe in any header or
-  // body row distorts the rendered table — it changes a row's cell count, or drops
-  // the table entirely (a header that no longer matches the delimiter stops being a
-  // table) — neither of which is visible from the delimiter row alone. Fenced code
-  // (verbatim) parses as `code`, not `table`, so it is naturally excluded.
+  // Table shape and block counts from the AST: per table, the column count and
+  // each row's cell count (e.g. `2:2,2`), plus paragraph, list item, and thematic
+  // break counts. A translation that drops/merges a pipe distorts the table, and
+  // a chat reply or self-correction almost always adds extra paragraphs, lists,
+  // or horizontal rules. Fenced code (verbatim) parses as `code`, so it is
+  // naturally excluded.
   const tables: string[] = []
+  let paragraphs = 0
+  let listItems = 0
+  let breaks = 0
   const tree = processor.parse(body) as unknown as MdNode
   const visit = (node: MdNode & { align?: unknown[] }) => {
     if (node.type === 'table') {
       const cols = node.align?.length ?? 0
       const rows = (node.children ?? []).map((r) => (r.children ?? []).length)
       tables.push(`${cols}:${rows.join(',')}`)
+    } else if (node.type === 'paragraph') {
+      paragraphs++
+    } else if (node.type === 'listItem') {
+      listItems++
+    } else if (node.type === 'thematicBreak') {
+      breaks++
     }
     if (node.children) for (const c of node.children) visit(c)
   }
   visit(tree)
-  return { tables, quotes, headings }
+  return { tables, quotes, headings, paragraphs, listItems, breaks }
 }
 
 /**
