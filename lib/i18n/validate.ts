@@ -334,7 +334,10 @@ const FAMILY_ALT = [...NAME_TO_FAMILY.keys()]
   .map(escapeRegExp)
   .join('|')
 
-const PRERELEASE = '(?:-(?:rc|alpha|beta|preview)\\.?\\d+)?'
+const PRERELEASE_LABEL = '(?:rc|alpha|beta|preview)'
+const PRERELEASE_SUFFIX = `-(?:${PRERELEASE_LABEL})(?:[.-]?\\d+[a-z0-9]*)?(?![A-Za-z0-9])`
+const PRERELEASE = `(?:${PRERELEASE_SUFFIX})?`
+const VERSION_END = `(?![\\dA-Za-z]|\\.\\d|-${PRERELEASE_LABEL}(?![A-Za-z]))`
 
 // Bare 3-part semver (e.g. `8.0.2`, `3.2.4`, `0.4.0`, `2.24.4`, `24.24.0`).
 // Restricting minor/patch to 1-2 digits without leading zeros avoids matching
@@ -351,7 +354,7 @@ const VERSION_CONNECTOR =
 
 const PRODUCT_SEP = `(?:[ \\t]+(?:の[ \\t]*)?${VERSION_CONNECTOR}[ \\t]+|[ \\t]*(?:の)?(?:版本|バージョン|버전)[ \\t]*|[ \\t]*-[ \\t]*|[ \\t]+|)`
 
-const PRODUCT_VERSION = `[vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?`
+const PRODUCT_VERSION = `[vrk]?\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?`
 
 // Optional comparator words and particles when a language places the version
 // before the product name (e.g. "24 版本的 Node.js", "5.0 及以上版本的 MongoDB",
@@ -369,24 +372,24 @@ const PRE_PRODUCT_PREP =
 // a duplicate standalone release tag.
 const PRODUCT_OR_RELEASE_RE = new RegExp(
   // Branch 1: `<family>(/<family>)? <sep> <version>`
-  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*\\/[ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})(?![\\dA-Za-z]|\\.\\d)` +
+  `(?<![A-Za-z0-9_])(${FAMILY_ALT})(?:[ \\t]*\\/[ \\t]*(${FAMILY_ALT}))?(${PRODUCT_SEP})(${PRODUCT_VERSION})${VERSION_END}` +
     // Branch 2: pre-product `<version> <post-version-word> <family>` (CJK/Turkish)
     `|(?<![\\d.A-Za-z_])(${PRODUCT_VERSION})${POST_VERSION_MOD}[ \\t]*${POST_VERSION_WORD}[ \\t]*(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
     // Branch 3: pre-product `<version-connector> <version> <prep> <family>`
     `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*(${PRODUCT_VERSION})${PRE_PRODUCT_PREP}(${FAMILY_ALT})(?![A-Za-z0-9_]|[ \\t-]*[vrk]?\\d)` +
     // Branch 4: standalone `vX.Y(.Z)(-rcN)` release tag (e.g. LibreChat v0.9.0)
-    `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)` +
+    `|(?<![A-Za-z0-9_])v(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})${VERSION_END}` +
     // Branch 5: bare 3-part semver (e.g. "DocumentDB versions before 8.0.2", "SDK 4.2.4")
-    `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})(?![\\dA-Za-z]|\\.\\d)` +
+    `|(?<![\\d.A-Za-z_])(${BARE_SEMVER})${VERSION_END}` +
     // Branch 6: explicit localized version phrase with a dotted release ("version 4.6")
-    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})(?![\\dA-Za-z]|\\.\\d)`,
+    `|(?<![A-Za-z0-9_])(?:${VERSION_CONNECTOR})[ \\t]*v?(\\d+\\.\\d+(?:\\.\\d+)?${PRERELEASE})${VERSION_END}`,
   'gi',
 )
 
 // Hyphenated minor version on bare model IDs (e.g. `claude-sonnet-4-6`,
 // `claude-haiku-4-5-20251001`) while ignoring 3+-digit dates (`-1106`, `-20251001`)
 // and parameter-count suffixes (`-8B`).
-const HYPHEN_MINOR_RE = /^-(\d{1,2})(?![\dA-Za-z])/
+const HYPHEN_MINOR_RE = new RegExp(`^-(\\d{1,2}(?:${PRERELEASE_SUFFIX})?)${VERSION_END}`, 'i')
 
 // Measurement, size, or time units right after a plain integer mark a quantity
 // rather than a version (e.g. "MongoDB 16 MB limit", "MongoDB 16 MB制限",
@@ -412,9 +415,9 @@ const LIST_CONTINUATION_RE = new RegExp(
     `[ \\t]*\\/[ \\t]*(${PRODUCT_VERSION})` +
     `|(?:[ \\t]*[,、][ \\t]*|[ \\t]+)${LIST_CONJUNCTION}[ \\t]+(${PRODUCT_VERSION})` +
     `|[ \\t]*[,、，]?[ \\t]*(?:和|与|及|或|と|および|または|및|또는|와|과)[ \\t]*(${PRODUCT_VERSION})` +
-    `|[ \\t]*[,、][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE}|o)?|v\\d+${PRERELEASE})` +
-    `|[ \\t]*[,、][ \\t]*(\\d{1,2}(?:${PRERELEASE}|o)?)` +
-    `)(?![\\dA-Za-z]|\\.\\d)`,
+    `|[ \\t]*[,、][ \\t]*([vrk]?\\d+\\.\\d+(?:\\.\\d+)*(?:${PRERELEASE_SUFFIX}|o)?|v\\d+${PRERELEASE})` +
+    `|[ \\t]*[,、][ \\t]*(\\d{1,2}(?:${PRERELEASE_SUFFIX}|o)?)` +
+    `)${VERSION_END}`,
   'i',
 )
 
@@ -685,7 +688,7 @@ function addFamilyCount(
 function countUnconsumedDottedNumber(remainder: string, version: string): number {
   if (!/^\d+\.\d+$/.test(version)) return 0
   const ver = escapeRegExp(version)
-  const re = new RegExp(`(?<![\\d.A-Za-z_])${ver}(?![\\dA-Za-z]|\\.\\d)`, 'g')
+  const re = new RegExp(`(?<![\\d.A-Za-z_])${ver}${VERSION_END}`, 'gi')
   let count = 0
   while (re.exec(remainder) !== null) count++
   return count
@@ -693,22 +696,22 @@ function countUnconsumedDottedNumber(remainder: string, version: string): number
 
 /**
  * Reconcile identical versions that moved between the standalone `v` family and
- * a named product family due to phrasing/word-order changes (e.g. "DocumentDB
- * versions before 8.0.2" emitting `v:8.0.2` vs "DocumentDB 8.0.2 之前的版本"
- * emitting `documentdb:8.0.2`, or "Compatible Sonnet and Opus IDs at version 4.6"
- * vs "Sonnet i Opus w wersji 4.6"), as well as standalone 2-part dotted version
- * phrases whose "version" word sits after the number or is omitted on one side
- * (e.g. "version 5.0 and above" vs "5.0 及以上版本", or "(4.4 or later)" vs
- * "(versión 4.4 o posterior)"). Only unconsumed bare numbers outside product
- * matches qualify, so another product's version (e.g. "Opus 4.6") cannot match.
+ * one or more named product families due to phrasing/word-order changes (e.g.
+ * "DocumentDB versions before 8.0.2" emitting `v:8.0.2` vs "DocumentDB 8.0.2
+ * 之前的版本" emitting `documentdb:8.0.2`, or "Compatible Sonnet and Opus IDs
+ * at version 4.6" vs "Kompatibel mit Sonnet 4.6 und Opus 4.6"), as well as
+ * standalone 2-part dotted version phrases whose "version" word sits after the
+ * number or is omitted on one side (e.g. "version 5.0 and above" vs "5.0 及以上
+ * 版本", or "(4.4 or later)" vs "(versión 4.4 o posterior)"). Only families
+ * mentioned unversioned in the side's remainder (or already carrying that same
+ * version) and unconsumed bare numbers outside product matches qualify, so an
+ * already-versioned product cannot absorb another product's standalone version.
  * Runs before per-family replacement checks so independent phrasing moves in one
  * block do not look like one `v` version being replaced by another.
  */
 function reconcileStandaloneVersionMoves(
   srcByFam: Map<string, Map<string, number>>,
   outByFam: Map<string, Map<string, number>>,
-  cleanedSrc: string,
-  cleanedOut: string,
   srcRemainder: string,
   outRemainder: string,
 ): void {
@@ -716,40 +719,55 @@ function reconcileStandaloneVersionMoves(
     .filter((f) => f !== 'v')
     .sort()
 
-  for (const fam of productFamilies) {
-    const srcFam = srcByFam.get(fam)
-    const outFam = outByFam.get(fam)
-    const versions = new Set([...(srcFam?.keys() ?? []), ...(outFam?.keys() ?? [])])
+  const vVersions = new Set([
+    ...(srcByFam.get('v')?.keys() ?? []),
+    ...(outByFam.get('v')?.keys() ?? []),
+  ])
 
-    for (const ver of versions) {
-      const sFam = srcFam?.get(ver) ?? 0
-      const oFam = outFam?.get(ver) ?? 0
-      const sV = srcByFam.get('v')?.get(ver) ?? 0
-      const oV = outByFam.get('v')?.get(ver) ?? 0
+  for (const ver of vVersions) {
+    const sV = srcByFam.get('v')?.get(ver) ?? 0
+    const oV = outByFam.get('v')?.get(ver) ?? 0
 
-      // Standalone `v:ver` in source moved onto product `fam:ver` in output.
-      if (sV > oV && oFam > sFam && hasFamilyMention(cleanedSrc, fam)) {
-        const moved = Math.min(sV - oV, oFam - sFam)
-        addFamilyCount(srcByFam, 'v', ver, -moved)
-        addFamilyCount(srcByFam, fam, ver, moved)
+    // Standalone `v:ver` in source moved onto one or more product families in output.
+    if (sV > oV) {
+      const surplus = sV - oV
+      let totalMoved = 0
+      for (const fam of productFamilies) {
+        const sFam = srcByFam.get(fam)?.get(ver) ?? 0
+        const oFam = outByFam.get(fam)?.get(ver) ?? 0
+        if (oFam > sFam && (hasFamilyMention(srcRemainder, fam) || sFam > 0)) {
+          const moved = Math.min(surplus, oFam - sFam)
+          addFamilyCount(srcByFam, fam, ver, moved)
+          totalMoved += moved
+        }
       }
-      // Product `fam:ver` in source moved onto standalone `v:ver` in output.
-      else if (sFam > oFam && oV > sV && hasFamilyMention(cleanedOut, fam)) {
-        const moved = Math.min(sFam - oFam, oV - sV)
-        addFamilyCount(outByFam, 'v', ver, -moved)
-        addFamilyCount(outByFam, fam, ver, moved)
+      if (totalMoved > 0) addFamilyCount(srcByFam, 'v', ver, -Math.min(surplus, totalMoved))
+    }
+    // Product `fam:ver` in source moved onto standalone `v:ver` in output.
+    else if (oV > sV) {
+      const surplus = oV - sV
+      let totalMoved = 0
+      for (const fam of productFamilies) {
+        const sFam = srcByFam.get(fam)?.get(ver) ?? 0
+        const oFam = outByFam.get(fam)?.get(ver) ?? 0
+        if (sFam > oFam && (hasFamilyMention(outRemainder, fam) || oFam > 0)) {
+          const moved = Math.min(surplus, sFam - oFam)
+          addFamilyCount(outByFam, fam, ver, moved)
+          totalMoved += moved
+        }
       }
+      if (totalMoved > 0) addFamilyCount(outByFam, 'v', ver, -Math.min(surplus, totalMoved))
     }
   }
 
   // Reconcile standalone 2-part dotted version phrases ("version 5.0",
   // "versión 4.4") against unconsumed bare dotted numbers on the other side
   // ("5.0 及以上版本", "(4.4 or later)").
-  const vVersions = new Set([
+  const remainingV = new Set([
     ...(srcByFam.get('v')?.keys() ?? []),
     ...(outByFam.get('v')?.keys() ?? []),
   ])
-  for (const ver of vVersions) {
+  for (const ver of remainingV) {
     const sV = srcByFam.get('v')?.get(ver) ?? 0
     const oV = outByFam.get('v')?.get(ver) ?? 0
     if (sV > oV) {
@@ -788,14 +806,7 @@ export function checkProductVersions(
 
   const srcByFam = groupByFamily(srcTokens)
   const outByFam = groupByFamily(outTokens)
-  reconcileStandaloneVersionMoves(
-    srcByFam,
-    outByFam,
-    cleanedSrc,
-    cleanedOut,
-    srcRemainder,
-    outRemainder,
-  )
+  reconcileStandaloneVersionMoves(srcByFam, outByFam, srcRemainder, outRemainder)
 
   const families = [...new Set([...srcByFam.keys(), ...outByFam.keys()])].sort()
 

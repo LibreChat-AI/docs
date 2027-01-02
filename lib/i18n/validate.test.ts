@@ -769,6 +769,28 @@ describe('product and version number preservation', () => {
         'block',
         /product version changed \(node\)/i,
       ],
+      // Non-numbered prerelease labels must not silently collapse to the stable prefix
+      ['Requires v0.9.0-rc.', 'Erfordert v0.9.0.', 'block', /product version changed \(v\)/i],
+      [
+        'Requires Python 3.14.0-beta.',
+        'Erfordert Python 3.14.0.',
+        'block',
+        /product version changed \(python\)/i,
+      ],
+      // Coordinated shared-version expansion still catches a corrupted version on one family
+      [
+        'Compatible Sonnet and Opus IDs at version 4.6 or later.',
+        'Kompatibel mit Sonnet 4.6 und Opus 3.5 oder neuer.',
+        'block',
+        /product version added \(opus\)/i,
+      ],
+      // Already-versioned products cannot absorb another product's standalone version
+      [
+        'Requires DocumentDB versions before 8.0.2 and Docker Compose 2.24.4.',
+        'Requires DocumentDB 8.0.2 and Docker Compose 8.0.2 and Docker Compose 2.24.4.',
+        'block',
+        /product version added \(docker-compose\)/i,
+      ],
     ]
 
     for (const [src, out, kind, pattern] of badCases) {
@@ -911,6 +933,21 @@ describe('product and version number preservation', () => {
         'block',
       ],
       [
+        'Compatible Sonnet and Opus IDs at version 4.6 or later.',
+        'Kompatibel mit Sonnet 4.6 und Opus 4.6 oder neuer.',
+        'block',
+      ],
+      [
+        'Compatible with Sonnet 4.6 and Opus 4.6 or later.',
+        'Kompatible Sonnet- und Opus-IDs ab Version 4.6 oder neuer.',
+        'block',
+      ],
+      [
+        'Requires v0.9.0-rc and Python 3.14.0-beta.',
+        'Erfordert v0.9.0-rc und Python 3.14.0-beta.',
+        'block',
+      ],
+      [
         'Back up MongoDB (4.4 or later required).',
         'Haz una copia de seguridad de MongoDB (versión 4.4 o posterior requerida).',
         'block',
@@ -1020,6 +1057,10 @@ describe('product and version number preservation', () => {
     expect(collectProductVersions('MongoDB 90일 동안')).toEqual([])
     expect(collectProductVersions('모델이 GPT-5일 경우')).toEqual(['gpt:5'])
     expect(collectProductVersions('Use GPT-5 go to settings.')).toEqual(['gpt:5'])
+    expect(collectProductVersions('Requires v0.9.0-rc and Python 3.14.0-beta.')).toEqual([
+      'python:3.14.0-beta',
+      'v:0.9.0-rc',
+    ])
   })
 
   it('ignores heading anchors in whole-file validation while catching version changes in body, headings, and frontmatter', () => {
